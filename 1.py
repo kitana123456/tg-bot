@@ -62,8 +62,18 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 active_mailing_tasks: Dict[int, bool] = {}
 
 # Глобальный системный клиент для сбора комментариев
+# На Railway авторизация берётся из переменной окружения TG_SESSION,
+# поэтому номер телефона через консоль не требуется.
+TG_SESSION = os.getenv("TG_SESSION", "").strip()
+
+if not TG_SESSION:
+    raise ValueError(
+        "Не задана переменная TG_SESSION. "
+        "Добавь авторизованную Telethon StringSession в Railway Variables."
+    )
+
 system_tg = TelegramClient(
-    "system_global_session", API_ID, API_HASH,
+    StringSession(TG_SESSION), API_ID, API_HASH,
     connection_retries=5, retry_delay=2
 )
 
@@ -1857,7 +1867,13 @@ async def main():
     BOT_USERNAME = bot_info.username
 
     print("🔄 Запуск системного модуля сбора...")
-    await system_tg.start()
+    await system_tg.connect()
+    if not await system_tg.is_user_authorized():
+        await system_tg.disconnect()
+        raise RuntimeError(
+            "TG_SESSION недействительна или Telegram-аккаунт не авторизован. "
+            "Получи новую StringSession и обнови переменную TG_SESSION в Railway."
+        )
     print("✅ Системный модуль сбора активен.")
 
     asyncio.create_task(auto_clean_temp_files())
