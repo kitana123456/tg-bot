@@ -1,6 +1,8 @@
 import asyncio
 import os
+import re
 import sqlite3
+import aiohttp
 from datetime import datetime
 from typing import List, Optional, Dict
 from dotenv import load_dotenv
@@ -35,6 +37,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
+SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
@@ -51,9 +54,6 @@ BOT_USERNAME = ""
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
-
-# Глобальная системная сессия (если создана вручную на диске)
-system_tg = TelegramClient("system_global_session", API_ID, API_HASH)
 
 # =========================================================
 # БАЗА ДАННЫХ
@@ -301,37 +301,52 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# ПОЛУЧЕНИЕ КЛИЕНТА ДЛЯ ПАРСИНГА
+# ВЕБ-ПАРСЕР И МТПРОТО КЛИЕНТ
 # =========================================================
 
-async def get_parser_client(owner_id: int):
-    """
-    Находит доступную ПОЛЬЗОВАТЕЛЬСКУЮ сессию Telethon для сбора комментариев/подарков.
-    """
-    # 1. Проверяем файл локальной сессии system_global_session
+async def http_parse_public_channel(text: str) -> tuple[set, set]:
+    clean_name = text.replace("https://t.me/s/", "").replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "").strip("/")
+    url = f"https://t.me/s/{clean_name}"
+    
+    usernames = set()
+    user_ids = set()
+
     try:
-        if not system_tg.is_connected():
-            await system_tg.connect()
-        if await system_tg.is_user_authorized():
-            me = await system_tg.get_me()
-            if me and not getattr(me, 'bot', False):
-                return system_tg, False
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=10) as resp:
+                if resp.status == 200:
+                    html = await resp.text()
+                    found = re.findall(r'@[a-zA-Z0-9_]{4,32}', html)
+                    for u in found:
+                        if u.lower() not in ["@telegram", f"@{clean_name.lower()}"]:
+                            usernames.add(u)
     except Exception:
         pass
 
-    # 2. Проверяем аккаунты текущего пользователя из базы
-    accs = get_user_accounts(owner_id)
-    
-    # 3. Если у текущего пользователя нет аккаунтов, берем любой доступный из базы
-    if not accs:
-        with sqlite3.connect(DB_PATH) as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT session_string FROM user_accounts LIMIT 5")
-            rows = cursor.fetchall()
-            accs = [(0, "", r[0], None, "", "", "") for r in rows]
+    return usernames, user_ids
 
-    for acc in accs:
-        session_str = acc[2]
+
+async def get_parser_client(owner_id: int):
+    """
+    Проверяет наличие системной или пользовательской MTProto сессии.
+    """
+    if SYSTEM_SESSION_ENV:
+        client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH)
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                return client, True
+            await client.disconnect()
+        except Exception:
+            pass
+
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT session_string FROM user_accounts ORDER BY id DESC")
+        rows = cursor.fetchall()
+
+    for row in rows:
+        session_str = row[0]
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
         try:
             await client.connect()
@@ -1249,14 +1264,31 @@ async def process_channel(message: types.Message):
     status_msg = await message.answer("⏳ Анализ ссылки...")
 
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
+    # --- РЕЖИМ 1: БЕЗ АККАУНТОВ (ВЕБ-ПАРСЕР) ---
     if not parser_client:
-        await status_msg.edit_text(
-            "❌ **Для парсинга нужен хотя бы 1 активный аккаунт в базе!**\n\n"
-            "Пожалуйста, добавьте аккаунт через раздел **«➕ Добавить аккаунт»**.",
+        await status_msg.edit_text("⏳ Сбор данных через публичный веб-парсер...")
+        clean_target = text.replace("https://t.me/s/", "").replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "").strip("/")
+        
+        usernames, user_ids = await http_parse_public_channel(clean_target)
+
+        if not usernames and not user_ids:
+            await status_msg.edit_text("❌ Публичные данные не найдены.")
+            return
+
+        content = "\n".join(sorted(usernames))
+        doc = BufferedInputFile(content.encode("utf-8"), filename=f"parsed_{clean_target}.txt")
+        total = len(usernames)
+
+        await message.answer_document(
+            doc,
+            caption=f"✅ **Собрано юзеров (без аккаунта): {total}**",
             parse_mode="Markdown"
         )
+        await status_msg.delete()
         return
 
+    # --- РЕЖИМ 2: С АККАУНТОМ (ГЛУБОКИЙ ПАРСИНГ МТПРОТО) ---
     try:
         channel = None
 
@@ -1279,7 +1311,7 @@ async def process_channel(message: types.Message):
         if not channel:
             channel = await parser_client.get_entity(text)
 
-        # --- РЕЖИМ 1: ПАРСИНГ ПОДАРКОВ ПОЛЬЗОВАТЕЛЯ ---
+        # РЕЖИМ ПАРСИНГА ПОДАРКОВ ПРОФИЛЯ
         if isinstance(channel, User):
             await status_msg.edit_text("🎁 Сканирование подарков пользователя...")
             usernames, user_ids = set(), set()
@@ -1315,8 +1347,8 @@ async def process_channel(message: types.Message):
 
             total = len(usernames) + len(user_ids)
             doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
-
             preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
+
             await message.answer_document(
                 doc,
                 caption=f"✅ **Дарители подарков ({total}):**\n\n```\n{preview_text}\n```",
@@ -1325,7 +1357,7 @@ async def process_channel(message: types.Message):
             await status_msg.delete()
             return
 
-        # --- РЕЖИМ 2: ПАРСИНГ КОММЕНТАРИЕВ КАНАЛА / ЧАТА ---
+        # РЕЖИМ ПАРСИНГА КОММЕНТАРИЕВ
         full = await parser_client(GetFullChannelRequest(channel=channel))
         linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
 
