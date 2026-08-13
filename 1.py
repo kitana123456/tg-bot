@@ -304,32 +304,13 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# ВЕБ-ПАРСЕР И МТПРОТО КЛИЕНТ
+# МТПРОТО КЛИЕНТ ДЛЯ ПАРСИНГА
 # =========================================================
 
-async def http_parse_public_channel(text: str) -> tuple[set, set]:
-    clean_name = text.replace("https://t.me/s/", "").replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "").strip("/")
-    url = f"https://t.me/s/{clean_name}"
-    
-    usernames = set()
-    user_ids = set()
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=10) as resp:
-                if resp.status == 200:
-                    html_text = await resp.text()
-                    found = re.findall(r'@[a-zA-Z0-9_]{4,32}', html_text)
-                    for u in found:
-                        if u.lower() not in ["@telegram", f"@{clean_name.lower()}"]:
-                            usernames.add(u)
-    except Exception:
-        pass
-
-    return usernames, user_ids
-
-
 async def get_parser_client(owner_id: int):
+    """
+    Ищет активную пользовательскую сессию для сбора комментариев/подарков.
+    """
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH)
         try:
@@ -1235,7 +1216,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
+# УМНЫЙ СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ С АВТО-ВСТУПЛЕНИЕМ
 # =========================================================
 
 @dp.message(F.text == "🔎 Собрать комментарии")
@@ -1245,7 +1226,7 @@ async def ask_channel(message: types.Message):
 
     await message.answer(
         "🔎 <b>Отправьте ссылку или юзернейм:</b>\n"
-        "• <b>Канал / Чат</b>: соберёт комментаторов\n"
+        "• <b>Канал / Чат</b>: соберёт комментаторов (авто-вступление в группы)\n"
         "• <b>Профиль пользователя</b>: соберёт подаривших подарки\n\n"
         "Примеры: <code>@username</code> или <code>https://t.me/...</code>",
         parse_mode="HTML"
@@ -1261,41 +1242,22 @@ async def process_channel(message: types.Message):
     if not await check_access(message):
         return
 
-    status_msg = await message.answer("⏳ Анализ ссылки...")
+    status_msg = await message.answer("⏳ Анализ ссылки и подключение аккаунта...")
 
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
-    # --- РЕЖИМ 1: БЕЗ АККАУНТОВ (ВЕБ-ПАРСЕР) ---
     if not parser_client:
-        await status_msg.edit_text("⏳ Сбор упоминаний из постов (веб-режим)...")
-        clean_target = text.replace("https://t.me/s/", "").replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "").strip("/")
-        
-        usernames, user_ids = await http_parse_public_channel(clean_target)
-
-        if not usernames and not user_ids:
-            await status_msg.edit_text("❌ Публичные данные не найдены.")
-            return
-
-        content = "\n".join(sorted(usernames))
-        doc = BufferedInputFile(content.encode("utf-8"), filename=f"parsed_{clean_target}.txt")
-        total = len(usernames)
-
-        await message.answer_document(
-            doc,
-            caption=(
-                f"✅ <b>Собрано юзеров из постов: {total}</b>\n\n"
-                f"⚠️ <i>Telegram не показывает комментарии на веб-страницах. "
-                f"Чтобы собирать ТЫСЯЧИ комментаторов, добавьте 1 аккаунт через «➕ Добавить аккаунт» или укажите SYSTEM_SESSION в .env.</i>"
-            ),
+        await status_msg.edit_text(
+            "❌ <b>Для сбора комментаторов добавьте 1 аккаунт через «➕ Добавить аккаунт».</b>\n\n"
+            "После добавления аккаунт будет автоматически вступать в каналы/группы и собирать ВСЕХ комментаторов!",
             parse_mode="HTML"
         )
-        await status_msg.delete()
         return
 
-    # --- РЕЖИМ 2: С АККАУНТОМ (ГЛУБОКИЙ ПАРСИНГ МТПРОТО) ---
     try:
         channel = None
 
+        # Вступление по закрытой инвайт-ссылке (t.me/+... или t.me/joinchat/...)
         if "+" in text or "joinchat/" in text:
             invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
             try:
@@ -1305,19 +1267,16 @@ async def process_channel(message: types.Message):
                 elif hasattr(res, 'updates') and hasattr(res.updates, 'chats') and res.updates.chats:
                     channel = res.updates.chats[0]
             except UserAlreadyParticipantError:
-                pass
+                check = await parser_client(CheckChatInviteRequest(invite_hash))
+                channel = getattr(check, 'chat', None)
             except (InviteHashInvalidError, InviteHashExpiredError):
                 await status_msg.edit_text("❌ Недействительная ссылка-приглашение.")
                 return
 
-            if not channel:
-                check = await parser_client(CheckChatInviteRequest(invite_hash))
-                channel = getattr(check, 'chat', None)
-
         if not channel:
             channel = await parser_client.get_entity(text)
 
-        # РЕЖИМ ПАРСИНГА ПОДАРКОВ ПРОФИЛЯ
+        # РЕЖИМ 1: ПАРСИНГ ПОДАРКОВ ПРОФИЛЯ
         if isinstance(channel, User):
             await status_msg.edit_text("🎁 Сканирование подарков пользователя...")
             usernames, user_ids = set(), set()
@@ -1363,29 +1322,43 @@ async def process_channel(message: types.Message):
             await status_msg.delete()
             return
 
-        # РЕЖИМ ПАРСИНГА КОММЕНТАРИЕВ
+        # РЕЖИМ 2: АВТО-ВСТУПЛЕНИЕ И СБОР КОММЕНТАРИЕВ КАНАЛА / ГРУППЫ
+        await status_msg.edit_text("🔄 Вступаю в канал/чат...")
+        try:
+            await parser_client(JoinChannelRequest(channel=channel))
+        except Exception:
+            pass
+
         full = await parser_client(GetFullChannelRequest(channel=channel))
         linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
 
-        discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None) if linked_chat_id else None
+        discussion_chat = None
+        if linked_chat_id:
+            discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
+            if not discussion_chat:
+                try:
+                    discussion_chat = await parser_client.get_entity(linked_chat_id)
+                except Exception:
+                    pass
 
         if not discussion_chat:
             if getattr(channel, 'megagroup', False) or getattr(channel, 'gigagroup', False):
                 discussion_chat = channel
             else:
-                await status_msg.edit_text("❌ У этого канала нет комментариев.")
+                await status_msg.edit_text("❌ У этого канала нет подключенной группы комментариев.")
                 return
 
+        # Вступаем в подключенный чат комментариев
         try:
             await parser_client(JoinChannelRequest(channel=discussion_chat))
         except Exception:
             pass
 
-        await status_msg.edit_text("⏳ Сбор комментаторов (последние 3000 сообщений)...")
+        await status_msg.edit_text("⏳ Идет сбор комментаторов (до 5000 сообщений)...")
         usernames, user_ids = set(), set()
 
-        async for comment in parser_client.iter_messages(discussion_chat, limit=3000):
-            if not comment or (linked_chat_id and not comment.reply_to):
+        async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
+            if not comment:
                 continue
 
             sender = comment.sender
@@ -1407,7 +1380,7 @@ async def process_channel(message: types.Message):
         doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
         total = len(usernames) + len(user_ids)
 
-        await message.answer_document(doc, caption=f"✅ Собрано участников: <b>{total}</b>", parse_mode="HTML")
+        await message.answer_document(doc, caption=f"✅ <b>Готово! Собрано уникальных участника(ов): {total}</b>", parse_mode="HTML")
         await status_msg.delete()
 
     except Exception as e:
