@@ -50,7 +50,7 @@ MAX_ACCOUNTS_PER_USER = 50
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
     raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в .env!")
 
-# Сессия с повышенным таймаутом для обработки и загрузки файлов до 500 МБ
+# Сессия с увеличенным таймаутом для быстрой загрузки медиа/файлов до 500 МБ
 session = AiohttpSession(timeout=1800.0)
 bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher(storage=MemoryStorage())
@@ -1163,22 +1163,18 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
             await event.answer(text, reply_markup=main_keyboard(user_id))
         return
 
+    # Мгновенная отрисовка списка из БД без обращения к SpamBot
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    for acc in accounts:
+        acc_id, phone, _, _, first_name, last_name, username = acc
+        disp_name = format_account_display_name(phone, first_name, last_name, username)
+        kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"acc_info:{acc_id}")])
+
+    text_msg = f"📱 <b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>"
     if target_msg:
-        await target_msg.edit_text("⏳ Загрузка аккаунтов...")
+        await target_msg.edit_text(text_msg, reply_markup=kb, parse_mode="HTML")
     else:
-        target_msg = await event.answer("⏳ Загрузка аккаунтов...")
-
-    async def get_acc_btn(acc):
-        acc_id, phone, session_str, _, first_name, last_name, username = acc
-        emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
-        disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
-        return [InlineKeyboardButton(text=disp_name, callback_data=f"acc_info:{acc_id}")]
-
-    buttons = await asyncio.gather(*[get_acc_btn(acc) for acc in accounts])
-    kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
-
-    await target_msg.edit_text(f"📱 <b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>", reply_markup=kb,
-                               parse_mode="HTML")
+        await event.answer(text_msg, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("acc_info:"))
@@ -1278,7 +1274,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (С АВТО-РОТАЦИЕЙ И ФАЙЛАМИ ДО 500МБ)
+# РАССЫЛКА (МГНОВЕННЫЙ СТАРТ И ПРЯМАЯ ЗАГРУЗКА МЕДИА)
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1292,19 +1288,20 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
         await message.answer("❌ У вас нет подключенных аккаунтов.")
         return
 
-    status_msg = await message.answer(f"⏳ Сканирование аккаунтов...")
-
-    async def get_btn(acc):
-        acc_id, phone, session_str, last_mailed, first_name, last_name, username = acc
-        emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
-        disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
-        return [InlineKeyboardButton(text=disp_name, callback_data=f"mail_acc:{acc_id}")]
-
-    buttons = await asyncio.gather(*[get_btn(acc) for acc in accounts])
-    kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
+    # Мгновенное формирование списка без задержек и долгих опросов SpamBot
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    for acc in accounts:
+        acc_id, phone, _, _, first_name, last_name, username = acc
+        disp_name = format_account_display_name(phone, first_name, last_name, username)
+        kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"mail_acc:{acc_id}")])
 
     await state.set_state(MailingSG.selecting_account)
-    await status_msg.edit_text("📢 <b>Выберите стартовый аккаунт для рассылки:</b>\n<i>(При спамблоке бот автоматически продолжит отправку с ваших других аккаунтов)</i>", reply_markup=kb, parse_mode="HTML")
+    await message.answer(
+        "📢 <b>Выберите стартовый аккаунт для рассылки:</b>\n"
+        "<i>(При спамблоке бот автоматически продолжит отправку с ваших других аккаунтов)</i>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
 
 
 @dp.callback_query(MailingSG.selecting_account, F.data.startswith("mail_acc:"))
@@ -1317,7 +1314,7 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
     ])
 
     prompt_msg = await callback.message.edit_text(
-        "🖼🎥 <b>Загрузка фото/видео/документов (До 20 шт, до 500 МБ каждый):</b>\nЗагружено: <b>0</b>\n\nОтправляйте файлы или нажмите <b>«✅ Перейти к тексту»</b>.",
+        "🖼🎥 <b>Загрузка медиа/файлов (До 20 шт, до 500 МБ):</b>\nЗагружено: <b>0</b>\n\nОтправляйте файлы или нажмите <b>«✅ Перейти к тексту»</b>.",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1423,13 +1420,12 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
 
 async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: int, media_paths: List[str], mail_text: str,
                                  targets: List[str]):
-    # Получаем все аккаунты пользователя для авто-ротации при спамблоке
     all_user_accs = get_user_accounts(user_id)
     if not all_user_accs:
         finish_mailing_record(mailing_id, 0, len(targets), 'error')
         return
 
-    # Очередь аккаунтов: стартовый аккаунт на первом месте, затем остальные
+    # Очередь аккаунтов с приоритетом для выбранного аккаунта
     acc_queue = [acc for acc in all_user_accs if acc[0] == initial_acc_id]
     acc_queue.extend([acc for acc in all_user_accs if acc[0] != initial_acc_id])
 
@@ -1439,7 +1435,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
 
     acc_idx = 0
     current_client = None
-    saved_media = None
+    uploaded_files = []
 
     async def connect_and_prep_acc(acc_tuple):
         acc_id, phone, session_str, _, _, _, _ = acc_tuple
@@ -1447,30 +1443,23 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
         await c.connect()
         if not await c.is_user_authorized():
             await c.disconnect()
-            return None, None
+            return None, []
 
-        s_media = None
+        up_files = []
         if media_paths:
-            try:
-                uploaded_msg = await c.send_file('me', file=media_paths, caption=mail_text)
-                if isinstance(uploaded_msg, list):
-                    s_media = [m.media for m in uploaded_msg if m.media]
-                else:
-                    s_media = uploaded_msg.media
-            except Exception:
-                pass
-        else:
-            try:
-                await c.send_message('me', mail_text)
-            except Exception:
-                pass
+            for p in media_paths:
+                try:
+                    # Быстрая прямая загрузка в один поток без лишней пересылки в 'Избранное'
+                    f = await c.upload_file(p)
+                    up_files.append(f)
+                except Exception:
+                    pass
+        return c, up_files
 
-        return c, s_media
-
-    # Инициализация первого доступного аккаунта из очереди
+    # Подключение первого доступного аккаунта из пула
     while acc_idx < len(acc_queue):
         try:
-            current_client, saved_media = await connect_and_prep_acc(acc_queue[acc_idx])
+            current_client, uploaded_files = await connect_and_prep_acc(acc_queue[acc_idx])
             if current_client:
                 break
         except Exception:
@@ -1492,27 +1481,28 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
 
             while current_client and not sent_successfully:
                 try:
-                    if saved_media:
-                        await current_client.send_file(target, file=saved_media, caption=mail_text)
+                    if uploaded_files:
+                        file_to_send = uploaded_files if len(uploaded_files) > 1 else uploaded_files[0]
+                        await current_client.send_file(target, file=file_to_send, caption=mail_text)
                     else:
                         await current_client.send_message(target, mail_text)
+                    
                     success += 1
                     update_account_last_mailed(acc_queue[acc_idx][0])
                     sent_successfully = True
 
                 except (PeerFloodError, UserBannedInChannelError, ChatWriteForbiddenError):
-                    # Пойман спамблок или блокировка аккаунта! Переключаем аккаунт!
+                    # Моментальное переключение на следующий аккаунт при спамблоке!
                     try:
                         await current_client.disconnect()
                     except Exception:
                         pass
                     current_client = None
 
-                    # Поиск следующего живого аккаунта
                     acc_idx += 1
                     while acc_idx < len(acc_queue):
                         try:
-                            current_client, saved_media = await connect_and_prep_acc(acc_queue[acc_idx])
+                            current_client, uploaded_files = await connect_and_prep_acc(acc_queue[acc_idx])
                             if current_client:
                                 break
                         except Exception:
@@ -1520,20 +1510,18 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
                         acc_idx += 1
 
                     if not current_client:
-                        # Аккаунты закончились
                         break
 
                 except Exception:
-                    # Другие ошибки (несуществующий юзер и т.д.) - пропускаем
                     failed += 1
                     sent_successfully = True
 
             if not current_client:
-                # Закончились доступные рабочие аккаунты
                 break
 
             update_mailing_progress(mailing_id, success, failed, 'running')
-            await asyncio.sleep(4)
+            # Оптимальная быстрая задержка без риска бана (1.5 - 2.5 сек)
+            await asyncio.sleep(random.uniform(1.5, 2.5))
 
     finally:
         if current_client:
@@ -1544,7 +1532,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
 
         active_mailing_tasks.pop(mailing_id, None)
 
-        # Очистка локальных временных файлов
         for path in media_paths:
             try:
                 if os.path.exists(path):
@@ -1559,7 +1546,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
         await bot.send_message(
             user_id,
             f"🏁 <b>Рассылка #{mailing_id} завершена!</b>\n"
-            f"🔄 Переключений аккаунтов из-за спам-блоков: <b>{acc_idx}</b>\n"
+            f"🔄 Авто-переключений аккаунтов (из-за спамблока): <b>{acc_idx}</b>\n"
             f"✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b>",
             parse_mode="HTML"
         )
@@ -1587,7 +1574,7 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text(
         f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\n"
-        f"Материал автоматически рассылается. В случае спамблока бот продолжит с других ваших аккаунтов.",
+        f"Материал загружен и отправляется напрямую. В случае спамблока бот автоматически продолжит отправку с ваших других аккаунтов.",
         parse_mode="HTML"
     )
 
@@ -1667,7 +1654,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     status_msg = await message.answer(f"⏳ Начинаем поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
 
-    # Сбор всех аккаунтов пользователя для пула ротации
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
         sessions_to_use.append(SYSTEM_SESSION_ENV)
