@@ -1,7 +1,6 @@
 import asyncio
 import os
 import sqlite3
-import shutil
 from datetime import datetime
 from typing import List, Optional, Dict
 from dotenv import load_dotenv
@@ -13,22 +12,18 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
-from telethon import TelegramClient, functions
+from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.errors import (
-    PasswordHashInvalidError,
-    PhoneCodeInvalidError,
-    PhoneNumberBannedError,
-    SessionPasswordNeededError,
     PeerFloodError,
-    UserPrivacyRestrictedError,
     UserAlreadyParticipantError,
     InviteHashInvalidError,
     InviteHashExpiredError,
+    SessionPasswordNeededError,
 )
 from telethon.sessions import StringSession
-from telethon.tl.types import User, Channel, Chat
+from telethon.tl.types import User
 
 # =========================================================
 # ИНИЦИАЛИЗАЦИЯ
@@ -57,10 +52,8 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
 
-system_tg = TelegramClient(
-    "system_global_session", API_ID, API_HASH,
-    connection_retries=5, retry_delay=2
-)
+# Глобальная системная сессия (если создана вручную на диске)
+system_tg = TelegramClient("system_global_session", API_ID, API_HASH)
 
 # =========================================================
 # БАЗА ДАННЫХ
@@ -305,6 +298,52 @@ def delete_account_from_db(acc_id: int, owner_id: int):
             (acc_id, owner_id)
         )
         conn.commit()
+
+
+# =========================================================
+# ПОЛУЧЕНИЕ КЛИЕНТА ДЛЯ ПАРСИНГА
+# =========================================================
+
+async def get_parser_client(owner_id: int):
+    """
+    Находит доступную ПОЛЬЗОВАТЕЛЬСКУЮ сессию Telethon для сбора комментариев/подарков.
+    """
+    # 1. Проверяем файл локальной сессии system_global_session
+    try:
+        if not system_tg.is_connected():
+            await system_tg.connect()
+        if await system_tg.is_user_authorized():
+            me = await system_tg.get_me()
+            if me and not getattr(me, 'bot', False):
+                return system_tg, False
+    except Exception:
+        pass
+
+    # 2. Проверяем аккаунты текущего пользователя из базы
+    accs = get_user_accounts(owner_id)
+    
+    # 3. Если у текущего пользователя нет аккаунтов, берем любой доступный из базы
+    if not accs:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT session_string FROM user_accounts LIMIT 5")
+            rows = cursor.fetchall()
+            accs = [(0, "", r[0], None, "", "", "") for r in rows]
+
+    for acc in accs:
+        session_str = acc[2]
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                if me and not getattr(me, 'bot', False):
+                    return client, True
+            await client.disconnect()
+        except Exception:
+            pass
+
+    return None, False
 
 
 # =========================================================
@@ -1010,7 +1049,6 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
     if len(media_paths) >= 20:
         return
 
-    # Скачивание файла локально
     file_id = message.photo[-1].file_id if message.photo else message.video.file_id
     ext = ".jpg" if message.photo else ".mp4"
     filename = f"mail_{message.from_user.id}_{message.message_id}_{len(media_paths)}{ext}"
@@ -1114,7 +1152,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             try:
                 if media_paths:
-                    # Отправка как единого альбома фото/видео через Telethon
                     await client.send_file(target, file=media_paths, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
@@ -1130,7 +1167,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         await client.disconnect()
         active_mailing_tasks.pop(mailing_id, None)
 
-        # Очистка временных медиафайлов рассылки
         for path in media_paths:
             try:
                 if os.path.exists(path):
@@ -1212,13 +1248,22 @@ async def process_channel(message: types.Message):
 
     status_msg = await message.answer("⏳ Анализ ссылки...")
 
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+    if not parser_client:
+        await status_msg.edit_text(
+            "❌ **Для парсинга нужен хотя бы 1 активный аккаунт в базе!**\n\n"
+            "Пожалуйста, добавьте аккаунт через раздел **«➕ Добавить аккаунт»**.",
+            parse_mode="Markdown"
+        )
+        return
+
     try:
         channel = None
 
         if "+" in text or "joinchat/" in text:
             invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
             try:
-                res = await system_tg(ImportChatInviteRequest(invite_hash))
+                res = await parser_client(ImportChatInviteRequest(invite_hash))
                 if hasattr(res, 'chats') and res.chats:
                     channel = res.chats[0]
             except UserAlreadyParticipantError:
@@ -1228,11 +1273,11 @@ async def process_channel(message: types.Message):
                 return
 
             if not channel:
-                check = await system_tg(CheckChatInviteRequest(invite_hash))
+                check = await parser_client(CheckChatInviteRequest(invite_hash))
                 channel = getattr(check, 'chat', None)
 
         if not channel:
-            channel = await system_tg.get_entity(text)
+            channel = await parser_client.get_entity(text)
 
         # --- РЕЖИМ 1: ПАРСИНГ ПОДАРКОВ ПОЛЬЗОВАТЕЛЯ ---
         if isinstance(channel, User):
@@ -1241,14 +1286,14 @@ async def process_channel(message: types.Message):
 
             try:
                 from telethon.tl.functions.payments import GetSavedStarGiftsRequest
-                res = await system_tg(GetSavedStarGiftsRequest(peer=channel, offset='', limit=100))
+                res = await parser_client(GetSavedStarGiftsRequest(peer=channel, offset='', limit=100))
                 gifts = getattr(res, 'gifts', [])
 
                 for gift in gifts:
                     from_id = getattr(gift, 'from_id', None)
                     if from_id:
                         try:
-                            sender_ent = await system_tg.get_entity(from_id)
+                            sender_ent = await parser_client.get_entity(from_id)
                             if isinstance(sender_ent, User):
                                 if sender_ent.username:
                                     usernames.add("@" + sender_ent.username)
@@ -1271,7 +1316,7 @@ async def process_channel(message: types.Message):
             total = len(usernames) + len(user_ids)
             doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
 
-            preview_text = "\n".join(list(usernames)[:15])
+            preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
             await message.answer_document(
                 doc,
                 caption=f"✅ **Дарители подарков ({total}):**\n\n```\n{preview_text}\n```",
@@ -1281,7 +1326,7 @@ async def process_channel(message: types.Message):
             return
 
         # --- РЕЖИМ 2: ПАРСИНГ КОММЕНТАРИЕВ КАНАЛА / ЧАТА ---
-        full = await system_tg(GetFullChannelRequest(channel=channel))
+        full = await parser_client(GetFullChannelRequest(channel=channel))
         linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
 
         discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None) if linked_chat_id else None
@@ -1294,14 +1339,14 @@ async def process_channel(message: types.Message):
                 return
 
         try:
-            await system_tg(JoinChannelRequest(channel=discussion_chat))
+            await parser_client(JoinChannelRequest(channel=discussion_chat))
         except Exception:
             pass
 
         await status_msg.edit_text("⏳ Сбор комментаторов (последние 3000 сообщений)...")
         usernames, user_ids = set(), set()
 
-        async for comment in system_tg.iter_messages(discussion_chat, limit=3000):
+        async for comment in parser_client.iter_messages(discussion_chat, limit=3000):
             if not comment or (linked_chat_id and not comment.reply_to):
                 continue
 
@@ -1329,6 +1374,9 @@ async def process_channel(message: types.Message):
 
     except Exception as e:
         await status_msg.edit_text(f"❌ Ошибка:\n`{e}`", parse_mode="Markdown")
+    finally:
+        if should_disconnect and parser_client:
+            await parser_client.disconnect()
 
 
 # =========================================================
@@ -1342,18 +1390,12 @@ async def main():
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
 
-    print("🔄 Запуск системного модуля...")
-    # Используем BOT_TOKEN для автоматического входа без интерактивного запроса в консоли
-    await system_tg.start(bot_token=BOT_TOKEN)
-    print("✅ Модуль сбора активен.")
-
     asyncio.create_task(auto_clean_temp_files())
-    print(f"✅ Бот @{BOT_USERNAME} запущен.")
+    print(f"✅ Бот @{BOT_USERNAME} успешно запущен.")
 
     try:
         await dp.start_polling(bot)
     finally:
-        await system_tg.disconnect()
         await bot.session.close()
 
 
