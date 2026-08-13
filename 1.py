@@ -19,6 +19,8 @@ from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboar
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest
+from telethon.tl.types import InputPhoneContact, User
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -27,7 +29,6 @@ from telethon.errors import (
     SessionPasswordNeededError,
 )
 from telethon.sessions import StringSession
-from telethon.tl.types import User
 
 # =========================================================
 # ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
@@ -360,6 +361,10 @@ class MailingSG(StatesGroup):
     confirm = State()
 
 
+class PhoneSearchSG(StatesGroup):
+    waiting_for_phones = State()
+
+
 # =========================================================
 # УМНЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
 # =========================================================
@@ -665,7 +670,10 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
 
 def main_keyboard(user_id: int = 0):
     kb = [
-        [types.KeyboardButton(text="🔎 Собрать комментарии")],
+        [
+            types.KeyboardButton(text="🔎 Собрать комментарии"),
+            types.KeyboardButton(text="📱 Поиск по номерам")
+        ],
         [
             types.KeyboardButton(text="➕ Добавить аккаунт"),
             types.KeyboardButton(text="📱 Мои аккаунты")
@@ -1249,7 +1257,6 @@ async def process_account_appeal(callback: types.CallbackQuery):
             [InlineKeyboardButton(text="✅ Я прошёл капчу", callback_data=f"finish_appeal:{acc_id}")],
             [InlineKeyboardButton(text="🔙 К аккаунту", callback_data=f"acc_info:{acc_id}")]
         ])
-        # Присылаем ТОЛЬКО ссылку для прохождения капчи
         await callback.message.edit_text(verification_url, reply_markup=kb, disable_web_page_preview=False)
     else:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data=f"acc_info:{acc_id}")]])
@@ -1533,6 +1540,177 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
 async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text("❌ Рассылка отменена.")
+
+
+# =========================================================
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
+# =========================================================
+
+@dp.message(F.text == "📱 Поиск по номерам")
+async def phone_search_cmd(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        return
+
+    await state.set_state(PhoneSearchSG.waiting_for_phones)
+    await message.answer(
+        "📱 <b>Поиск аккаунтов по номерам телефонов:</b>\n\n"
+        "Отправьте номера телефонов <b>в столбик</b> (со знаком <code>+</code>) "
+        "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
+        "Пример:\n"
+        "<code>+79991234567</code>\n"
+        "<code>+380991234567</code>",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(PhoneSearchSG.waiting_for_phones, F.text | F.document)
+async def process_phone_search_input(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        await state.clear()
+        return
+
+    phones_raw = []
+
+    if message.document:
+        if not message.document.file_name.endswith(('.txt', '.csv')):
+            await message.answer("❌ Пожалуйста, отправьте файл в формате .txt")
+            return
+
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_{message.from_user.id}_{message.document.file_name}")
+        await bot.download(message.document, destination=file_path)
+
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                phones_raw = f.readlines()
+        except Exception as e:
+            await message.answer(f"❌ Ошибка чтения файла: {html.escape(str(e))}")
+            await state.clear()
+            return
+        finally:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+    elif message.text:
+        phones_raw = message.text.strip().split("\n")
+
+    # Нормализация номеров телефонов
+    cleaned_phones = []
+    for line in phones_raw:
+        line_clean = line.strip()
+        if not line_clean:
+            continue
+        # Удаляем все символы кроме цифр и плюса
+        phone = re.sub(r'[^\d+]', '', line_clean)
+        if not phone.startswith("+"):
+            phone = "+" + phone
+        if len(phone) >= 8:  # Минимальная длина номера с кодом страны
+            cleaned_phones.append(phone)
+
+    # Удаляем дубликаты с сохранением порядка
+    cleaned_phones = list(dict.fromkeys(cleaned_phones))
+
+    if not cleaned_phones:
+        await message.answer("❌ Номера телефонов не найдены. Попробуйте снова:")
+        return
+
+    status_msg = await message.answer(f"⏳ Начинаем поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
+
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+    if not parser_client:
+        await status_msg.edit_text(
+            "❌ <b>Для работы этой функции добавьте хотя бы 1 аккаунт через «➕ Добавить аккаунт».</b>",
+            parse_mode="HTML"
+        )
+        await state.clear()
+        return
+
+    results = []
+    found_count = 0
+    not_found_count = 0
+
+    try:
+        # Обработка номеров частями по 50 штук (чтобы избежать жестких лимитов Telegram)
+        chunk_size = 50
+        for i in range(0, len(cleaned_phones), chunk_size):
+            chunk = cleaned_phones[i:i + chunk_size]
+
+            contacts_to_import = [
+                InputPhoneContact(
+                    client_id=idx,
+                    phone=ph,
+                    first_name=f"Check_{idx}",
+                    last_name=""
+                )
+                for idx, ph in enumerate(chunk)
+            ]
+
+            try:
+                res = await parser_client(ImportContactsRequest(contacts=contacts_to_import))
+                
+                # Карта найденных пользователей {user_id: user_object}
+                users_map = {u.id: u for u in getattr(res, 'users', [])}
+                imported_map = {}
+
+                for imp in getattr(res, 'imported', []):
+                    imported_map[imp.client_id] = imp.user_id
+
+                for idx, ph in enumerate(chunk):
+                    if idx in imported_map:
+                        uid = imported_map[idx]
+                        u_obj = users_map.get(uid)
+                        if u_obj:
+                            found_count += 1
+                            username_str = f"@{u_obj.username}" if getattr(u_obj, 'username', None) else "Без юзернейма"
+                            first_name = getattr(u_obj, 'first_name', '') or ''
+                            last_name = getattr(u_obj, 'last_name', '') or ''
+                            full_name = f"{first_name} {last_name}".strip() or "Без имени"
+                            
+                            line_res = f"{ph} | {username_str} | ID: {u_obj.id} | {full_name}"
+                            results.append(line_res)
+                        else:
+                            not_found_count += 1
+                            results.append(f"{ph} | Не найден в Telegram")
+                    else:
+                        not_found_count += 1
+                        results.append(f"{ph} | Не найден в Telegram")
+
+                # Очистка добавленных контактов из телефонной книги аккаунта
+                if res.users:
+                    try:
+                        await parser_client(DeleteContactsRequest(id=[u.id for u in res.users]))
+                    except Exception:
+                        pass
+
+            except Exception as ex:
+                for ph in chunk:
+                    not_found_count += 1
+                    results.append(f"{ph} | Ошибка проверки: {str(ex)}")
+
+            await asyncio.sleep(2)
+
+        # Формирование TXT-файла с результатами
+        file_content = "\n".join(results)
+        doc = BufferedInputFile(
+            file_content.encode("utf-8"),
+            filename=f"phone_search_results_{message.from_user.id}.txt"
+        )
+
+        caption = (
+            f"✅ <b>Поиск по номерам завершен!</b>\n\n"
+            f"📱 Всего номеров: <b>{len(cleaned_phones)}</b>\n"
+            f"🎯 Найдено аккаунтов: <b>{found_count}</b>\n"
+            f"❌ Не найдено: <b>{not_found_count}</b>\n\n"
+            f"📁 <i>Результаты сохранены в TXT файле ниже.</i>"
+        )
+
+        await message.answer_document(doc, caption=caption, parse_mode="HTML")
+        await status_msg.delete()
+
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Произошла ошибка во время поиска:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+    finally:
+        await state.clear()
+        if should_disconnect and parser_client:
+            await parser_client.disconnect()
 
 
 # =========================================================
