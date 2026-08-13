@@ -321,15 +321,17 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# ДИНАМИЧЕСКИЙ КЛИЕНТ ДЛЯ ПОИСКА (С ФОЛБЭКОМ)
+# ГЛОБАЛЬНЫЙ КЛИЕНТ ДЛЯ ПАРСИНГА БЕЗ АВТОРИЗАЦИИ ПОЛЬЗОВАТЕЛЯ
 # =========================================================
 
-async def get_working_client(user_id: int) -> Optional[TelegramClient]:
+async def get_global_parsing_client() -> Optional[TelegramClient]:
     """
-    Возвращает клиент system_tg, если он авторизован.
-    В противном случае пытается подключить первый доступный аккаунт из базы данных.
+    Возвращает системный клиент или ЛЮБОЙ доступный рабочий аккаунт из базы.
+    Пользователю больше НЕ НУЖНО добавлять свой аккаунт для парсинга!
     """
     global system_tg
+
+    # 1. Проверяем главный системный клиент из TG_SESSION
     if system_tg:
         try:
             if not system_tg.is_connected():
@@ -339,9 +341,9 @@ async def get_working_client(user_id: int) -> Optional[TelegramClient]:
         except Exception:
             pass
 
-    # Фолбэк на аккаунты пользователя или все аккаунты из БД
-    accounts = get_user_accounts(user_id) or get_all_accounts()
-    for acc in accounts:
+    # 2. Если системного клиента нет, берем ЛЮБОЙ подключенный аккаунт из базы бота
+    all_accs = get_all_accounts()
+    for acc in all_accs:
         session_str = acc[2]
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
         try:
@@ -351,6 +353,7 @@ async def get_working_client(user_id: int) -> Optional[TelegramClient]:
             await client.disconnect()
         except Exception:
             pass
+
     return None
 
 
@@ -940,7 +943,7 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
     await state.clear()
     accounts = get_user_accounts(message.from_user.id)
     if not accounts:
-        await message.answer("❌ Нет аккаунтов для рассылки.")
+        await message.answer("❌ У вас нет привязанных аккаунтов для рассылки! Сначала добавьте аккаунт через кнопку «➕ Добавить аккаунт».")
         return
 
     status_msg = await message.answer(f"⏳ Сканирование {len(accounts)} аккаунтов...")
@@ -1128,7 +1131,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ ПОИСК (КОММЕНТАРИИ В КАНАЛАХ + ПОДАРКИ В АККАУНТАХ)
+# УНИВЕРСАЛЬНЫЙ ПОИСК БЕЗ ВХОДА В АККАУНТ ДЛЯ ПОЛЬЗОВАТЕЛЕЙ
 # =========================================================
 
 @dp.message(F.text == "🔎 Поиск по ссылке / комментариям")
@@ -1138,7 +1141,8 @@ async def ask_target(message: types.Message):
     await message.answer(
         "Отправьте ссылку на Канал, Чат или Пользователя:\n\n"
         "• **Канал / Чат:** `@channel` или `https://t.me/joinchat/...` (Сбор комментаторов)\n"
-        "• **Пользователь:** `@username` или `https://t.me/username` (Анализ профиля и Подарков)",
+        "• **Пользователь:** `@username` или `https://t.me/username` (Анализ профиля и Подарков)\n\n"
+        "ℹ️ _Авторизация не требуется — сбор выполняется через сервера бота._",
         parse_mode="Markdown"
     )
 
@@ -1151,11 +1155,11 @@ async def process_target_link(message: types.Message):
     if not await check_access(message):
         return
 
-    tg_client = await get_working_client(message.from_user.id)
+    tg_client = await get_global_parsing_client()
     if not tg_client:
         await message.answer(
-            "❌ Нет доступных аккаунтов для сбора!\n"
-            "Добавьте хотя бы 1 рабочий аккаунт через кнопку **«➕ Добавить аккаунт»**.",
+            "⏳ **Сервис парсинга временно недоступен.**\n"
+            "Администратор еще не загрузил рабочие аккаунты для общего сбора.",
             parse_mode="Markdown"
         )
         return
@@ -1271,7 +1275,6 @@ async def main():
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
 
-    # Инициализация системного клиента с мягкой проверкой
     if system_tg:
         try:
             await system_tg.connect()
@@ -1284,7 +1287,7 @@ async def main():
 
     asyncio.create_task(auto_clean_temp_files())
     print(f"✅ Бот @{BOT_USERNAME} запущен.")
-    
+
     try:
         await dp.start_polling(bot)
     finally:
