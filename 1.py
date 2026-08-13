@@ -784,7 +784,7 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДОБАВЛЕНИЕ АККАУНТА (С АВТО-ОДОБРЕНИЕМ ДОСТУПА)
+# ДОБАВЛЕНИЕ АККАУНТА (ИСПРАВЛЕНО И ОПТИМИЗИРОВАНО)
 # =========================================================
 
 @dp.message(F.text == "➕ Добавить аккаунт")
@@ -844,13 +844,20 @@ async def process_code(message: types.Message, state: FSMContext):
             username=getattr(me, 'username', '') or ""
         )
 
-        # АВТОМАТИЧЕСКОЕ РАЗРЕШЕНИЕ ДОСТУПА В БОТ
+        # Авто-разрешение доступа в базу данных
         set_user_access_status(message.from_user.id, "approved")
         if me and getattr(me, 'id', None):
             set_user_access_status(me.id, "approved")
 
         await state.clear()
-        await status_msg.edit_text(
+        
+        # Исправление ошибки edit_text: удаляем промежуточное сообщение и отправляем новое с нижним меню
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        await message.answer(
             f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
             f"✅ Доступ к боту автоматически разрешен.",
             reply_markup=main_keyboard(message.from_user.id),
@@ -888,13 +895,20 @@ async def process_2fa(message: types.Message, state: FSMContext):
             username=getattr(me, 'username', '') or ""
         )
 
-        # АВТОМАТИЧЕСКОЕ РАЗРЕШЕНИЕ ДОСТУПА В БОТ
+        # Авто-разрешение доступа в базу данных
         set_user_access_status(message.from_user.id, "approved")
         if me and getattr(me, 'id', None):
             set_user_access_status(me.id, "approved")
 
         await state.clear()
-        await status_msg.edit_text(
+
+        # Исправление ошибки edit_text: удаляем промежуточное сообщение и отправляем новое с нижним меню
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+        await message.answer(
             f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
             f"✅ Доступ к боту автоматически разрешен.",
             reply_markup=main_keyboard(message.from_user.id),
@@ -1160,12 +1174,11 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     was_cancelled = False
 
     try:
-        # 1. ЗАГРУЖАЕМ ПОСТ ВСЕГО 1 РАЗ В "ИЗБРАННОЕ" ('me') АКТИВНОГО АККАУНТА
+        # Загружаем медиа 1 раз в "Избранное" пользователя
         saved_media = None
         if media_paths:
             uploaded_msg = await client.send_file('me', file=media_paths, caption=mail_text)
             
-            # Удаляем локальные временные файлы СРАЗУ ПОСЛЕ 1-Й ЗАГРУЗКИ (больше трафик не расходуется)
             for path in media_paths:
                 try:
                     if os.path.exists(path):
@@ -1181,7 +1194,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         else:
             await client.send_message('me', mail_text)
 
-        # 2. МГНОВЕННО РАССЫЛАЕМ ПОЛЬЗОВАТЕЛЯМ НАПРЯМУЮ С СЕРВЕРОВ TELEGRAM (ВНУТРИОБЛАЧНАЯ КОПИЯ)
+        # Рассылка пользователям напрямую с серверов Telegram
         for target in targets:
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
@@ -1189,7 +1202,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             try:
                 if saved_media:
-                    # Серверы Telegram копируют файлы мгновенно без повторных загрузок
                     await client.send_file(target, file=saved_media, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
