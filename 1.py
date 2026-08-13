@@ -30,7 +30,7 @@ from telethon.errors import (
     InviteHashExpiredError,
 )
 from telethon.sessions import StringSession
-from telethon.tl.types import User, Channel, Chat
+from telethon.tl.types import User
 
 # =========================================================
 # ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
@@ -60,15 +60,11 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
 
+system_tg: Optional[TelegramClient] = None
 if TG_SESSION:
     system_tg = TelegramClient(
         StringSession(TG_SESSION), API_ID, API_HASH,
-        connection_retries=5, retry_delay=2
-    )
-else:
-    system_tg = TelegramClient(
-        "system_global_session", API_ID, API_HASH,
-        connection_retries=5, retry_delay=2
+        connection_retries=3, retry_delay=2
     )
 
 
@@ -300,6 +296,13 @@ def get_user_accounts(owner_id: int):
         return cursor.fetchall()
 
 
+def get_all_accounts():
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT id, phone, session_string FROM user_accounts")
+        return cursor.fetchall()
+
+
 def get_account_by_id(acc_id: int, owner_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -315,6 +318,40 @@ def delete_account_from_db(acc_id: int, owner_id: int):
         cursor = conn.cursor()
         cursor.execute("DELETE FROM user_accounts WHERE id = ? AND owner_id = ?", (acc_id, owner_id))
         conn.commit()
+
+
+# =========================================================
+# ДИНАМИЧЕСКИЙ КЛИЕНТ ДЛЯ ПОИСКА (С ФОЛБЭКОМ)
+# =========================================================
+
+async def get_working_client(user_id: int) -> Optional[TelegramClient]:
+    """
+    Возвращает клиент system_tg, если он авторизован.
+    В противном случае пытается подключить первый доступный аккаунт из базы данных.
+    """
+    global system_tg
+    if system_tg:
+        try:
+            if not system_tg.is_connected():
+                await system_tg.connect()
+            if await system_tg.is_user_authorized():
+                return system_tg
+        except Exception:
+            pass
+
+    # Фолбэк на аккаунты пользователя или все аккаунты из БД
+    accounts = get_user_accounts(user_id) or get_all_accounts()
+    for acc in accounts:
+        session_str = acc[2]
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                return client
+            await client.disconnect()
+        except Exception:
+            pass
+    return None
 
 
 # =========================================================
@@ -1058,7 +1095,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         report = f"🏁 **Рассылка #{mailing_id} завершена!**\n✅ Успешно: **{success}** | ❌ Ошибок: **{failed}**"
         await bot.send_message(user_id, report, parse_mode="Markdown")
 
-    except Exception as e:
+    except Exception:
         finish_mailing_record(mailing_id, 0, len(targets), 'error')
     finally:
         await client.disconnect()
@@ -1114,6 +1151,15 @@ async def process_target_link(message: types.Message):
     if not await check_access(message):
         return
 
+    tg_client = await get_working_client(message.from_user.id)
+    if not tg_client:
+        await message.answer(
+            "❌ Нет доступных аккаунтов для сбора!\n"
+            "Добавьте хотя бы 1 рабочий аккаунт через кнопку **«➕ Добавить аккаунт»**.",
+            parse_mode="Markdown"
+        )
+        return
+
     status_msg = await message.answer("⏳ Анализ ссылки...")
 
     try:
@@ -1121,7 +1167,7 @@ async def process_target_link(message: types.Message):
         if "+" in text or "joinchat/" in text:
             hash_str = text.split("+")[-1].split("?")[0] if "+" in text else text.split("joinchat/")[-1].split("?")[0]
             try:
-                res = await system_tg(ImportChatInviteRequest(hash_str))
+                res = await tg_client(ImportChatInviteRequest(hash_str))
                 entity = res.chats[0] if hasattr(res, 'chats') and res.chats else None
             except UserAlreadyParticipantError:
                 pass
@@ -1129,7 +1175,7 @@ async def process_target_link(message: types.Message):
                 pass
 
         if not entity:
-            entity = await system_tg.get_entity(text)
+            entity = await tg_client.get_entity(text)
 
         # 1. ОБРАБОТКА ЛИЧНОГО АККАУНТА (ПОЛЬЗОВАТЕЛЯ)
         if isinstance(entity, User):
@@ -1142,8 +1188,7 @@ async def process_target_link(message: types.Message):
 
             gifts_summary = []
             try:
-                # Запрос списка подарков (Telegram Star Gifts API)
-                res = await system_tg(functions.payments.GetSavedStarGiftsRequest(
+                res = await tg_client(functions.payments.GetSavedStarGiftsRequest(
                     peer=entity, offset="", limit=100
                 ))
                 gifts = getattr(res, 'gifts', [])
@@ -1165,7 +1210,7 @@ async def process_target_link(message: types.Message):
             return
 
         # 2. ОБРАБОТКА КАНАЛА ИЛИ ЧАТА (СБОР КОММЕНТАРИЕВ)
-        full = await system_tg(GetFullChannelRequest(channel=entity))
+        full = await tg_client(GetFullChannelRequest(channel=entity))
         linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
 
         discussion_chat = None
@@ -1179,14 +1224,14 @@ async def process_target_link(message: types.Message):
             return
 
         try:
-            await system_tg(JoinChannelRequest(channel=discussion_chat))
+            await tg_client(JoinChannelRequest(channel=discussion_chat))
         except Exception:
             pass
 
         await status_msg.edit_text("⏳ Сбор комментаторов (последние 2000 сообщений)...")
         usernames, user_ids = set(), set()
 
-        async for comment in system_tg.iter_messages(discussion_chat, limit=2000):
+        async for comment in tg_client.iter_messages(discussion_chat, limit=2000):
             if not comment or (linked_chat_id and not comment.reply_to):
                 continue
             sender = comment.sender
@@ -1211,7 +1256,7 @@ async def process_target_link(message: types.Message):
         await status_msg.delete()
 
     except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка:\n`{e}`", parse_mode="Markdown")
+        await status_msg.edit_text(f"❌ Ошибка при обработке:\n`{e}`", parse_mode="Markdown")
 
 
 # =========================================================
@@ -1226,17 +1271,24 @@ async def main():
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
 
-    await system_tg.connect()
-    if not await system_tg.is_user_authorized():
-        if TG_SESSION:
-            await system_tg.disconnect()
-            raise RuntimeError("❌ Переменная TG_SESSION недействительна!")
-        else:
-            await system_tg.start()
+    # Инициализация системного клиента с мягкой проверкой
+    if system_tg:
+        try:
+            await system_tg.connect()
+            if not await system_tg.is_user_authorized():
+                print("⚠️ TG_SESSION в .env не авторизована! Поиск будет автоматически использовать добавленные аккаунты из базы.")
+            else:
+                print("✅ Системный клиент TG_SESSION успешно подключен.")
+        except Exception as e:
+            print(f"⚠️ Ошибка подключения TG_SESSION: {e}")
 
     asyncio.create_task(auto_clean_temp_files())
     print(f"✅ Бот @{BOT_USERNAME} запущен.")
-    await dp.start_polling(bot)
+    
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
