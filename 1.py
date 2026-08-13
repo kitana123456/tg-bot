@@ -64,7 +64,6 @@ if os.path.dirname(DB_PATH):
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
-# Хранение оставшихся данных приостановленных рассылок: mailing_id -> dict
 paused_mailings_data: Dict[int, dict] = {}
 
 
@@ -315,7 +314,7 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# МТПРОТО КЛИЕНТ ДЛЯ ПАРСИНГА
+# МТПРОТО КЛИЕНТ ДЛЯ ПАРСИНГА И СКАЧИВАНИЯ
 # =========================================================
 
 async def get_parser_client(owner_id: int):
@@ -331,8 +330,11 @@ async def get_parser_client(owner_id: int):
 
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT session_string FROM user_accounts ORDER BY id DESC")
+        cursor.execute("SELECT session_string FROM user_accounts WHERE owner_id = ? ORDER BY id DESC", (owner_id,))
         rows = cursor.fetchall()
+        if not rows:
+            cursor.execute("SELECT session_string FROM user_accounts ORDER BY id DESC")
+            rows = cursor.fetchall()
 
     for row in rows:
         session_str = row[0]
@@ -1286,7 +1288,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА С ДЕТЕКЦИЕЙ БАНА И АВТО-ПЕРЕКЛЮЧЕНИЕМ
+# РАССЫЛКА С ИНТЕРВАЛОМ 3 СЕКУНДЫ И АВТО-ПЕРЕКЛЮЧЕНИЕМ
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1325,7 +1327,7 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
     ])
 
     prompt_msg = await callback.message.edit_text(
-        "🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>0</b>\n\nОтправляйте медиа или нажмите <b>«✅ Перейти к тексту»</b>.",
+        "🖼🎥 <b>Загрузка фото/видео/файлов (До 20 шт, размер до 1-2 ГБ):</b>\nЗагружено: <b>0</b>\n\nОтправляйте медиа или нажмите <b>«✅ Перейти к тексту»</b>.",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1334,7 +1336,7 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
     await state.set_state(MailingSG.waiting_for_media)
 
 
-@dp.message(MailingSG.waiting_for_media, F.photo | F.video)
+@dp.message(MailingSG.waiting_for_media, F.photo | F.video | F.document)
 async def process_mailing_media(message: types.Message, state: FSMContext):
     data = await state.get_data()
     media_paths: List[str] = data.get("media_paths", [])
@@ -1343,24 +1345,88 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
     if len(media_paths) >= 20:
         return
 
-    file_id = message.photo[-1].file_id if message.photo else message.video.file_id
-    ext = ".jpg" if message.photo else ".mp4"
+    ext = ".jpg"
+    if message.photo:
+        ext = ".jpg"
+    elif message.video:
+        ext = ".mp4"
+    elif message.document:
+        if message.document.file_name:
+            ext = os.path.splitext(message.document.file_name)[1]
+        else:
+            ext = ".mp4"
+
     filename = f"mail_{message.from_user.id}_{message.message_id}_{len(media_paths)}{ext}"
     filepath = os.path.join(TEMP_PHOTOS_DIR, filename)
 
+    status_download = await message.answer("⏳ Скачивание медиафайла...")
+    downloaded = False
+
     try:
-        await bot.download(file_id, destination=filepath)
+        file_id = None
+        if message.photo:
+            file_id = message.photo[-1].file_id
+        elif message.video:
+            file_id = message.video.file_id
+        elif message.document:
+            file_id = message.document.file_id
+
+        if file_id:
+            file_info = await bot.get_file(file_id)
+            if file_info.file_size and file_info.file_size < 20 * 1024 * 1024:
+                await bot.download_file(file_info.file_path, destination=filepath)
+                downloaded = True
+    except Exception:
+        downloaded = False
+
+    if not downloaded:
+        try:
+            await status_download.edit_text("⏳ Файл более 20МБ! Загрузка через MTProto без ограничений...")
+        except Exception:
+            pass
+
+        parser_client, should_disc = await get_parser_client(message.from_user.id)
+        if parser_client:
+            try:
+                me_bot = await bot.get_me()
+                bot_ent = await parser_client.get_entity(me_bot.username)
+
+                t_msg = await parser_client.get_messages(bot_ent, ids=message.message_id)
+                if not t_msg or not t_msg.media:
+                    async for m in parser_client.iter_messages(bot_ent, limit=5):
+                        if m.media:
+                            t_msg = m
+                            break
+
+                if t_msg and t_msg.media:
+                    await parser_client.download_media(t_msg, file=filepath)
+                    if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
+                        downloaded = True
+            except Exception as e:
+                print(f"Ошибка MTProto скачивания: {e}")
+            finally:
+                if should_disc:
+                    await parser_client.disconnect()
+
+    try:
+        await status_download.delete()
+    except Exception:
+        pass
+
+    if downloaded and os.path.exists(filepath):
         media_paths.append(filepath)
         await state.update_data(media_paths=media_paths)
-    except Exception as e:
-        print(f"Ошибка скачивания медиа: {e}")
+    else:
+        await message.answer("❌ Не удалось скачать файл. Убедитесь, что у вас привязан хотя бы 1 аккаунт!")
+        return
 
     if prompt_msg_id:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="✅ Перейти к тексту", callback_data="mail_media_done")]])
         try:
+            size_mb = round(os.path.getsize(filepath) / (1024 * 1024), 1)
             await bot.edit_message_text(
-                f"🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>{len(media_paths)}</b> файлов\n\nОтправляйте ещё или нажимайте кнопку.",
+                f"🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>{len(media_paths)}</b> файлов (последний: {size_mb} МБ)\n\nОтправляйте ещё или нажимайте кнопку.",
                 chat_id=message.chat.id,
                 message_id=prompt_msg_id,
                 reply_markup=kb,
@@ -1412,7 +1478,8 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
         f"📋 <b>Подтверждение рассылки:</b>\n"
         f"👥 Получателей: <b>{len(targets)}</b>\n"
         f"🖼🎥 Медиафайлов: <b>{len(media_paths)}</b>\n"
-        f"✍️ Длина текста: <b>{len(mail_text)}</b> символов",
+        f"✍️ Длина текста: <b>{len(mail_text)}</b> символов\n"
+        f"⏱ Задержка между отправками: <b>3 сек</b>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1457,7 +1524,6 @@ async def run_background_mailing(
     try:
         saved_media = None
         if media_paths:
-            # Загружаем медиа в Избранное
             uploaded_msg = await client.send_file('me', file=media_paths, caption=mail_text)
             if isinstance(uploaded_msg, list):
                 saved_media = [m.media for m in uploaded_msg if m.media]
@@ -1478,19 +1544,18 @@ async def run_background_mailing(
                 else:
                     await client.send_message(target, mail_text)
                 success += 1
-            except (PeerFloodError, UserBannedInChannelError) as e:
+            except (PeerFloodError, UserBannedInChannelError):
                 is_spamblocked = True
                 spamblock_reason = "Спам-блок (PeerFloodError)"
                 remaining_targets = targets[idx:]
                 break
-            except (UserDeactivatedError, UserDeactivatedBanError, AuthKeyUnregisteredError) as e:
+            except (UserDeactivatedError, UserDeactivatedBanError, AuthKeyUnregisteredError):
                 is_spamblocked = True
                 spamblock_reason = "Аккаунт заблокирован или сессия завершена"
                 remaining_targets = targets[idx:]
                 break
             except Exception as e:
                 err_str = str(e).lower()
-                # Проверка по ключевым словам ограничений Telegram
                 if any(kw in err_str for kw in ["flood", "spam", "deactivated", "banned", "restricted", "session_revoked"]):
                     is_spamblocked = True
                     spamblock_reason = f"Ограничение Telegram: {html.escape(str(e))}"
@@ -1500,17 +1565,17 @@ async def run_background_mailing(
                     failed += 1
 
             update_mailing_progress(mailing_id, success, failed, 'running')
-            await asyncio.sleep(4)
+            
+            # УСТАНОВЛЕН ИНТЕРВАЛ 3 СЕКУНДЫ
+            await asyncio.sleep(3)
 
     finally:
         await client.disconnect()
         active_mailing_tasks.pop(mailing_id, None)
 
-    # ОБРАБОТКА ОБНАРУЖЕННОГО СПАМ-БЛОКА
     if is_spamblocked:
         finish_mailing_record(mailing_id, success, failed, 'paused_spam_block')
 
-        # Сохраняем состояние приостановленной рассылки
         paused_mailings_data[mailing_id] = {
             "user_id": user_id,
             "media_paths": media_paths,
@@ -1522,7 +1587,6 @@ async def run_background_mailing(
             "blocked_acc_phone": phone
         }
 
-        # Получаем другие привязанные аккаунты пользователя
         user_accounts = get_user_accounts(user_id)
         other_accounts = [acc for acc in user_accounts if acc[0] != acc_id]
 
@@ -1560,13 +1624,11 @@ async def run_background_mailing(
             pass
         return
 
-    # Обычное завершение или остановка пользователем
     final_status = 'stopped' if was_cancelled else 'completed'
     finish_mailing_record(mailing_id, success, failed, final_status)
     if success > 0:
         update_account_last_mailed(acc_id)
 
-    # Удаляем временные файлы медиа только при полном завершении
     for path in media_paths:
         try:
             if os.path.exists(path):
@@ -1619,19 +1681,16 @@ async def process_resume_mailing(callback: types.CallbackQuery):
         await callback.answer("❌ Данные рассылки не найдены или устарели.", show_alert=True)
         return
 
-    # Получаем аккаунт
     acc_data = get_account_by_id(new_acc_id, callback.from_user.id)
     if not acc_data:
         await callback.answer("❌ Выбранный аккаунт не найден.", show_alert=True)
         return
 
-    # Проверяем его работоспособность
     emoji, status_desc = await check_account_full_status(acc_data[2], acc_id=new_acc_id)
     if emoji != "🟢":
         await callback.answer(f"❌ Выбранный аккаунт имеет статус {emoji} ({status_desc})!", show_alert=True)
         return
 
-    # Возобновляем запись рассылки
     update_mailing_progress(mailing_id, p_data["success"], p_data["failed"], 'running')
 
     await callback.message.edit_text(
@@ -1641,7 +1700,6 @@ async def process_resume_mailing(callback: types.CallbackQuery):
         parse_mode="HTML"
     )
 
-    # Перезапускаем фоновую задачу с остатком получателей
     asyncio.create_task(
         run_background_mailing(
             mailing_id=mailing_id,
@@ -1681,7 +1739,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (С АВТО-РОТАЦИЕЙ АККАУНТОВ)
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (2 ЧИСТЫХ БЛОКА В TXT)
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -1749,14 +1807,13 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     status_msg = await message.answer(f"⏳ Начинаем поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
 
-    # Сбор всех аккаунтов пользователя для пула ротации
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
         sessions_to_use.append(SYSTEM_SESSION_ENV)
 
     user_accs = get_user_accounts(message.from_user.id)
     for acc in user_accs:
-        sessions_to_use.append(acc[2])  # session_string
+        sessions_to_use.append(acc[2])
 
     sessions_to_use = list(dict.fromkeys(sessions_to_use))
 
@@ -1768,13 +1825,16 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         await state.clear()
         return
 
-    results = []
+    # ДВА РАЗДЕЛЬНЫХ СПИСКА
+    with_username_list = []
+    without_username_list = []
+
     found_with_username = 0
     found_without_username = 0
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 35  # Безопасная норма проверок на 1 аккаунт
+    MAX_PER_ACCOUNT = 35
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
@@ -1799,11 +1859,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         return
 
     try:
-        chunk_size = 35  # Оптимальная пачка
+        chunk_size = 35
         for i in range(0, len(cleaned_phones), chunk_size):
             chunk = cleaned_phones[i:i + chunk_size]
 
-            # Если текущий аккаунт сделал норму — берем следующий аккаунт из базы
             if current_account_import_count >= MAX_PER_ACCOUNT:
                 try:
                     await current_client.disconnect()
@@ -1813,9 +1872,9 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 current_account_import_count = 0
 
                 if not current_client:
-                    # Закончились доступные аккаунты! Дописываем оставшиеся номера как есть
                     for r_ph in cleaned_phones[i:]:
-                        results.append(r_ph)
+                        without_username_list.append(r_ph)
+                        found_without_username += 1
                     break
 
             contacts_to_import = [
@@ -1840,13 +1899,15 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         uid = imported_map[idx]
                         u_obj = users_map.get(uid)
                         if u_obj and getattr(u_obj, 'username', None):
-                            results.append(f"{ph}   @{u_obj.username}")
+                            # СЕКЦИЯ 1: Номер + Юзернейм
+                            with_username_list.append(f"{ph} @{u_obj.username}")
                             found_with_username += 1
                         else:
-                            results.append(ph)
+                            # СЕКЦИЯ 2: Только номер
+                            without_username_list.append(ph)
                             found_without_username += 1
                     else:
-                        results.append(ph)
+                        without_username_list.append(ph)
                         found_without_username += 1
 
                 if res.users:
@@ -1856,7 +1917,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         pass
 
             except Exception:
-                # В случае лимитов от ТГ переключаемся на следующий аккаунт и перепроверяем эту же пачку
                 try:
                     await current_client.disconnect()
                 except Exception:
@@ -1877,13 +1937,13 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                                 uid = imported_map[idx]
                                 u_obj = users_map.get(uid)
                                 if u_obj and getattr(u_obj, 'username', None):
-                                    results.append(f"{ph}   @{u_obj.username}")
+                                    with_username_list.append(f"{ph} @{u_obj.username}")
                                     found_with_username += 1
                                 else:
-                                    results.append(ph)
+                                    without_username_list.append(ph)
                                     found_without_username += 1
                             else:
-                                results.append(ph)
+                                without_username_list.append(ph)
                                 found_without_username += 1
 
                         if res.users:
@@ -1893,15 +1953,23 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                                 pass
                     except Exception:
                         for ph in chunk:
-                            results.append(ph)
+                            without_username_list.append(ph)
+                            found_without_username += 1
                 else:
                     for ph in chunk:
-                        results.append(ph)
+                        without_username_list.append(ph)
+                        found_without_username += 1
 
             await asyncio.sleep(1.5)
 
-        # ФОРМИРОВАНИЕ ЧИСТОГО TXT (без любых заголовков)
-        file_content = "\n".join(results)
+        # СБОРКА ЧИСТОГО TXT-ФАЙЛА (СНАЧАЛА НОМЕР+ЮЗЕРНЕЙМ, ЗАТЕМ ТОЛЬКО НОМЕРА)
+        file_blocks = []
+        if with_username_list:
+            file_blocks.append("\n".join(with_username_list))
+        if without_username_list:
+            file_blocks.append("\n".join(without_username_list))
+
+        file_content = "\n\n".join(file_blocks)
         doc = BufferedInputFile(
             file_content.encode("utf-8"),
             filename=f"phone_search_{message.from_user.id}.txt"
@@ -1913,7 +1981,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             f"👤 С юзернеймом: <b>{found_with_username}</b>\n"
             f"❌ Без юзернейма / не найдены: <b>{found_without_username}</b>\n"
             f"🔄 Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
-            f"📁 <i>Готовый чистый результат отправлен в файле ниже.</i>"
+            f"📁 <i>Файл с разделенными списками отправлен ниже.</i>"
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
