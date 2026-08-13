@@ -361,11 +361,11 @@ class MailingSG(StatesGroup):
 
 
 # =========================================================
-# ИНТЕРАКТИВНАЯ АПЕЛЛЯЦИЯ SPAMBOT (ФАЗЫ 1 И 2)
+# ИНТЕРАКТИВНАЯ АПЕЛЛЯЦИЯ SPAMBOT (С ФИЛЬТРАЦИЕЙ ССЫЛОК)
 # =========================================================
 
 def extract_urls_from_telethon_msg(resp) -> list[str]:
-    """Извлекает ссылки из текста сообщения и из inline-кнопок"""
+    """Извлекает только ВНЕШНИЕ ссылки капчи/проверки, игнорируя служебные ссылки на сам t.me/spambot"""
     urls = []
     if not resp:
         return urls
@@ -382,7 +382,15 @@ def extract_urls_from_telethon_msg(resp) -> list[str]:
                 elif hasattr(button, 'button') and getattr(button.button, 'url', None):
                     urls.append(button.button.url)
 
-    return list(set(urls))
+    filtered_urls = []
+    for u in set(urls):
+        u_lower = u.lower()
+        # Игнорируем стандартные внутренние ссылки редиректа на чат бот
+        if any(ignore in u_lower for ignore in ["t.me/spambot", "telegram.org/spambot", "t.me/share"]):
+            continue
+        filtered_urls.append(u)
+
+    return filtered_urls
 
 
 def parse_spambot_expiration(text: str) -> str:
@@ -533,8 +541,7 @@ async def smart_click_or_send_step(conv, prev_resp, keywords: list, default_text
 async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optional[str]]:
     """
     ФАЗА 1: Начинает диалог с SpamBot.
-    Если находит ссылку верификации — останавливается и отдаёт её пользователю.
-    Если ссылки нет — сразу отправляет апелляцию.
+    Автоматически нажимает кнопки внутри Telegram через Telethon.
     """
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
@@ -560,36 +567,32 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
             if any(p in text1 for p in already_phrases):
                 return 'pending', "⏳ Заявка уже находится на рассмотрении.", None
 
-            # Нажимаем кнопки шагов
+            # Нажимаем кнопки шагов прямо в Telegram
             resp2 = await smart_click_or_send_step(conv, resp1, ["ошибка", "mistake", "жалоба", "appeal"], "This is a mistake")
             resp3 = await smart_click_or_send_step(conv, resp2, ["да", "yes", "уверен", "confirm"], "Yes")
             resp4 = await smart_click_or_send_step(conv, resp3, ["нет", "no", "не делал", "never"], "No, I didn't")
 
-            # Проверяем все ответы на наличие ссылок верификации
+            # Проверяем ответы на наличие ВНЕШНИХ ссылок веб-капчи
             all_resps = [resp1, resp2, resp3, resp4]
             urls = []
             for r in all_resps:
                 urls.extend(extract_urls_from_telethon_msg(r))
             urls = list(set(urls))
 
-            verification_url = None
-            for url in urls:
-                if "t.me" not in url or "spambot" in url or "verify" in url:
-                    verification_url = url
-                    break
+            verification_url = urls[0] if urls else None
 
-            # Если требуется верификация — отдаем ссылку для ручного прохождения
+            # Если есть внешняя веб-ссылка проверки — отдаем её пользователю
             if verification_url:
                 return 'needs_verification', resp4.text if resp4 else "Требуется верификация", verification_url
 
-            # Если верификации нет — завершаем апелляцию
+            # Если внешней ссылки нет — отправляем текст обращения напрямую
             appeal_msg = generate_human_appeal_text()
             await conv.send_message(appeal_msg)
             resp_final = await conv.get_response()
 
             final_text = resp_final.text[:300] if resp_final and resp_final.text else "Заявка принята."
             return 'completed', (
-                f"✅ <b>Заявка отправлена:</b>\n"
+                f"✅ <b>Заявка отправлена в @SpamBot:</b>\n"
                 f"💬 <i>«{html.escape(appeal_msg)}»</i>\n\n"
                 f"📌 <b>Ответ SpamBot:</b>\n{html.escape(final_text)}"
             ), None
@@ -601,10 +604,7 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
 
 
 async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
-    """
-    ФАЗА 2: Вызывается ПОСЛЕ того, как пользователь зашел по ссылке и подтвердил капчу.
-    Бот повторно подключается к SpamBot и завершает отправку апелляции.
-    """
+    """ФАЗА 2: Завершает отправку текста обращения в @SpamBot."""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         connection_retries=2, retry_delay=1
@@ -629,12 +629,10 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
             if any(p in text1 for p in already_phrases):
                 return True, "⏳ <b>Заявка успешно принята и находится на рассмотрении поддержки!</b>"
 
-            # Выполняем шаги диалога
             resp2 = await smart_click_or_send_step(conv, resp1, ["ошибка", "mistake", "жалоба", "appeal"], "This is a mistake")
             resp3 = await smart_click_or_send_step(conv, resp2, ["да", "yes", "уверен", "confirm"], "Yes")
             resp4 = await smart_click_or_send_step(conv, resp3, ["нет", "no", "не делал", "never"], "No, I didn't")
 
-            # Отправляем текст живого обращения
             appeal_msg = generate_human_appeal_text()
             await conv.send_message(appeal_msg)
             resp_final = await conv.get_response()
@@ -981,8 +979,7 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
     kb.inline_keyboard.append([InlineKeyboardButton(text="🔙 К аккаунтам", callback_data="acc_list")])
 
     await callback.message.edit_text(
-        "📩 <b>Результаты запуска апелляций:</b>\n\n" + "\n\n".join(report_lines) +
-        "\n\n👉 <i>Если для какого-то аккаунта требуется капча — перейдите по ссылке выше, пройдите её и нажмите кнопку под сообщением!</i>",
+        "📩 <b>Результаты запуска апелляций:</b>\n\n" + "\n\n".join(report_lines),
         reply_markup=kb,
         parse_mode="HTML",
         disable_web_page_preview=True
