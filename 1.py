@@ -1,4 +1,5 @@
 import asyncio
+import html
 import os
 import re
 import sqlite3
@@ -317,8 +318,8 @@ async def http_parse_public_channel(text: str) -> tuple[set, set]:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, timeout=10) as resp:
                 if resp.status == 200:
-                    html = await resp.text()
-                    found = re.findall(r'@[a-zA-Z0-9_]{4,32}', html)
+                    html_text = await resp.text()
+                    found = re.findall(r'@[a-zA-Z0-9_]{4,32}', html_text)
                     for u in found:
                         if u.lower() not in ["@telegram", f"@{clean_name.lower()}"]:
                             usernames.add(u)
@@ -329,9 +330,6 @@ async def http_parse_public_channel(text: str) -> tuple[set, set]:
 
 
 async def get_parser_client(owner_id: int):
-    """
-    Получает активный парсер (системный или любой из базы).
-    """
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH)
         try:
@@ -486,10 +484,10 @@ async def submit_spambot_appeal(session_str: str, custom_text: Optional[str] = N
             resp_final = await conv.get_response()
 
             final_text = resp_final.text[:250] if resp_final and resp_final.text else "Заявка принята."
-            return True, f"✅ **Заявка отправлена:**\n{final_text}"
+            return True, f"✅ <b>Заявка отправлена:</b>\n{html.escape(final_text)}"
 
     except Exception as e:
-        return False, f"❌ Ошибка: {e}"
+        return False, f"❌ Ошибка: {html.escape(str(e))}"
     finally:
         await client.disconnect()
 
@@ -527,10 +525,10 @@ async def check_access(message: types.Message) -> bool:
         return True
 
     if status == "denied":
-        await message.answer("❌ **Отказано в доступе.**", parse_mode="Markdown")
+        await message.answer("❌ <b>Отказано в доступе.</b>", parse_mode="HTML")
         return False
 
-    await message.answer("⏳ **Ожидайте подтверждения доступа администратором.**", parse_mode="Markdown")
+    await message.answer("⏳ <b>Ожидайте подтверждения доступа администратором.</b>", parse_mode="HTML")
     return False
 
 
@@ -546,26 +544,26 @@ async def start_cmd(message: types.Message, state: FSMContext):
 
     if status == "approved":
         await message.answer(
-            "👋 **Панель управления открыта!**\nВыберите нужный раздел в меню below:",
+            "👋 <b>Панель управления открыта!</b>\nВыберите нужный раздел в меню ниже:",
             reply_markup=main_keyboard(user_id),
-            parse_mode="Markdown"
+            parse_mode="HTML"
         )
         return
 
     if status == "denied":
-        await message.answer("❌ **Доступ запрещен.**")
+        await message.answer("❌ <b>Доступ запрещен.</b>", parse_mode="HTML")
         return
 
     set_user_access_status(user_id, "pending")
 
-    user_info = f"👤 {message.from_user.full_name} (@{message.from_user.username or 'нет'})\n🆔 `{user_id}`"
+    user_info = f"👤 {html.escape(message.from_user.full_name)} (@{message.from_user.username or 'нет'})\n🆔 <code>{user_id}</code>"
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Разрешить", callback_data=f"adm_app:{user_id}"),
         InlineKeyboardButton(text="❌ Запретить", callback_data=f"adm_den:{user_id}")
     ]])
 
-    await bot.send_message(ADMIN_ID, f"🔔 **Заявка на доступ:**\n\n{user_info}", reply_markup=kb, parse_mode="Markdown")
-    await message.answer("⏳ **Заявка отправлена администратору.**", parse_mode="Markdown")
+    await bot.send_message(ADMIN_ID, f"🔔 <b>Заявка на доступ:</b>\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
+    await message.answer("⏳ <b>Заявка отправлена администратору.</b>", parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_app:"))
@@ -574,9 +572,9 @@ async def approve_user_callback(callback: types.CallbackQuery):
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "approved")
-    await callback.message.edit_text(f"✅ Доступ разрешен `{target_user_id}`", parse_mode="Markdown")
+    await callback.message.edit_text(f"✅ Доступ разрешен <code>{target_user_id}</code>", parse_mode="HTML")
     try:
-        await bot.send_message(target_user_id, "🎉 **Доступ разрешен!**", reply_markup=main_keyboard(target_user_id))
+        await bot.send_message(target_user_id, "🎉 <b>Доступ разрешен!</b>", reply_markup=main_keyboard(target_user_id), parse_mode="HTML")
     except Exception:
         pass
 
@@ -587,7 +585,7 @@ async def deny_user_callback(callback: types.CallbackQuery):
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
-    await callback.message.edit_text(f"❌ Доступ запрещен `{target_user_id}`", parse_mode="Markdown")
+    await callback.message.edit_text(f"❌ Доступ запрещен <code>{target_user_id}</code>", parse_mode="HTML")
 
 
 @dp.message(F.text == "👑 Админ-панель")
@@ -604,7 +602,7 @@ async def admin_panel_cmd(message: types.Message):
         emoji = "✅" if status == "approved" else ("❌" if status == "denied" else "⏳")
         kb.inline_keyboard.append([InlineKeyboardButton(text=f"{emoji} Пользователь {uid}", callback_data=f"adm_user:{uid}")])
 
-    await message.answer("👑 **Панель Администратора:**", reply_markup=kb, parse_mode="Markdown")
+    await message.answer("👑 <b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_user:"))
@@ -621,7 +619,7 @@ async def process_adm_user_manage(callback: types.CallbackQuery):
         kb.inline_keyboard.append([InlineKeyboardButton(text="✅ Выдать доступ", callback_data=f"adm_grant:{target_user_id}")])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="adm_back_list")])
-    await callback.message.edit_text(f"👤 **Пользователь:** `{target_user_id}`\nСтатус: **{status}**", reply_markup=kb, parse_mode="Markdown")
+    await callback.message.edit_text(f"👤 <b>Пользователь:</b> <code>{target_user_id}</code>\nСтатус: <b>{status}</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_revoke:"))
@@ -653,7 +651,7 @@ async def process_adm_back_list(callback: types.CallbackQuery):
     for uid, status in users:
         emoji = "✅" if status == "approved" else ("❌" if status == "denied" else "⏳")
         kb.inline_keyboard.append([InlineKeyboardButton(text=f"{emoji} Пользователь {uid}", callback_data=f"adm_user:{uid}")])
-    await callback.message.edit_text("👑 **Панель Администратора:**", reply_markup=kb, parse_mode="Markdown")
+    await callback.message.edit_text("👑 <b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 # =========================================================
@@ -676,7 +674,7 @@ async def show_mailings_list_cmd(message: types.Message):
             InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}", callback_data=f"mail_info:{m_id}")
         ])
 
-    await message.answer("📋 **Ваши рассылки:**", reply_markup=kb, parse_mode="Markdown")
+    await message.answer("📋 <b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("mail_info:"))
@@ -689,18 +687,18 @@ async def show_mailing_detail_callback(callback: types.CallbackQuery):
 
     m_id, phone, status, total, success, failed, text_prev, start_time, ended_time = m_data
     info_text = (
-        f"📋 **Рассылка #{m_id}**\n"
-        f"📱 Аккаунт: `{phone}`\n"
-        f"📊 Статус: **{status}**\n"
-        f"✅ Успешно: **{success}** | ❌ Ошибки: **{failed}** из **{total}**\n"
-        f"✍️ Текст: _{text_prev[:60]}..._"
+        f"📋 <b>Рассылка #{m_id}</b>\n"
+        f"📱 Аккаунт: <code>{html.escape(phone)}</code>\n"
+        f"📊 Статус: <b>{status}</b>\n"
+        f"✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b> из <b>{total}</b>\n"
+        f"✍️ Текст: <i>{html.escape(text_prev[:60])}...</i>"
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if status == 'running':
         kb.inline_keyboard.append([InlineKeyboardButton(text="🛑 Остановить", callback_data=f"stop_mail:{m_id}")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="mail_list_back")])
-    await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="Markdown")
+    await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("stop_mail:"))
@@ -721,7 +719,7 @@ async def mail_list_back_callback(callback: types.CallbackQuery):
         kb.inline_keyboard.append([
             InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}", callback_data=f"mail_info:{m_id}")
         ])
-    await callback.message.edit_text("📋 **Ваши рассылки:**", reply_markup=kb, parse_mode="Markdown")
+    await callback.message.edit_text("📋 <b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 # =========================================================
@@ -752,7 +750,7 @@ async def run_account_checker(message: types.Message):
     has_yellow, has_red = False, False
     for acc_id, phone, emoji, desc, first_name, last_name, username in results:
         disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
-        report_lines.append(f"`{disp_name}` — {desc}")
+        report_lines.append(f"<code>{html.escape(disp_name)}</code> — {desc}")
         if emoji == "🟡":
             has_yellow = True
         elif emoji == "🔴":
@@ -765,9 +763,9 @@ async def run_account_checker(message: types.Message):
         kb.inline_keyboard.append([InlineKeyboardButton(text="🗑 Удалить невалид 🔴", callback_data="clean_dead_accs")])
 
     await status_msg.edit_text(
-        "📊 **Результаты проверки:**\n\n" + "\n".join(report_lines),
+        "📊 <b>Результаты проверки:</b>\n\n" + "\n".join(report_lines),
         reply_markup=kb if (has_red or has_yellow) else None,
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
 
 
@@ -788,9 +786,9 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
             return phone, None
 
     results = await asyncio.gather(*[appeal_task(acc) for acc in accounts])
-    report = [f"`{disp}`: {'✅' if ok else '❌'}" for disp, ok in results if ok is not None]
+    report = [f"<code>{html.escape(disp)}</code>: {'✅' if ok else '❌'}" for disp, ok in results if ok is not None]
 
-    await callback.message.edit_text("📩 **Апелляции отправлены:**\n\n" + "\n".join(report), parse_mode="Markdown")
+    await callback.message.edit_text("📩 <b>Апелляции отправлены:</b>\n\n" + "\n".join(report), parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "clean_dead_accs")
@@ -804,7 +802,7 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
             delete_account_from_db(acc[0], callback.from_user.id)
             deleted += 1
 
-    await callback.message.edit_text(f"🗑 Удалено невалидных аккаунтов: **{deleted}**", parse_mode="Markdown")
+    await callback.message.edit_text(f"🗑 Удалено невалидных аккаунтов: <b>{deleted}</b>", parse_mode="HTML")
 
 
 # =========================================================
@@ -822,7 +820,7 @@ async def add_account_start(message: types.Message, state: FSMContext):
 
     await state.clear()
     await state.set_state(AddAccountSG.waiting_for_phone)
-    await message.answer("📱 **Введите номер телефона:**\nПример: `+380991234567`", parse_mode="Markdown")
+    await message.answer("📱 <b>Введите номер телефона:</b>\nПример: <code>+380991234567</code>", parse_mode="HTML")
 
 
 @dp.message(AddAccountSG.waiting_for_phone, F.text)
@@ -838,9 +836,9 @@ async def process_phone(message: types.Message, state: FSMContext):
         session_str = client.session.save()
         await state.update_data(phone=phone, phone_code_hash=res.phone_code_hash, temp_session=session_str)
         await state.set_state(AddAccountSG.waiting_for_code)
-        await status_msg.edit_text(f"📩 Введите код из Telegram для `{phone}`:", parse_mode="Markdown")
+        await status_msg.edit_text(f"📩 Введите код из Telegram для <code>{html.escape(phone)}</code>:", parse_mode="HTML")
     except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка:\n`{e}`", parse_mode="Markdown")
+        await status_msg.edit_text(f"❌ Ошибка:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
         await state.clear()
     finally:
         await client.disconnect()
@@ -868,12 +866,12 @@ async def process_code(message: types.Message, state: FSMContext):
             username=getattr(me, 'username', '') or ""
         )
         await state.clear()
-        await status_msg.edit_text(f"🎉 **Аккаунт {phone} успешно добавлен!**", parse_mode="Markdown")
+        await status_msg.edit_text(f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>", parse_mode="HTML")
     except SessionPasswordNeededError:
         await state.set_state(AddAccountSG.waiting_for_2fa)
-        await status_msg.edit_text("🔐 **Введите пароль 2FA:**", parse_mode="Markdown")
+        await status_msg.edit_text("🔐 <b>Введите пароль 2FA:</b>", parse_mode="HTML")
     except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка: `{e}`", parse_mode="Markdown")
+        await status_msg.edit_text(f"❌ Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         await state.clear()
     finally:
         await client.disconnect()
@@ -901,9 +899,9 @@ async def process_2fa(message: types.Message, state: FSMContext):
             username=getattr(me, 'username', '') or ""
         )
         await state.clear()
-        await status_msg.edit_text(f"🎉 **Аккаунт {phone} успешно добавлен!**", parse_mode="Markdown")
+        await status_msg.edit_text(f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>", parse_mode="HTML")
     except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка: `{e}`", parse_mode="Markdown")
+        await status_msg.edit_text(f"❌ Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         await state.clear()
     finally:
         await client.disconnect()
@@ -934,7 +932,7 @@ async def show_my_accounts(message: types.Message):
     buttons = await asyncio.gather(*[get_acc_btn(acc) for acc in accounts])
     kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
 
-    await status_msg.edit_text(f"📱 **Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):**", reply_markup=kb, parse_mode="Markdown")
+    await status_msg.edit_text(f"📱 <b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("acc_info:"))
@@ -953,9 +951,9 @@ async def process_account_info(callback: types.CallbackQuery):
     try:
         await client.connect()
         if not await client.is_user_authorized():
-            await callback.message.edit_text(f"❌ Неактивен `{phone}`", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+            await callback.message.edit_text(f"❌ Неактивен <code>{html.escape(phone)}</code>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="🗑 Удалить", callback_data=f"acc_del:{acc_id}")
-            ]]))
+            ]]), parse_mode="HTML")
             return
 
         me = await client.get_me()
@@ -963,11 +961,11 @@ async def process_account_info(callback: types.CallbackQuery):
             update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
 
         info_text = (
-            f"📱 `{phone}`\n"
-            f"👤 {me.first_name or ''} {me.last_name or ''}\n"
+            f"📱 <code>{html.escape(phone)}</code>\n"
+            f"👤 {html.escape(me.first_name or '')} {html.escape(me.last_name or '')}\n"
             f"🏷 @{me.username if me.username else 'Нет'}\n"
-            f"🆔 `{me.id}`\n"
-            f"📅 Последняя рассылка: `{format_datetime(last_mailed)}`"
+            f"🆔 <code>{me.id}</code>\n"
+            f"📅 Последняя рассылка: <code>{format_datetime(last_mailed)}</code>"
         )
 
         kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -975,9 +973,9 @@ async def process_account_info(callback: types.CallbackQuery):
             [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"acc_del:{acc_id}")],
             [InlineKeyboardButton(text="🔙 К списку", callback_data="acc_list")]
         ])
-        await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="Markdown")
+        await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
-        await callback.message.edit_text(f"❌ Ошибка: {e}")
+        await callback.message.edit_text(f"❌ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
     finally:
         await client.disconnect()
 
@@ -992,7 +990,7 @@ async def process_account_appeal(callback: types.CallbackQuery):
     await callback.message.edit_text("⏳ Отправка апелляции...")
     ok, text = await submit_spambot_appeal(acc_data[2])
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data=f"acc_info:{acc_id}")]])
-    await callback.message.edit_text(text, reply_markup=kb, parse_mode="Markdown")
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "acc_list")
@@ -1035,7 +1033,7 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
 
     await state.set_state(MailingSG.selecting_account)
-    await status_msg.edit_text("📢 **Выберите аккаунт для рассылки:**", reply_markup=kb, parse_mode="Markdown")
+    await status_msg.edit_text("📢 <b>Выберите аккаунт для рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(MailingSG.selecting_account, F.data.startswith("mail_acc:"))
@@ -1048,9 +1046,9 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
     ])
 
     prompt_msg = await callback.message.edit_text(
-        "🖼🎥 **Загрузка фото/видео (До 20 шт):**\nЗагружено: **0**\n\nОтправляйте медиа или нажмите **«✅ Перейти к тексту»**.",
+        "🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>0</b>\n\nОтправляйте медиа или нажмите <b>«✅ Перейти к тексту»</b>.",
         reply_markup=kb,
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
 
     await state.update_data(acc_id=acc_id, media_paths=[], prompt_msg_id=prompt_msg.message_id)
@@ -1082,11 +1080,11 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Перейти к тексту", callback_data="mail_media_done")]])
         try:
             await bot.edit_message_text(
-                f"🖼🎥 **Загрузка фото/видео (До 20 шт):**\nЗагружено: **{len(media_paths)}** файлов\n\nОтправляйте ещё или нажимайте кнопку.",
+                f"🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>{len(media_paths)}</b> файлов\n\nОтправляйте ещё или нажимайте кнопку.",
                 chat_id=message.chat.id,
                 message_id=prompt_msg_id,
                 reply_markup=kb,
-                parse_mode="Markdown"
+                parse_mode="HTML"
             )
         except Exception:
             pass
@@ -1098,14 +1096,14 @@ async def media_done_callback(callback: types.CallbackQuery, state: FSMContext):
         await state.update_data(media_paths=[])
 
     await state.set_state(MailingSG.waiting_for_text)
-    await callback.message.edit_text("✍️ **Введите текст сообщения:**", parse_mode="Markdown")
+    await callback.message.edit_text("✍️ <b>Введите текст сообщения:</b>", parse_mode="HTML")
 
 
 @dp.message(MailingSG.waiting_for_text, F.text)
 async def process_mailing_text(message: types.Message, state: FSMContext):
     await state.update_data(mail_text=message.text.strip())
     await state.set_state(MailingSG.waiting_for_targets)
-    await message.answer("👥 **Отправьте список получателей столбиком (@username):**", parse_mode="Markdown")
+    await message.answer("👥 <b>Отправьте список получателей столбиком (@username):</b>", parse_mode="HTML")
 
 
 @dp.message(MailingSG.waiting_for_targets, F.text)
@@ -1130,12 +1128,12 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     ])
 
     await message.answer(
-        f"📋 **Подтверждение рассылки:**\n"
-        f"👥 Получателей: **{len(targets)}**\n"
-        f"🖼🎥 Медиафайлов: **{len(media_paths)}**\n"
-        f"✍️ Длина текста: **{len(mail_text)}** символов",
+        f"📋 <b>Подтверждение рассылки:</b>\n"
+        f"👥 Получателей: <b>{len(targets)}</b>\n"
+        f"🖼🎥 Медиафайлов: <b>{len(media_paths)}</b>\n"
+        f"✍️ Длина текста: <b>{len(mail_text)}</b> символов",
         reply_markup=kb,
-        parse_mode="Markdown"
+        parse_mode="HTML"
     )
 
 
@@ -1199,8 +1197,8 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     try:
         await bot.send_message(
             user_id,
-            f"🏁 **Рассылка #{mailing_id} завершена!**\n📱 `{disp_name}`\n✅ Успешно: **{success}** | ❌ Ошибки: **{failed}**",
-            parse_mode="Markdown"
+            f"🏁 <b>Рассылка #{mailing_id} завершена!</b>\n📱 <code>{html.escape(disp_name)}</code>\n✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b>",
+            parse_mode="HTML"
         )
     except Exception:
         pass
@@ -1225,8 +1223,8 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
 
     await state.clear()
     await callback.message.edit_text(
-        f"🚀 **Рассылка #{mailing_id} запущена в фоновом режиме!**\nПрогресс в **«📋 Список рассылок»**.",
-        parse_mode="Markdown"
+        f"🚀 <b>Рассылка #{mailing_id} запущена в фоновом режиме!</b>\nПрогресс в <b>«📋 Список рассылок»</b>.",
+        parse_mode="HTML"
     )
 
 
@@ -1237,7 +1235,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# СБОР КОММЕНТАРИЕВ
+# СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
 # =========================================================
 
 @dp.message(F.text == "🔎 Собрать комментарии")
@@ -1246,10 +1244,11 @@ async def ask_channel(message: types.Message):
         return
 
     await message.answer(
-        "Отправьте ссылку на Telegram-канал или чат:\n"
-        "• Публичные: `@channel` или `https://t.me/channel`\n"
-        "• Приватные: `https://t.me/+NT6TbZmoQeI4YmMy`",
-        parse_mode="Markdown"
+        "🔎 <b>Отправьте ссылку или юзернейм:</b>\n"
+        "• <b>Канал / Чат</b>: соберёт комментаторов\n"
+        "• <b>Профиль пользователя</b>: соберёт подаривших подарки\n\n"
+        "Примеры: <code>@username</code> или <code>https://t.me/...</code>",
+        parse_mode="HTML"
     )
 
 
@@ -1262,76 +1261,139 @@ async def process_channel(message: types.Message):
     if not await check_access(message):
         return
 
-    status_msg = await message.answer("⏳ Подключение к каналу/чату...")
+    status_msg = await message.answer("⏳ Анализ ссылки...")
 
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
+    # --- РЕЖИМ 1: БЕЗ АККАУНТОВ (ВЕБ-ПАРСЕР) ---
+    if not parser_client:
+        await status_msg.edit_text("⏳ Сбор упоминаний из постов (веб-режим)...")
+        clean_target = text.replace("https://t.me/s/", "").replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "").strip("/")
+        
+        usernames, user_ids = await http_parse_public_channel(clean_target)
+
+        if not usernames and not user_ids:
+            await status_msg.edit_text("❌ Публичные данные не найдены.")
+            return
+
+        content = "\n".join(sorted(usernames))
+        doc = BufferedInputFile(content.encode("utf-8"), filename=f"parsed_{clean_target}.txt")
+        total = len(usernames)
+
+        await message.answer_document(
+            doc,
+            caption=(
+                f"✅ <b>Собрано юзеров из постов: {total}</b>\n\n"
+                f"⚠️ <i>Telegram не показывает комментарии на веб-страницах. "
+                f"Чтобы собирать ТЫСЯЧИ комментаторов, добавьте 1 аккаунт через «➕ Добавить аккаунт» или укажите SYSTEM_SESSION в .env.</i>"
+            ),
+            parse_mode="HTML"
+        )
+        await status_msg.delete()
+        return
+
+    # --- РЕЖИМ 2: С АККАУНТОМ (ГЛУБОКИЙ ПАРСИНГ МТПРОТО) ---
     try:
         channel = None
 
         if "+" in text or "joinchat/" in text:
-            if "+" in text:
-                invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip()
-            else:
-                invite_hash = text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
-
+            invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
             try:
-                res = await system_tg(ImportChatInviteRequest(invite_hash))
-
+                res = await parser_client(ImportChatInviteRequest(invite_hash))
                 if hasattr(res, 'chats') and res.chats:
                     channel = res.chats[0]
                 elif hasattr(res, 'updates') and hasattr(res.updates, 'chats') and res.updates.chats:
                     channel = res.updates.chats[0]
-
             except UserAlreadyParticipantError:
                 pass
             except (InviteHashInvalidError, InviteHashExpiredError):
-                await status_msg.edit_text("❌ Ссылка-приглашение недействительна или её срок истёк.")
+                await status_msg.edit_text("❌ Недействительная ссылка-приглашение.")
                 return
 
             if not channel:
-                check = await system_tg(CheckChatInviteRequest(invite_hash))
+                check = await parser_client(CheckChatInviteRequest(invite_hash))
                 channel = getattr(check, 'chat', None)
 
         if not channel:
-            channel = await system_tg.get_entity(text)
+            channel = await parser_client.get_entity(text)
 
-        full = await system_tg(GetFullChannelRequest(channel=channel))
+        # РЕЖИМ ПАРСИНГА ПОДАРКОВ ПРОФИЛЯ
+        if isinstance(channel, User):
+            await status_msg.edit_text("🎁 Сканирование подарков пользователя...")
+            usernames, user_ids = set(), set()
+
+            try:
+                from telethon.tl.functions.payments import GetSavedStarGiftsRequest
+                res = await parser_client(GetSavedStarGiftsRequest(peer=channel, offset='', limit=100))
+                gifts = getattr(res, 'gifts', [])
+
+                for gift in gifts:
+                    from_id = getattr(gift, 'from_id', None)
+                    if from_id:
+                        try:
+                            sender_ent = await parser_client.get_entity(from_id)
+                            if isinstance(sender_ent, User):
+                                if sender_ent.username:
+                                    usernames.add("@" + sender_ent.username)
+                                else:
+                                    user_ids.add(str(sender_ent.id))
+                        except Exception:
+                            user_ids.add(str(from_id))
+            except Exception as e:
+                print(f"Ошибка получения подарков: {e}")
+
+            if not usernames and not user_ids:
+                await status_msg.edit_text("❌ У этого профиля нет открытых подарков или дарителей.")
+                return
+
+            content = "\n".join(sorted(usernames))
+            if usernames and user_ids:
+                content += "\n\n"
+            content += "\n".join(sorted(user_ids))
+
+            total = len(usernames) + len(user_ids)
+            doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
+            preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
+
+            await message.answer_document(
+                doc,
+                caption=f"✅ <b>Дарители подарков ({total}):</b>\n\n<pre>{html.escape(preview_text)}</pre>",
+                parse_mode="HTML"
+            )
+            await status_msg.delete()
+            return
+
+        # РЕЖИМ ПАРСИНГА КОММЕНТАРИЕВ
+        full = await parser_client(GetFullChannelRequest(channel=channel))
         linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
 
-        discussion_chat = None
-        if linked_chat_id:
-            discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
+        discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None) if linked_chat_id else None
 
         if not discussion_chat:
             if getattr(channel, 'megagroup', False) or getattr(channel, 'gigagroup', False):
                 discussion_chat = channel
             else:
-                await status_msg.edit_text("❌ У этого канала нет подключённых комментариев.")
+                await status_msg.edit_text("❌ У этого канала нет комментариев.")
                 return
 
         try:
-            await system_tg(JoinChannelRequest(channel=discussion_chat))
+            await parser_client(JoinChannelRequest(channel=discussion_chat))
         except Exception:
             pass
 
-        await status_msg.edit_text("⏳ Читаю комментарии (последние 3000 сообщений)...")
-
+        await status_msg.edit_text("⏳ Сбор комментаторов (последние 3000 сообщений)...")
         usernames, user_ids = set(), set()
 
-        async for comment in system_tg.iter_messages(discussion_chat, limit=3000):
-            if not comment:
-                continue
-
-            if linked_chat_id and not comment.reply_to:
+        async for comment in parser_client.iter_messages(discussion_chat, limit=3000):
+            if not comment or (linked_chat_id and not comment.reply_to):
                 continue
 
             sender = comment.sender
-            if not isinstance(sender, User) or sender.bot:
-                continue
-
-            if sender.username:
-                usernames.add("@" + sender.username)
-            else:
-                user_ids.add(str(sender.id))
+            if isinstance(sender, User) and not sender.bot:
+                if sender.username:
+                    usernames.add("@" + sender.username)
+                else:
+                    user_ids.add(str(sender.id))
 
         if not usernames and not user_ids:
             await status_msg.edit_text("❌ Комментаторы не найдены.")
@@ -1342,21 +1404,17 @@ async def process_channel(message: types.Message):
             content += "\n\n"
         content += "\n".join(sorted(user_ids))
 
-        document = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
+        doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
         total = len(usernames) + len(user_ids)
 
-        await message.answer_document(
-            document,
-            caption=f"✅ **Готово!**\nУникальных пользователей: **{total}**",
-            parse_mode="Markdown"
-        )
+        await message.answer_document(doc, caption=f"✅ Собрано участников: <b>{total}</b>", parse_mode="HTML")
         await status_msg.delete()
 
     except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка при сборе:\n`{e}`", parse_mode="Markdown")
-
-
-
+        await status_msg.edit_text(f"❌ Ошибка при сборе:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+    finally:
+        if should_disconnect and parser_client:
+            await parser_client.disconnect()
 
 
 # =========================================================
