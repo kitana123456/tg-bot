@@ -347,7 +347,7 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# АВТОМАТИЧЕСКИЙ ПАРСИНГ HTML-КОДА СТРАНИЦЫ И МЕТАДАННЫХ VK
+# УЛУЧШЕННЫЙ ПАРСИНГ И ВАЛИДАЦИЯ НОМЕРОВ VK
 # =========================================================
 
 def extract_vk_domain(text: str) -> str:
@@ -357,98 +357,83 @@ def extract_vk_domain(text: str) -> str:
     clean = clean.split('/')[0].split('?')[0].replace('@', '').strip()
     return clean
 
+def is_valid_mobile_phone(phone: str) -> bool:
+    """Строгая проверка: является ли строка мобильным номером РФ/СНГ или валидной маской"""
+    if not phone: return False
+    if "*" in phone: return True # Маска от официального API — это валид.
+    
+    clean = re.sub(r'\D', '', phone)
+    # Игнорируем мусорные ID (обычно это просто 9-11 цифр, не начинающихся на коды связи)
+    if 10 <= len(clean) <= 12:
+        # Проверяем на типичные коды мобильных операторов (79, 89, 77 для КЗ и т.д.)
+        if clean.startswith(('79', '89', '77', '380', '375', '99')):
+            return True
+    return False
 
 async def deep_scrape_vk_phone(query: str) -> Optional[str]:
     """
-    Глубокий анализ: сканирует HTML-код профиля, мобильную версию (m.vk.com),
-    теги tel:, XML-данные FOAF и публичные сервисы для поиска номера.
+    Глубокий анализ с приоритетом на официальные данные VK Connect.
+    Исключает попадание ID профилей вместо номеров.
     """
     clean_domain = extract_vk_domain(query)
-    found_phones = set()
-
+    
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9"
     }
 
     async with aiohttp.ClientSession() as http_session:
-        # 1. Сканирование исходного HTML-кода мобильной версии (m.vk.com)
+        # 1. ПРИОРИТЕТ: VK Connect Restore (Официальные данные привязки)
+        url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
+        headers_vk = {**headers, "Content-Type": "application/x-www-form-urlencoded"}
+        
+        search_q = clean_domain
+        if clean_domain.startswith("id") and clean_domain[2:].isdigit():
+            search_q = clean_domain[2:]
+
+        try:
+            async with http_session.post(url_vk, data={"query": search_q}, headers=headers_vk, timeout=5) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("type") == "ok" and "response" in data:
+                        r = data["response"]
+                        phone = r.get("phone") or r.get("phone_mask")
+                        if phone and is_valid_mobile_phone(phone):
+                            return phone
+        except Exception: pass
+
+        # 2. FOAF XML (Метаданные профиля)
+        try:
+            url_foaf = f"https://vk.com/foaf.php?name={clean_domain}"
+            async with http_session.get(url_foaf, headers=headers, timeout=5) as resp:
+                if resp.status == 200:
+                    xml_text = await resp.text()
+                    matches = re.findall(r'<ya:(?:phone|mobilePhone)>(.*?)</ya:(?:phone|mobilePhone)>', xml_text)
+                    for m in matches:
+                        if is_valid_mobile_phone(m):
+                            cp = re.sub(r'\D', '', m)
+                            if cp.startswith('8'): cp = '7' + cp[1:]
+                            return "+" + cp if not cp.startswith('+') else cp
+        except Exception: pass
+
+        # 3. Мобильная версия (Строгий парсинг tel: ссылок)
         try:
             url_m = f"https://m.vk.com/{clean_domain}"
             async with http_session.get(url_m, headers=headers, timeout=6) as resp:
                 if resp.status == 200:
                     html_text = await resp.text()
+                    # Ищем только в кликабельных ссылках для звонка
+                    tels = re.findall(r'href="tel:(\+?[0-9]{10,15})"', html_text)
+                    for t in tels:
+                        if is_valid_mobile_phone(t): return t
                     
-                    # Поиск прямых ссылок вызова tel:+7... в коде страницы
-                    tel_links = re.findall(r'href="tel:(\+?[0-9]{10,15})"', html_text)
-                    for t in tel_links:
-                        found_phones.add(t)
-                    
-                    # Поиск номеров в JS-контексте и блоках контактов HTML-кода
-                    phones_in_code = re.findall(r'(?:\+7|8|7)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}', html_text)
-                    for p in phones_in_code:
-                        clean_p = re.sub(r'\D', '', p)
-                        if len(clean_p) == 11 and clean_p.startswith(('7', '8')):
-                            found_phones.add("+7" + clean_p[1:])
-        except Exception:
-            pass
-
-        # 2. Сканирование XML кода FOAF (vk.com/foaf.php?name=...)
-        try:
-            url_foaf = f"https://vk.com/foaf.php?name={clean_domain}"
-            async with http_session.get(url_foaf, headers=headers, timeout=6) as resp:
-                if resp.status == 200:
-                    xml_text = await resp.text()
-                    phones_xml = re.findall(r'<ya:(?:phone|mobilePhone)>(.*?)</ya:(?:phone|mobilePhone)>', xml_text)
-                    for p in phones_xml:
-                        clean_p = re.sub(r'\D', '', p)
-                        if len(clean_p) == 11 and clean_p.startswith(('7', '8')):
-                            found_phones.add("+7" + clean_p[1:])
-        except Exception:
-            pass
-
-        # 3. Запрос к открытым публичным OSINT зеркалам
-        try:
-            url_lc = f"https://leakcheck.io/api/public?check={clean_domain}"
-            async with http_session.get(url_lc, timeout=5) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get("success") and data.get("result"):
-                        for item in data["result"]:
-                            phones = re.findall(r'\+?[7835]\d{9,12}', str(item))
-                            for p in phones:
-                                found_phones.add(p)
-        except Exception:
-            pass
-
-        # 4. Проверка VK Connect сервиса восстановления
-        url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
-        headers_vk = {
-            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-            "Content-Type": "application/x-www-form-urlencoded"
-        }
-        queries_to_try = [f"https://vk.com/{clean_domain}", clean_domain]
-        if clean_domain.startswith("id") and clean_domain[2:].isdigit():
-            queries_to_try.append(clean_domain[2:])
-
-        for q in queries_to_try:
-            try:
-                async with http_session.post(url_vk, data={"query": q}, headers=headers_vk, timeout=5) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get("type") == "ok" and "response" in data:
-                            phone = data["response"].get("phone") or data["response"].get("phone_mask")
-                            if phone:
-                                found_phones.add(phone)
-            except Exception:
-                pass
-
-    # Если найден открытый номер без звездочек — выдаем его первым
-    if found_phones:
-        full_phones = [p for p in found_phones if "*" not in p]
-        if full_phones:
-            return full_phones[0]
-        return list(found_phones)[0]
+                    # Если есть текстовый блок контактов, ищем только мобильные паттерны
+                    if any(x in html_text.lower() for x in ["тел:", "mobile:", "моб. телефон"]):
+                        potential = re.findall(r'(?:\+7|8)[\s\-]?[9][0-9]{2}[\s\-]?[0-9]{3}[\s\-]?[0-9]{2}[\s\-]?[0-9]{2}', html_text)
+                        for p in potential:
+                            cp = re.sub(r'\D', '', p)
+                            if len(cp) == 11: return "+7" + cp[1:]
+        except Exception: pass
 
     return None
 
@@ -1998,7 +1983,7 @@ async def process_vk_search(message: types.Message, state: FSMContext):
         return
 
     input_text = message.text.strip()
-    status_msg = await message.answer(f"⏳ Сканирование кода страницы и данных VK ({req_count}/200)...", parse_mode="HTML")
+    status_msg = await message.answer(f"⏳ Сканирование VK на валидный номер ({req_count}/200)...", parse_mode="HTML")
 
     real_phone = await deep_scrape_vk_phone(input_text)
 
@@ -2010,7 +1995,7 @@ async def process_vk_search(message: types.Message, state: FSMContext):
         )
     else:
         await status_msg.edit_text(
-            f"❌ <b>Номер телефона не найден в коде страницы и контактах VK.</b>\n\n"
+            f"❌ <b>Валидный номер телефона не найден в источниках VK.</b>\n\n"
             f"📊 <i>Бесплатный лимит: {req_count}/200 за сегодня</i>", 
             parse_mode="HTML"
         )
@@ -2036,7 +2021,7 @@ async def auto_vk_link_detector(message: types.Message):
         return
 
     domain = match.group(1)
-    status_msg = await message.answer(f"🔍 <b>Авто-сканирование страницы VK:</b> извлечение номера из кода...", parse_mode="HTML")
+    status_msg = await message.answer(f"🔍 <b>Авто-поиск VK:</b> поиск валидного номера...", parse_mode="HTML")
 
     real_phone = await deep_scrape_vk_phone(domain)
 
@@ -2048,7 +2033,7 @@ async def auto_vk_link_detector(message: types.Message):
         )
     else:
         await status_msg.edit_text(
-            f"❌ <b>Номер телефона не найден в коде страницы.</b>\n\n"
+            f"❌ <b>Валидный номер телефона не найден.</b>\n\n"
             f"📊 <i>Лимит: {req_count}/200 на сегодня</i>",
             parse_mode="HTML"
         )
@@ -2197,60 +2182,3 @@ async def process_channel(message: types.Message):
 
         async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
             if not comment:
-                continue
-
-            sender = comment.sender
-            if isinstance(sender, User) and not sender.bot:
-                if sender.username:
-                    usernames.add("@" + sender.username)
-                else:
-                    user_ids.add(str(sender.id))
-
-        if not usernames and not user_ids:
-            await status_msg.edit_text("❌ Комментаторы не найдены.")
-            return
-
-        content = "\n".join(sorted(usernames))
-        if usernames and user_ids:
-            content += "\n\n"
-        content += "\n".join(sorted(user_ids))
-
-        doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
-        total = len(usernames) + len(user_ids)
-
-        await message.answer_document(doc, caption=f"✅ <b>Готово! Собрано уникальных участника(ов): {total}</b>",
-                                      parse_mode="HTML")
-        await status_msg.delete()
-
-    except Exception as e:
-        await status_msg.edit_text(f"❌ Ошибка при сборе:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
-    finally:
-        if should_disconnect and parser_client:
-            await parser_client.disconnect()
-
-
-# =========================================================
-# ЗАПУСК
-# =========================================================
-
-async def main():
-    init_db()
-
-    # Сброс зависших запросов
-    await bot.delete_webhook(drop_pending_updates=True)
-
-    bot_info = await bot.get_me()
-    global BOT_USERNAME
-    BOT_USERNAME = bot_info.username
-
-    asyncio.create_task(auto_clean_temp_files())
-    print(f"✅ Бот @{BOT_USERNAME} успешно запущен.")
-
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await bot.session.close()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
