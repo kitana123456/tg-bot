@@ -313,6 +313,49 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
+# ВИНКЛЮЧЕНИЯ И ПОИСК ВК ВКОНТАКТЕ (ПРОТИВ МОШЕННИЧЕСТВА)
+# =========================================================
+
+def extract_vk_domain(text: str) -> str:
+    clean = text.strip().lower()
+    clean = re.sub(r'https?://', '', clean)
+    clean = re.sub(r'vk\.com/', '', clean)
+    clean = clean.split('/')[0].split('?')[0].replace('@', '')
+    return clean
+
+
+async def get_vk_info_and_phone(query: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Запрашивает данные профиля и привязанный номер телефона VK
+    через публичный сервис восстановления доступа VK Connect.
+    """
+    url = "https://connect.vk.com/api/v1/auth/restore/search"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Content-Type": "application/x-www-form-urlencoded"
+    }
+    payload = {"query": query}
+
+    try:
+        async with aiohttp.ClientSession() as http_session:
+            async with http_session.post(url, data=payload, headers=headers, timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("type") == "ok" and "response" in data:
+                        r = data["response"]
+                        phone = r.get("phone_mask") or r.get("phone")
+                        first = r.get("first_name", "")
+                        last = r.get("last_name", "")
+                        full_name = f"{first} {last}".strip()
+                        vk_id = str(r.get("id", ""))
+                        return phone, full_name, vk_id
+    except Exception as e:
+        print(f" Ошибка поиска VK: {e}")
+
+    return None, None, None
+
+
+# =========================================================
 # ВСПАМОГАТЕЛЬНАЯ ФУНКЦИЯ БЫСТРОГО ПОДКТЮЧЕНИЯ TELETHON
 # =========================================================
 
@@ -376,6 +419,10 @@ class MailingSG(StatesGroup):
 
 class PhoneSearchSG(StatesGroup):
     waiting_for_phones = State()
+
+
+class VkSearchSG(StatesGroup):
+    waiting_for_vk = State()
 
 
 # =========================================================
@@ -647,14 +694,15 @@ def main_keyboard(user_id: int = 0):
             types.KeyboardButton(text="📱 Поиск по номерам")
         ],
         [
-            types.KeyboardButton(text="➕ Добавить аккаунт"),
-            types.KeyboardButton(text="📱 Мои аккаунты")
+            types.KeyboardButton(text="🔍 Поиск по VK"),
+            types.KeyboardButton(text="➕ Добавить аккаунт")
         ],
         [
-            types.KeyboardButton(text="🔍 Чекер аккаунтов"),
-            types.KeyboardButton(text="📢 Рассылка")
+            types.KeyboardButton(text="📱 Мои аккаунты"),
+            types.KeyboardButton(text="🔍 Чекер аккаунтов")
         ],
         [
+            types.KeyboardButton(text="📢 Рассылка"),
             types.KeyboardButton(text="📋 Список рассылок")
         ]
     ]
@@ -1444,8 +1492,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
             while current_client and not sent_successfully:
                 try:
                     if media_paths:
-                        # Первому человеку отправляется сразу напрямую (без задержек).
-                        # Telegram сам вернет хэндл с загруженным media.
                         if cached_media is None:
                             sent_msg = await current_client.send_file(target, file=media_paths, caption=mail_text)
                             if isinstance(sent_msg, list):
@@ -1453,10 +1499,8 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
                             elif hasattr(sent_msg, 'media') and sent_msg.media:
                                 cached_media = sent_msg.media
                         else:
-                            # Повторные отправки с закэшированным медиа уходят за 0.05 секунды
                             await current_client.send_file(target, file=cached_media, caption=mail_text)
                     else:
-                        # Текстовое сообщение уходит за 0.1 секунды
                         await current_client.send_message(target, mail_text)
 
                     success += 1
@@ -1464,7 +1508,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
                     sent_successfully = True
 
                 except (PeerFloodError, UserBannedInChannelError, ChatWriteForbiddenError):
-                    # Моментальное переключение на другой аккаунт при получении спам-блока
                     try:
                         await current_client.disconnect()
                     except Exception:
@@ -1558,7 +1601,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (С АВТО-РОТАЦИЕЙ АККАУНТОВ)
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (ПОЛНАЯ ИДЕНТИФИКАЦИЯ ПРОФИЛЯ)
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -1571,6 +1614,7 @@ async def phone_search_cmd(message: types.Message, state: FSMContext):
         "📱 <b>Поиск аккаунтов по номерам телефонов:</b>\n\n"
         "Отправьте номера телефонов <b>в столбик</b> (со знаком <code>+</code>) "
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
+        "<i>Система определит юзернеймы, ID и имена профилей, скрытые за номерами, для защиты от мошенничества.</i>\n\n"
         "Пример:\n"
         "<code>+79991234567</code>\n"
         "<code>+380991234567</code>",
@@ -1624,7 +1668,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         await message.answer("❌ Номера телефонов не найдены. Попробуйте снова:")
         return
 
-    status_msg = await message.answer(f"⏳ Начинаем поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
+    status_msg = await message.answer(f"⏳ Начинаем деанонимизацию и поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
@@ -1684,7 +1728,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
                 if not current_client:
                     for r_ph in cleaned_phones[i:]:
-                        results.append(r_ph)
+                        results.append(f"{r_ph} | Не проверен (закончились аккаунты)")
                     break
 
             contacts_to_import = [
@@ -1708,14 +1752,24 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                     if idx in imported_map:
                         uid = imported_map[idx]
                         u_obj = users_map.get(uid)
-                        if u_obj and getattr(u_obj, 'username', None):
-                            results.append(f"{ph}   @{u_obj.username}")
+                        
+                        full_name = f"{getattr(u_obj, 'first_name', '') or ''} {getattr(u_obj, 'last_name', '') or ''}".strip()
+                        username = getattr(u_obj, 'username', None)
+
+                        info_parts = [ph]
+                        if username:
+                            info_parts.append(f"@{username}")
                             found_with_username += 1
                         else:
-                            results.append(ph)
                             found_without_username += 1
+
+                        if full_name:
+                            info_parts.append(f"Имя: {full_name}")
+                        info_parts.append(f"ID: {uid}")
+
+                        results.append(" | ".join(info_parts))
                     else:
-                        results.append(ph)
+                        results.append(f"{ph} | Аккаунт не зарегистрирован в TG / скрыт лимитом")
                         found_without_username += 1
 
                 if res.users:
@@ -1724,7 +1778,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                     except Exception:
                         pass
 
-            except Exception:
+            except Exception as ex:
                 try:
                     await current_client.disconnect()
                 except Exception:
@@ -1744,14 +1798,23 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                             if idx in imported_map:
                                 uid = imported_map[idx]
                                 u_obj = users_map.get(uid)
-                                if u_obj and getattr(u_obj, 'username', None):
-                                    results.append(f"{ph}   @{u_obj.username}")
+                                full_name = f"{getattr(u_obj, 'first_name', '') or ''} {getattr(u_obj, 'last_name', '') or ''}".strip()
+                                username = getattr(u_obj, 'username', None)
+
+                                info_parts = [ph]
+                                if username:
+                                    info_parts.append(f"@{username}")
                                     found_with_username += 1
                                 else:
-                                    results.append(ph)
                                     found_without_username += 1
+
+                                if full_name:
+                                    info_parts.append(f"Имя: {full_name}")
+                                info_parts.append(f"ID: {uid}")
+
+                                results.append(" | ".join(info_parts))
                             else:
-                                results.append(ph)
+                                results.append(f"{ph} | Аккаунт не зарегистрирован в TG")
                                 found_without_username += 1
 
                         if res.users:
@@ -1761,10 +1824,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                                 pass
                     except Exception:
                         for ph in chunk:
-                            results.append(ph)
+                            results.append(f"{ph} | Ошибка проверки")
                 else:
                     for ph in chunk:
-                        results.append(ph)
+                        results.append(f"{ph} | Не проверен")
 
             await asyncio.sleep(1.5)
 
@@ -1775,12 +1838,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         )
 
         caption = (
-            f"✅ <b>Поиск по номерам завершен!</b>\n\n"
-            f"📱 Всего номеров: <b>{len(cleaned_phones)}</b>\n"
-            f"👤 С юзернеймом: <b>{found_with_username}</b>\n"
-            f"❌ Без юзернейма / не найдены: <b>{found_without_username}</b>\n"
-            f"🔄 Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
-            f"📁 <i>Готовый чистый результат отправлен в файле ниже.</i>"
+            f"✅ <b>Идентификация и поиск завершены!</b>\n\n"
+            f"📱 Всего проверено: <b>{len(cleaned_phones)}</b> номеров\n"
+            f"👤 Найдены юзернеймы: <b>{found_with_username}</b>\n"
+            f"🛡 Готовый подробный отчёт сохранён и отправлен в файле ниже."
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
@@ -1795,6 +1856,58 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             except Exception:
                 pass
         await state.clear()
+
+
+# =========================================================
+# ПОИСК НОМЕРА ВКОНТАКТЕ (VK ПОИСК)
+# =========================================================
+
+@dp.message(F.text == "🔍 Поиск по VK")
+async def vk_search_cmd(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        return
+
+    await state.set_state(VkSearchSG.waiting_for_vk)
+    await message.answer(
+        "🔍 <b>Поиск привязанного номера телефона по аккаунту VK:</b>\n\n"
+        "Отправьте ссылку на аккаунт VK, id или короткое имя.\n\n"
+        "Примеры:\n"
+        "• <code>https://vk.com/durov</code>\n"
+        "• <code>id1</code>\n"
+        "• <code>durov</code>",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(VkSearchSG.waiting_for_vk, F.text)
+async def process_vk_search(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        await state.clear()
+        return
+
+    domain = extract_vk_domain(message.text)
+    if not domain:
+        await message.answer("❌ Неверная ссылка или имя VK. Попробуйте снова:")
+        return
+
+    status_msg = await message.answer(f"⏳ Получение данных с VK Connect по аккаунту <code>{html.escape(domain)}</code>...", parse_mode="HTML")
+
+    phone, full_name, vk_id = await get_vk_info_and_phone(domain)
+
+    if phone or full_name:
+        res_text = (
+            f"🎯 <b>Информация ВКонтакте для проверки:</b>\n\n"
+            f"👤 Имя и Фамилия: <b>{html.escape(full_name or 'Скрыто')}</b>\n"
+            f"🆔 VK ID: <code>{vk_id or domain}</code>\n"
+            f"🔗 Ссылка: https://vk.com/{domain}\n"
+            f"📱 Привязанный номер телефона: <code>{html.escape(phone or 'Не найден')}</code>\n\n"
+            f"🛡 <i>Используйте эти данные для защиты от мошенников.</i>"
+        )
+    else:
+        res_text = f"❌ Не удалось найти данные или привязанный номер для аккаунта VK <code>{html.escape(domain)}</code>."
+
+    await status_msg.edit_text(res_text, parse_mode="HTML", disable_web_page_preview=True)
+    await state.clear()
 
 
 # =========================================================
