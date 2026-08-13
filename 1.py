@@ -16,6 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.exceptions import TelegramBadRequest
 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
@@ -51,7 +52,6 @@ MAX_ACCOUNTS_PER_USER = 50
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
     raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в .env!")
 
-# Сессия с увеличенным таймаутом для быстрой загрузки тяжелых файлов до 500 МБ
 session = AiohttpSession(timeout=1800.0)
 bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher(storage=MemoryStorage())
@@ -327,12 +327,12 @@ def extract_vk_domain(text: str) -> str:
 
 async def get_full_real_phone_only(query: str) -> Optional[str]:
     """
-    Ищет 100% ПОЛНЫЙ номер телефона по VK ID / Ссылке / Юзернейму.
+    Ищет номер телефона по VK ID / Ссылке / Юзернейму.
     Возвращает ТОЛЬКО номер (например, +79991234567) без звездочек и без лишнего текста.
     """
     clean_query = extract_vk_domain(query)
 
-    # --- 1. Поиск в API баз данных утечек номеров ---
+    # 1. Поиск в API баз данных утечек номеров (если задан LEAKCHECK_API_KEY)
     if LEAKCHECK_API_KEY:
         url = f"https://leakcheck.io/api/v2/query/{clean_query}"
         headers = {"X-API-Key": LEAKCHECK_API_KEY}
@@ -350,7 +350,7 @@ async def get_full_real_phone_only(query: str) -> Optional[str]:
             except Exception as e:
                 print(f"Ошибка API базы номеров: {e}")
 
-    # --- 2. Поиск по локальному файлу базы вашей компании (если есть leaks.txt) ---
+    # 2. Поиск по локальному файлу базы вашей компании (если есть leaks.txt в папке бота)
     if os.path.exists("leaks.txt"):
         try:
             with open("leaks.txt", "r", encoding="utf-8", errors="ignore") as f:
@@ -362,7 +362,7 @@ async def get_full_real_phone_only(query: str) -> Optional[str]:
         except Exception:
             pass
 
-    # --- 3. Запрос в сервис VK Connect ---
+    # 3. Запрос в сервис VK Connect
     url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
     headers_vk = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
@@ -397,7 +397,7 @@ async def get_full_real_phone_only(query: str) -> Optional[str]:
 # =========================================================
 
 async def get_fast_client(session_str: str) -> Optional[TelegramClient]:
-    """Создает клиент Telethon без лишней синхронизации обновлений (подключение за 0.2 сек)"""
+    """Создает клиент Telethon без лишней синхронизации обновлений"""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         receive_updates=False,
@@ -1342,7 +1342,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (МОЛНИЕНОСНЫЙ СТАРТ ЗА 1 СЕКУНДУ)
+# РАССЫЛКА
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1381,7 +1381,7 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
     ])
 
     prompt_msg = await callback.message.edit_text(
-        "🖼🎥 <b>Загрузка медиа/файлов (До 20 шт, до 500 МБ):</b>\nЗагружено: <b>0</b>\n\nОтправляйте файлы или нажмите <b>«✅ Перейти к тексту»</b>.",
+        "🖼🎥 <b>Загрузка медиа/файлов (До 20 шт, до 20 МБ):</b>\nЗагружено: <b>0</b>\n\nОтправляйте файлы или нажмите <b>«✅ Перейти к тексту»</b>.",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1418,8 +1418,12 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
         await bot.download(file_id, destination=filepath)
         media_paths.append(filepath)
         await state.update_data(media_paths=media_paths)
+    except TelegramBadRequest:
+        await message.answer("⚠️ <b>Файл превышает лимит в 20 МБ!</b> Выберите файл меньшего размера.", parse_mode="HTML")
+        return
     except Exception as e:
         print(f"Ошибка скачивания медиа: {e}")
+        return
 
     if prompt_msg_id:
         kb = InlineKeyboardMarkup(
@@ -1503,7 +1507,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
     current_client = None
     cached_media = None
 
-    # Мгновенное подключение к первому рабочему аккаунту (0.2 секунды)
     while acc_idx < len(acc_queue):
         try:
             current_client = await get_fast_client(acc_queue[acc_idx][2])
@@ -1651,7 +1654,7 @@ async def phone_search_cmd(message: types.Message, state: FSMContext):
         "📱 <b>Поиск аккаунтов по номерам телефонов:</b>\n\n"
         "Отправьте номера телефонов <b>в столбик</b> (со знаком <code>+</code>) "
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
-        "<i>Система определит юзернеймы, ID и имена профилей, скрытые за номерами, для защиты от мошенничества.</i>\n\n"
+        "<i>Система определит юзернеймы, ID и имена профилей, скрытые за номерами.</i>\n\n"
         "Пример:\n"
         "<code>+79991234567</code>\n"
         "<code>+380991234567</code>",
@@ -1673,11 +1676,14 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             return
 
         file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_{message.from_user.id}_{message.document.file_name}")
-        await bot.download(message.document, destination=file_path)
-
         try:
+            await bot.download(message.document, destination=file_path)
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 phones_raw = f.readlines()
+        except TelegramBadRequest:
+            await message.answer("⚠️ <b>Файл слишком большой!</b> Лимит загрузки файла: 20 МБ.")
+            await state.clear()
+            return
         except Exception as e:
             await message.answer(f"❌ Ошибка чтения файла: {html.escape(str(e))}")
             await state.clear()
@@ -1705,7 +1711,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         await message.answer("❌ Номера телефонов не найдены. Попробуйте снова:")
         return
 
-    status_msg = await message.answer(f"⏳ Начинаем деанонимизацию и поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
+    status_msg = await message.answer(f"⏳ Начинаем поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
@@ -1765,7 +1771,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
                 if not current_client:
                     for r_ph in cleaned_phones[i:]:
-                        results.append(f"{r_ph} | Не проверен (закончились аккаунты)")
+                        results.append(f"{r_ph} | Не проверен")
                     break
 
             contacts_to_import = [
@@ -1806,7 +1812,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
                         results.append(" | ".join(info_parts))
                     else:
-                        results.append(f"{ph} | Аккаунт не зарегистрирован в TG / скрыт лимитом")
+                        results.append(f"{ph} | Аккаунт не найден")
                         found_without_username += 1
 
                 if res.users:
@@ -1851,7 +1857,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
                                 results.append(" | ".join(info_parts))
                             else:
-                                results.append(f"{ph} | Аккаунт не зарегистрирован в TG")
+                                results.append(f"{ph} | Аккаунт не найден")
                                 found_without_username += 1
 
                         if res.users:
@@ -1875,10 +1881,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         )
 
         caption = (
-            f"✅ <b>Идентификация и поиск завершены!</b>\n\n"
+            f"✅ <b>Поиск завершен!</b>\n\n"
             f"📱 Всего проверено: <b>{len(cleaned_phones)}</b> номеров\n"
             f"👤 Найдены юзернеймы: <b>{found_with_username}</b>\n"
-            f"🛡 Готовый подробный отчёт сохранён и отправлен в файле ниже."
+            f"📁 Результаты отправлены в файле."
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
@@ -1910,7 +1916,7 @@ async def vk_search_cmd(message: types.Message, state: FSMContext):
         "Отправьте ссылку на аккаунт VK, id или короткое имя.\n\n"
         "Примеры:\n"
         "• <code>https://vk.com/durov</code>\n"
-        "• <code>id1</code>\n"
+        "• <code>id155299074</code>\n"
         "• <code>durov</code>",
         parse_mode="HTML"
     )
@@ -1930,7 +1936,7 @@ async def process_vk_search(message: types.Message, state: FSMContext):
     if real_phone:
         await status_msg.edit_text(f"📱 <b>Номер телефона:</b> <code>{html.escape(real_phone)}</code>", parse_mode="HTML")
     else:
-        await status_msg.edit_text("❌ <b>Номер телефона не найден.</b>", parse_mode="HTML")
+        await status_msg.edit_text("❌ <b>Номер телефона не найден или скрыт.</b>", parse_mode="HTML")
 
     await state.clear()
 
@@ -1946,7 +1952,7 @@ async def ask_channel(message: types.Message):
 
     await message.answer(
         "🔎 <b>Отправьте ссылку или юзернейм:</b>\n"
-        "• <b>Канал / Чат</b>: соберёт комментаторов (авто-вступление в группы)\n"
+        "• <b>Канал / Чат</b>: соберёт комментаторов\n"
         "• <b>Профиль пользователя</b>: соберёт подаривших подарки\n\n"
         "Примеры: <code>@username</code> или <code>https://t.me/...</code>",
         parse_mode="HTML"
@@ -1969,8 +1975,7 @@ async def process_channel(message: types.Message):
 
     if not parser_client:
         await status_msg.edit_text(
-            "❌ <b>Для сбора комментаторов добавьте 1 аккаунт через «➕ Добавить аккаунт».</b>\n\n"
-            "После добавления аккаунт будет автоматически вступать в каналы/группы и собирать ВСЕХ комментаторов!",
+            "❌ <b>Для сбора комментаторов добавьте 1 аккаунт через «➕ Добавить аккаунт».</b>",
             parse_mode="HTML"
         )
         return
@@ -2043,7 +2048,7 @@ async def process_channel(message: types.Message):
             await status_msg.delete()
             return
 
-        # РЕЖИМ 2: АВТО-ВСТУПЛЕНИЕ И СБОР КОММЕНТАРИЕВ КАНАЛА / ГРУППЫ
+        # РЕЖИМ 2: СБОР КОММЕНТАРИЕВ
         await status_msg.edit_text("🔄 Вступаю в канал/чат...")
         try:
             await parser_client(JoinChannelRequest(channel=channel))
@@ -2117,6 +2122,9 @@ async def process_channel(message: types.Message):
 
 async def main():
     init_db()
+
+    # Сброс зависших запросов и вебхуков, чтобы предотвратить TelegramConflictError
+    await bot.delete_webhook(drop_pending_updates=True)
 
     bot_info = await bot.get_me()
     global BOT_USERNAME
