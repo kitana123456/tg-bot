@@ -47,7 +47,6 @@ if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-# Поддержка постоянного диска для Railway / Docker
 DB_PATH = os.getenv("DB_PATH", "accounts.db")
 TEMP_PHOTOS_DIR = os.getenv("TEMP_PHOTOS_DIR", "temp_photos")
 BOT_USERNAME = ""
@@ -331,7 +330,7 @@ async def http_parse_public_channel(text: str) -> tuple[set, set]:
 
 async def get_parser_client(owner_id: int):
     """
-    Проверяет наличие системной или пользовательской MTProto сессии.
+    Получает активный парсер (системный или любой из базы).
     """
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH)
@@ -1270,7 +1269,7 @@ async def process_channel(message: types.Message):
 
     # --- РЕЖИМ 1: БЕЗ АККАУНТОВ (ВЕБ-ПАРСЕР) ---
     if not parser_client:
-        await status_msg.edit_text("⏳ Сбор данных через публичный веб-парсер...")
+        await status_msg.edit_text("⏳ Сбор упоминаний из постов (веб-режим)...")
         clean_target = text.replace("https://t.me/s/", "").replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "").strip("/")
         
         usernames, user_ids = await http_parse_public_channel(clean_target)
@@ -1285,7 +1284,11 @@ async def process_channel(message: types.Message):
 
         await message.answer_document(
             doc,
-            caption=f"✅ **Собрано юзеров (без аккаунта): {total}**",
+            caption=(
+                f"✅ **Собрано юзеров из постов: {total}**\n\n"
+                f"⚠️ _Telegram не показывает комментарии на веб-страницах. "
+                f"Чтобы собирать ТЫСЯЧИ комментаторов, добавьте 1 аккаунт через «➕ Добавить аккаунт» или укажите SYSTEM_SESSION в .env._"
+            ),
             parse_mode="Markdown"
         )
         await status_msg.delete()
