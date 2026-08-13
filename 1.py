@@ -370,7 +370,6 @@ class PhoneSearchSG(StatesGroup):
 # =========================================================
 
 def extract_urls_from_telethon_msg(resp) -> list[str]:
-    """Извлекает только ВНЕШНИЕ ссылки капчи/проверки, игнорируя внутренние ссылки Telegram."""
     urls = []
     if not resp:
         return urls
@@ -398,7 +397,6 @@ def extract_urls_from_telethon_msg(resp) -> list[str]:
 
 
 def parse_spambot_expiration(text: str) -> str:
-    """Парсит ответ SpamBot и возвращает дату окончания спамблока или Навсегда."""
     text_lower = text.lower()
 
     perm_keywords = [
@@ -422,7 +420,6 @@ def parse_spambot_expiration(text: str) -> str:
 
 
 def generate_human_appeal_text() -> str:
-    """Генерирует уникальный живой текст обращения для поддержки."""
     greetings = [
         "Здравствуйте, служба поддержки Telegram!",
         "Добрый день!",
@@ -519,11 +516,6 @@ async def get_account_status_emoji(session_str: str, acc_id: Optional[int] = Non
 
 
 async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, str, Optional[str]]:
-    """
-    УМНЫЙ ИИ-АВТОПИЛОТ:
-    Непрерывно общается с @SpamBot, кликает нужные кнопки (Done, Ошибка, Да, Нет)
-    и отвечает на вопросы до полного подтверждения подачи апелляции.
-    """
     clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "ограничений нет", "не ограничен"]
     completion_phrases = [
         "заявка уже", "на рассмотрении", "уже отправлена", "reviewing", "pending", 
@@ -542,29 +534,24 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
 
         text_lower = resp.text.lower()
 
-        # 1. Сняты ограничения
         if any(p in text_lower for p in clean_phrases):
             return 'clean', "🟢 <b>Ограничений нет! Аккаунт полностью свободен.</b>", None
 
-        # 2. Апелляция успешно принята и на рассмотрении
         if any(p in text_lower for p in completion_phrases):
             final_text = resp.text[:350] if resp.text else "Заявка передана поддержке."
             return 'completed', f"✅ <b>Заявка принята и находится на рассмотрении!</b>\n\n📌 <b>Ответ SpamBot:</b>\n<i>{html.escape(final_text)}</i>", None
 
-        # 3. Проверка на внешнюю ссылку капчи (только для Фазы 1)
         if not is_phase2:
             urls = extract_urls_from_telethon_msg(resp)
             if urls:
                 return 'needs_verification', resp.text, urls[0]
 
-        # 4. Сканирование и клик по инлайн-кнопкам СпамБота
         if resp.buttons:
             clicked = False
             for r_idx, row in enumerate(resp.buttons):
                 for c_idx, button in enumerate(row):
                     btn_txt = button.text.lower()
 
-                    # Нажатие на Done / Готово (особенно актуально для Фазы 2 после капчи)
                     if is_phase2 and any(kw in btn_txt for kw in ["done", "готово", "прошел", "подтвердил", "далее", "completed"]):
                         try:
                             await resp.click(r_idx, c_idx)
@@ -573,7 +560,6 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
                             break
                         except Exception:
                             pass
-                    # "Это ошибка" / "Mistake"
                     elif any(kw in btn_txt for kw in ["ошибка", "mistake", "жалоба", "appeal"]):
                         try:
                             await resp.click(r_idx, c_idx)
@@ -582,7 +568,6 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
                             break
                         except Exception:
                             pass
-                    # "Да" / "Yes"
                     elif any(kw in btn_txt for kw in ["да", "yes", "уверен", "confirm"]):
                         try:
                             await resp.click(r_idx, c_idx)
@@ -591,7 +576,6 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
                             break
                         except Exception:
                             pass
-                    # "Нет, я ничего не нарушал" / "No, I didn't"
                     elif any(kw in btn_txt for kw in ["нет", "no", "не делал", "never"]):
                         try:
                             await resp.click(r_idx, c_idx)
@@ -608,7 +592,6 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
                 await asyncio.sleep(1)
                 continue
 
-        # 5. Если кнопок нет и SpamBot ждет текст с причиной — отправляем человеческий текст
         if not sent_appeal_text:
             appeal_msg = generate_human_appeal_text()
             await conv.send_message(appeal_msg)
@@ -624,7 +607,6 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
 
 
 async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optional[str]]:
-    """Фаза 1: Умный старт диалога с @SpamBot."""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         connection_retries=2, retry_delay=1
@@ -644,7 +626,6 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
 
 
 async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
-    """Фаза 2: Умное завершение диалога после прохождения капчи."""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         connection_retries=2, retry_delay=1
@@ -1543,7 +1524,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (С АВТО-РОТАЦИЕЙ АККАУНТОВ)
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -1592,20 +1573,17 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     elif message.text:
         phones_raw = message.text.strip().split("\n")
 
-    # Нормализация номеров телефонов
     cleaned_phones = []
     for line in phones_raw:
         line_clean = line.strip()
         if not line_clean:
             continue
-        # Удаляем все символы кроме цифр и плюса
         phone = re.sub(r'[^\d+]', '', line_clean)
         if not phone.startswith("+"):
             phone = "+" + phone
-        if len(phone) >= 8:  # Минимальная длина номера с кодом страны
+        if len(phone) >= 8:
             cleaned_phones.append(phone)
 
-    # Удаляем дубликаты с сохранением порядка
     cleaned_phones = list(dict.fromkeys(cleaned_phones))
 
     if not cleaned_phones:
@@ -1614,95 +1592,171 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     status_msg = await message.answer(f"⏳ Начинаем поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
 
-    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
-    if not parser_client:
+    # Сбор всех аккаунтов пользователя для пула ротации
+    sessions_to_use = []
+    if SYSTEM_SESSION_ENV:
+        sessions_to_use.append(SYSTEM_SESSION_ENV)
+
+    user_accs = get_user_accounts(message.from_user.id)
+    for acc in user_accs:
+        sessions_to_use.append(acc[2])  # session_string
+
+    sessions_to_use = list(dict.fromkeys(sessions_to_use))
+
+    if not sessions_to_use:
         await status_msg.edit_text(
-            "❌ <b>Для работы этой функции добавьте хотя бы 1 аккаунт через «➕ Добавить аккаунт».</b>",
+            "❌ <b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через «➕ Добавить аккаунт».</b>",
             parse_mode="HTML"
         )
         await state.clear()
         return
 
-    with_username = []
-    without_username = []
+    results = []
+    found_with_username = 0
+    found_without_username = 0
+
+    session_idx = 0
+    current_account_import_count = 0
+    MAX_PER_ACCOUNT = 35  # Безопасная норма проверок на 1 аккаунт
+
+    async def get_next_working_client(start_idx):
+        nonlocal session_idx
+        for idx in range(start_idx, len(sessions_to_use)):
+            sess = sessions_to_use[idx]
+            c = TelegramClient(StringSession(sess), API_ID, API_HASH)
+            try:
+                await c.connect()
+                if await c.is_user_authorized():
+                    session_idx = idx
+                    return c
+                await c.disconnect()
+            except Exception:
+                pass
+        return None
+
+    current_client = await get_next_working_client(0)
+
+    if not current_client:
+        await status_msg.edit_text("❌ Ошибка: все привязанные аккаунты недействительны.")
+        await state.clear()
+        return
 
     try:
-        # Обработка номеров частями по 50 штук
-        chunk_size = 50
+        chunk_size = 35  # Оптимальная пачка
         for i in range(0, len(cleaned_phones), chunk_size):
             chunk = cleaned_phones[i:i + chunk_size]
+
+            # Если текущий аккаунт сделал норму — берем следующий аккаунт из базы
+            if current_account_import_count >= MAX_PER_ACCOUNT:
+                try:
+                    await current_client.disconnect()
+                except Exception:
+                    pass
+                current_client = await get_next_working_client(session_idx + 1)
+                current_account_import_count = 0
+
+                if not current_client:
+                    # Закончились доступные аккаунты! Дописываем оставшиеся номера как есть
+                    for r_ph in cleaned_phones[i:]:
+                        results.append(r_ph)
+                    break
 
             contacts_to_import = [
                 InputPhoneContact(
                     client_id=idx,
                     phone=ph,
-                    first_name=f"Check_{idx}",
+                    first_name=f"C_{idx}",
                     last_name=""
                 )
                 for idx, ph in enumerate(chunk)
             ]
 
             try:
-                res = await parser_client(ImportContactsRequest(contacts=contacts_to_import))
-                
-                # Карта найденных пользователей {user_id: user_object}
-                users_map = {u.id: u for u in getattr(res, 'users', [])}
-                imported_map = {}
+                res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
+                current_account_import_count += len(chunk)
 
-                for imp in getattr(res, 'imported', []):
-                    imported_map[imp.client_id] = imp.user_id
+                users_map = {u.id: u for u in getattr(res, 'users', [])}
+                imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
 
                 for idx, ph in enumerate(chunk):
                     if idx in imported_map:
                         uid = imported_map[idx]
                         u_obj = users_map.get(uid)
                         if u_obj and getattr(u_obj, 'username', None):
-                            # Формат: +233   @user
-                            with_username.append(f"{ph}   @{u_obj.username}")
+                            results.append(f"{ph}   @{u_obj.username}")
+                            found_with_username += 1
                         else:
-                            # Точно нет юзернейма -> только номер
-                            without_username.append(ph)
+                            results.append(ph)
+                            found_without_username += 1
                     else:
-                        # Не найден в TG -> только номер
-                        without_username.append(ph)
+                        results.append(ph)
+                        found_without_username += 1
 
-                # Очистка добавленных контактов из телефонной книги аккаунта
                 if res.users:
                     try:
-                        await parser_client(DeleteContactsRequest(id=[u.id for u in res.users]))
+                        await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
                     except Exception:
                         pass
 
             except Exception:
-                for ph in chunk:
-                    without_username.append(ph)
+                # В случае лимитов от ТГ переключаемся на следующий аккаунт и перепроверяем эту же пачку
+                try:
+                    await current_client.disconnect()
+                except Exception:
+                    pass
+                current_client = await get_next_working_client(session_idx + 1)
+                current_account_import_count = 0
 
-            await asyncio.sleep(2)
+                if current_client:
+                    try:
+                        res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
+                        current_account_import_count += len(chunk)
 
-        # Формирование результатов в два блока (столбика)
-        file_lines = []
-        if with_username:
-            file_lines.append("=== С ЮЗЕРНЕЙМОМ ===")
-            file_lines.extend(with_username)
+                        users_map = {u.id: u for u in getattr(res, 'users', [])}
+                        imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
 
-        if without_username:
-            if file_lines:
-                file_lines.append("")
-            file_lines.append("=== БЕЗ ЮЗЕРНЕЙМА / НЕ НАЙДЕНЫ ===")
-            file_lines.extend(without_username)
+                        for idx, ph in enumerate(chunk):
+                            if idx in imported_map:
+                                uid = imported_map[idx]
+                                u_obj = users_map.get(uid)
+                                if u_obj and getattr(u_obj, 'username', None):
+                                    results.append(f"{ph}   @{u_obj.username}")
+                                    found_with_username += 1
+                                else:
+                                    results.append(ph)
+                                    found_without_username += 1
+                            else:
+                                results.append(ph)
+                                found_without_username += 1
 
-        file_content = "\n".join(file_lines)
+                        if res.users:
+                            try:
+                                await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
+                            except Exception:
+                                pass
+                    except Exception:
+                        for ph in chunk:
+                            results.append(ph)
+                else:
+                    for ph in chunk:
+                        results.append(ph)
+
+            await asyncio.sleep(1.5)
+
+        # ФОРМИРОВАНИЕ ЧИСТОГО TXT (без любых заголовков)
+        file_content = "\n".join(results)
         doc = BufferedInputFile(
             file_content.encode("utf-8"),
-            filename=f"phone_search_results_{message.from_user.id}.txt"
+            filename=f"phone_search_{message.from_user.id}.txt"
         )
 
         caption = (
             f"✅ <b>Поиск по номерам завершен!</b>\n\n"
             f"📱 Всего номеров: <b>{len(cleaned_phones)}</b>\n"
-            f"👤 С юзернеймом (@user): <b>{len(with_username)}</b>\n"
-            f"❌ Без юзернейма / не найдены: <b>{len(without_username)}</b>\n\n"
-            f"📁 <i>Результаты разделены на 2 списка в TXT файле.</i>"
+            f"👤 С юзернеймом: <b>{found_with_username}</b>\n"
+            f"❌ Без юзернейма / не найдены: <b>{found_without_username}</b>\n"
+            f"🔄 Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
+            f"📁 <i>Готовый чистый результат отправлен в файле ниже.</i>"
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
@@ -1711,9 +1765,12 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     except Exception as e:
         await status_msg.edit_text(f"❌ Произошла ошибка во время поиска:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
+        if current_client:
+            try:
+                await current_client.disconnect()
+            except Exception:
+                pass
         await state.clear()
-        if should_disconnect and parser_client:
-            await parser_client.disconnect()
 
 
 # =========================================================
