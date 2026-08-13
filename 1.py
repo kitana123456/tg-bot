@@ -308,9 +308,6 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 # =========================================================
 
 async def get_parser_client(owner_id: int):
-    """
-    Ищет активную пользовательскую сессию для сбора комментариев/подарков.
-    """
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH)
         try:
@@ -787,7 +784,7 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДОБАВЛЕНИЕ АККАУНТА
+# ДОБАВЛЕНИЕ АККАУНТА (С АВТО-ОДОБРЕНИЕМ ДОСТУПА)
 # =========================================================
 
 @dp.message(F.text == "➕ Добавить аккаунт")
@@ -846,8 +843,19 @@ async def process_code(message: types.Message, state: FSMContext):
             last_name=getattr(me, 'last_name', '') or "",
             username=getattr(me, 'username', '') or ""
         )
+
+        # АВТОМАТИЧЕСКОЕ РАЗРЕШЕНИЕ ДОСТУПА В БОТ
+        set_user_access_status(message.from_user.id, "approved")
+        if me and getattr(me, 'id', None):
+            set_user_access_status(me.id, "approved")
+
         await state.clear()
-        await status_msg.edit_text(f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>", parse_mode="HTML")
+        await status_msg.edit_text(
+            f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
+            f"✅ Доступ к боту автоматически разрешен.",
+            reply_markup=main_keyboard(message.from_user.id),
+            parse_mode="HTML"
+        )
     except SessionPasswordNeededError:
         await state.set_state(AddAccountSG.waiting_for_2fa)
         await status_msg.edit_text("🔐 <b>Введите пароль 2FA:</b>", parse_mode="HTML")
@@ -879,8 +887,19 @@ async def process_2fa(message: types.Message, state: FSMContext):
             last_name=getattr(me, 'last_name', '') or "",
             username=getattr(me, 'username', '') or ""
         )
+
+        # АВТОМАТИЧЕСКОЕ РАЗРЕШЕНИЕ ДОСТУПА В БОТ
+        set_user_access_status(message.from_user.id, "approved")
+        if me and getattr(me, 'id', None):
+            set_user_access_status(me.id, "approved")
+
         await state.clear()
-        await status_msg.edit_text(f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>", parse_mode="HTML")
+        await status_msg.edit_text(
+            f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
+            f"✅ Доступ к боту автоматически разрешен.",
+            reply_markup=main_keyboard(message.from_user.id),
+            parse_mode="HTML"
+        )
     except Exception as e:
         await status_msg.edit_text(f"❌ Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         await state.clear()
@@ -988,7 +1007,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА МЕДИАФАЙЛОВ И ТЕКСТА
+# РАССЫЛКА (ОПТИМИЗИРОВАННАЯ: ЧЕРЕЗ СЕРВЕРА TELEGRAM)
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1141,14 +1160,37 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     was_cancelled = False
 
     try:
+        # 1. ЗАГРУЖАЕМ ПОСТ ВСЕГО 1 РАЗ В "ИЗБРАННОЕ" ('me') АКТИВНОГО АККАУНТА
+        saved_media = None
+        if media_paths:
+            uploaded_msg = await client.send_file('me', file=media_paths, caption=mail_text)
+            
+            # Удаляем локальные временные файлы СРАЗУ ПОСЛЕ 1-Й ЗАГРУЗКИ (больше трафик не расходуется)
+            for path in media_paths:
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except Exception:
+                    pass
+            media_paths.clear()
+
+            if isinstance(uploaded_msg, list):
+                saved_media = [m.media for m in uploaded_msg if m.media]
+            else:
+                saved_media = uploaded_msg.media
+        else:
+            await client.send_message('me', mail_text)
+
+        # 2. МГНОВЕННО РАССЫЛАЕМ ПОЛЬЗОВАТЕЛЯМ НАПРЯМУЮ С СЕРВЕРОВ TELEGRAM (ВНУТРИОБЛАЧНАЯ КОПИЯ)
         for target in targets:
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
                 break
 
             try:
-                if media_paths:
-                    await client.send_file(target, file=media_paths, caption=mail_text)
+                if saved_media:
+                    # Серверы Telegram копируют файлы мгновенно без повторных загрузок
+                    await client.send_file(target, file=saved_media, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
                 success += 1
@@ -1159,6 +1201,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             update_mailing_progress(mailing_id, success, failed, 'running')
             await asyncio.sleep(4)
+
     finally:
         await client.disconnect()
         active_mailing_tasks.pop(mailing_id, None)
@@ -1204,7 +1247,7 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
 
     await state.clear()
     await callback.message.edit_text(
-        f"🚀 <b>Рассылка #{mailing_id} запущена в фоновом режиме!</b>\nПрогресс в <b>«📋 Список рассылок»</b>.",
+        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nМатериал сохранён в Избранное аккаунта и рассылается через облако Telegram.",
         parse_mode="HTML"
     )
 
@@ -1257,7 +1300,6 @@ async def process_channel(message: types.Message):
     try:
         channel = None
 
-        # Вступление по закрытой инвайт-ссылке (t.me/+... или t.me/joinchat/...)
         if "+" in text or "joinchat/" in text:
             invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
             try:
@@ -1348,7 +1390,6 @@ async def process_channel(message: types.Message):
                 await status_msg.edit_text("❌ У этого канала нет подключенной группы комментариев.")
                 return
 
-        # Вступаем в подключенный чат комментариев
         try:
             await parser_client(JoinChannelRequest(channel=discussion_chat))
         except Exception:
