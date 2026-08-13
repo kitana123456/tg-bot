@@ -28,7 +28,7 @@ from telethon.sessions import StringSession
 from telethon.tl.types import User
 
 # =========================================================
-# ИНИЦИАЛИЗАЦИЯ
+# ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
 # =========================================================
 
 load_dotenv()
@@ -47,10 +47,13 @@ if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
-DB_PATH = "accounts.db"
-TEMP_PHOTOS_DIR = "temp_photos"
+# Поддержка постоянного диска для Railway / Docker
+DB_PATH = os.getenv("DB_PATH", "accounts.db")
+TEMP_PHOTOS_DIR = os.getenv("TEMP_PHOTOS_DIR", "temp_photos")
 BOT_USERNAME = ""
 
+if os.path.dirname(DB_PATH):
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
@@ -1235,7 +1238,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# СБОР КОММЕНТАРИЕВ
+# УМНЫЙ СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
 # =========================================================
 
 @dp.message(F.text == "🔎 Собрать комментарии")
@@ -1244,9 +1247,10 @@ async def ask_channel(message: types.Message):
         return
 
     await message.answer(
-        "Отправьте ссылку на Telegram-канал или чат:\n"
-        "• Публичные: `@channel` или `https://t.me/channel`\n"
-        "• Приватные: `https://t.me/+NT6TbZmoQeI4YmMy`",
+        "🔎 **Отправьте ссылку или юзернейм:**\n"
+        "• **Канал / Чат**: соберёт комментаторов\n"
+        "• **Профиль пользователя**: соберёт подаривших подарки\n\n"
+        "Примеры: `@username` или `https://t.me/...`",
         parse_mode="Markdown"
     )
 
@@ -1260,76 +1264,135 @@ async def process_channel(message: types.Message):
     if not await check_access(message):
         return
 
-    status_msg = await message.answer("⏳ Подключение к каналу/чату...")
+    status_msg = await message.answer("⏳ Анализ ссылки...")
 
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
+    # --- РЕЖИМ 1: БЕЗ АККАУНТОВ (ВЕБ-ПАРСЕР) ---
+    if not parser_client:
+        await status_msg.edit_text("⏳ Сбор данных через публичный веб-парсер...")
+        clean_target = text.replace("https://t.me/s/", "").replace("https://t.me/", "").replace("http://t.me/", "").replace("@", "").strip("/")
+        
+        usernames, user_ids = await http_parse_public_channel(clean_target)
+
+        if not usernames and not user_ids:
+            await status_msg.edit_text("❌ Публичные данные не найдены.")
+            return
+
+        content = "\n".join(sorted(usernames))
+        doc = BufferedInputFile(content.encode("utf-8"), filename=f"parsed_{clean_target}.txt")
+        total = len(usernames)
+
+        await message.answer_document(
+            doc,
+            caption=f"✅ **Собрано юзеров (без аккаунта): {total}**",
+            parse_mode="Markdown"
+        )
+        await status_msg.delete()
+        return
+
+    # --- РЕЖИМ 2: С АККАУНТОМ (ГЛУБОКИЙ ПАРСИНГ МТПРОТО) ---
     try:
         channel = None
 
         if "+" in text or "joinchat/" in text:
-            if "+" in text:
-                invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip()
-            else:
-                invite_hash = text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
-
+            invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
             try:
-                res = await system_tg(ImportChatInviteRequest(invite_hash))
-
+                res = await parser_client(ImportChatInviteRequest(invite_hash))
                 if hasattr(res, 'chats') and res.chats:
                     channel = res.chats[0]
                 elif hasattr(res, 'updates') and hasattr(res.updates, 'chats') and res.updates.chats:
                     channel = res.updates.chats[0]
-
             except UserAlreadyParticipantError:
                 pass
             except (InviteHashInvalidError, InviteHashExpiredError):
-                await status_msg.edit_text("❌ Ссылка-приглашение недействительна или её срок истёк.")
+                await status_msg.edit_text("❌ Недействительная ссылка-приглашение.")
                 return
 
             if not channel:
-                check = await system_tg(CheckChatInviteRequest(invite_hash))
+                check = await parser_client(CheckChatInviteRequest(invite_hash))
                 channel = getattr(check, 'chat', None)
 
         if not channel:
-            channel = await system_tg.get_entity(text)
+            channel = await parser_client.get_entity(text)
 
-        full = await system_tg(GetFullChannelRequest(channel=channel))
+        # РЕЖИМ ПАРСИНГА ПОДАРКОВ ПРОФИЛЯ
+        if isinstance(channel, User):
+            await status_msg.edit_text("🎁 Сканирование подарков пользователя...")
+            usernames, user_ids = set(), set()
+
+            try:
+                from telethon.tl.functions.payments import GetSavedStarGiftsRequest
+                res = await parser_client(GetSavedStarGiftsRequest(peer=channel, offset='', limit=100))
+                gifts = getattr(res, 'gifts', [])
+
+                for gift in gifts:
+                    from_id = getattr(gift, 'from_id', None)
+                    if from_id:
+                        try:
+                            sender_ent = await parser_client.get_entity(from_id)
+                            if isinstance(sender_ent, User):
+                                if sender_ent.username:
+                                    usernames.add("@" + sender_ent.username)
+                                else:
+                                    user_ids.add(str(sender_ent.id))
+                        except Exception:
+                            user_ids.add(str(from_id))
+            except Exception as e:
+                print(f"Ошибка получения подарков: {e}")
+
+            if not usernames and not user_ids:
+                await status_msg.edit_text("❌ У этого профиля нет открытых подарков или дарителей.")
+                return
+
+            content = "\n".join(sorted(usernames))
+            if usernames and user_ids:
+                content += "\n\n"
+            content += "\n".join(sorted(user_ids))
+
+            total = len(usernames) + len(user_ids)
+            doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
+            preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
+
+            await message.answer_document(
+                doc,
+                caption=f"✅ **Дарители подарков ({total}):**\n\n```\n{preview_text}\n```",
+                parse_mode="Markdown"
+            )
+            await status_msg.delete()
+            return
+
+        # РЕЖИМ ПАРСИНГА КОММЕНТАРИЕВ
+        full = await parser_client(GetFullChannelRequest(channel=channel))
         linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
 
-        discussion_chat = None
-        if linked_chat_id:
-            discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
+        discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None) if linked_chat_id else None
 
         if not discussion_chat:
             if getattr(channel, 'megagroup', False) or getattr(channel, 'gigagroup', False):
                 discussion_chat = channel
             else:
-                await status_msg.edit_text("❌ У этого канала нет подключённых комментариев.")
+                await status_msg.edit_text("❌ У этого канала нет комментариев.")
                 return
 
         try:
-            await system_tg(JoinChannelRequest(channel=discussion_chat))
+            await parser_client(JoinChannelRequest(channel=discussion_chat))
         except Exception:
             pass
 
-        await status_msg.edit_text("⏳ Читаю комментарии (последние 3000 сообщений)...")
-
+        await status_msg.edit_text("⏳ Сбор комментаторов (последние 3000 сообщений)...")
         usernames, user_ids = set(), set()
 
-        async for comment in system_tg.iter_messages(discussion_chat, limit=3000):
-            if not comment:
-                continue
-
-            if linked_chat_id and not comment.reply_to:
+        async for comment in parser_client.iter_messages(discussion_chat, limit=3000):
+            if not comment or (linked_chat_id and not comment.reply_to):
                 continue
 
             sender = comment.sender
-            if not isinstance(sender, User) or sender.bot:
-                continue
-
-            if sender.username:
-                usernames.add("@" + sender.username)
-            else:
-                user_ids.add(str(sender.id))
+            if isinstance(sender, User) and not sender.bot:
+                if sender.username:
+                    usernames.add("@" + sender.username)
+                else:
+                    user_ids.add(str(sender.id))
 
         if not usernames and not user_ids:
             await status_msg.edit_text("❌ Комментаторы не найдены.")
@@ -1340,18 +1403,17 @@ async def process_channel(message: types.Message):
             content += "\n\n"
         content += "\n".join(sorted(user_ids))
 
-        document = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
+        doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
         total = len(usernames) + len(user_ids)
 
-        await message.answer_document(
-            document,
-            caption=f"✅ **Готово!**\nУникальных пользователей: **{total}**",
-            parse_mode="Markdown"
-        )
+        await message.answer_document(doc, caption=f"✅ Собрано участников: **{total}**", parse_mode="Markdown")
         await status_msg.delete()
 
     except Exception as e:
         await status_msg.edit_text(f"❌ Ошибка при сборе:\n`{e}`", parse_mode="Markdown")
+    finally:
+        if should_disconnect and parser_client:
+            await parser_client.disconnect()
 
 
 # =========================================================
