@@ -27,6 +27,11 @@ from telethon.errors import (
     InviteHashInvalidError,
     InviteHashExpiredError,
     SessionPasswordNeededError,
+    UserDeactivatedError,
+    UserDeactivatedBanError,
+    AuthKeyUnregisteredError,
+    UserBannedInChannelError,
+    ChatWriteForbiddenError,
 )
 from telethon.sessions import StringSession
 
@@ -59,6 +64,8 @@ if os.path.dirname(DB_PATH):
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
+# Хранение оставшихся данных приостановленных рассылок: mailing_id -> dict
+paused_mailings_data: Dict[int, dict] = {}
 
 
 # =========================================================
@@ -834,7 +841,10 @@ async def show_mailings_list_cmd(message: types.Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for m_id, phone, status, total, success, failed, text_prev, _, _ in mailings:
         st_icon = "🔄" if status == 'running' else (
-            "✅" if status == 'completed' else ("🛑" if status == 'stopped' else "❌"))
+            "✅" if status == 'completed' else (
+                "⚠️" if status == 'paused_spam_block' else ("🛑" if status == 'stopped' else "❌")
+            )
+        )
         kb.inline_keyboard.append([
             InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}",
                                  callback_data=f"mail_info:{m_id}")
@@ -882,7 +892,10 @@ async def mail_list_back_callback(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for m_id, phone, status, total, success, failed, text_prev, _, _ in mailings:
         st_icon = "🔄" if status == 'running' else (
-            "✅" if status == 'completed' else ("🛑" if status == 'stopped' else "❌"))
+            "✅" if status == 'completed' else (
+                "⚠️" if status == 'paused_spam_block' else ("🛑" if status == 'stopped' else "❌")
+            )
+        )
         kb.inline_keyboard.append([
             InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}",
                                  callback_data=f"mail_info:{m_id}")
@@ -1273,7 +1286,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (ОПТИМИЗИРОВАННАЯ: ЧЕРЕЗ СЕРВЕРА TELEGRAM)
+# РАССЫЛКА С ДЕТЕКЦИЕЙ БАНА И АВТО-ПЕРЕКЛЮЧЕНИЕМ
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1405,11 +1418,21 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     )
 
 
-async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_paths: List[str], mail_text: str,
-                                 targets: List[str]):
+async def run_background_mailing(
+    mailing_id: int,
+    user_id: int,
+    acc_id: int,
+    media_paths: List[str],
+    mail_text: str,
+    targets: List[str],
+    initial_total: Optional[int] = None,
+    already_success: int = 0,
+    already_failed: int = 0
+):
+    total_targets = initial_total or len(targets)
     acc_data = get_account_by_id(acc_id, user_id)
     if not acc_data:
-        finish_mailing_record(mailing_id, 0, len(targets), 'error')
+        finish_mailing_record(mailing_id, already_success, already_failed + len(targets), 'error')
         return
 
     _, phone, session_str, _, first_name, last_name, username = acc_data
@@ -1421,26 +1444,21 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     try:
         await client.connect()
     except Exception:
-        finish_mailing_record(mailing_id, 0, len(targets), 'error')
+        finish_mailing_record(mailing_id, already_success, already_failed + len(targets), 'error')
         active_mailing_tasks.pop(mailing_id, None)
         return
 
-    success, failed = 0, 0
+    success, failed = already_success, already_failed
     was_cancelled = False
+    is_spamblocked = False
+    spamblock_reason = ""
+    remaining_targets = []
 
     try:
         saved_media = None
         if media_paths:
+            # Загружаем медиа в Избранное
             uploaded_msg = await client.send_file('me', file=media_paths, caption=mail_text)
-
-            for path in media_paths:
-                try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except Exception:
-                    pass
-            media_paths.clear()
-
             if isinstance(uploaded_msg, list):
                 saved_media = [m.media for m in uploaded_msg if m.media]
             else:
@@ -1448,9 +1466,10 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         else:
             await client.send_message('me', mail_text)
 
-        for target in targets:
+        for idx, target in enumerate(targets):
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
+                remaining_targets = targets[idx:]
                 break
 
             try:
@@ -1459,10 +1478,26 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 else:
                     await client.send_message(target, mail_text)
                 success += 1
-            except PeerFloodError:
+            except (PeerFloodError, UserBannedInChannelError) as e:
+                is_spamblocked = True
+                spamblock_reason = "Спам-блок (PeerFloodError)"
+                remaining_targets = targets[idx:]
                 break
-            except Exception:
-                failed += 1
+            except (UserDeactivatedError, UserDeactivatedBanError, AuthKeyUnregisteredError) as e:
+                is_spamblocked = True
+                spamblock_reason = "Аккаунт заблокирован или сессия завершена"
+                remaining_targets = targets[idx:]
+                break
+            except Exception as e:
+                err_str = str(e).lower()
+                # Проверка по ключевым словам ограничений Telegram
+                if any(kw in err_str for kw in ["flood", "spam", "deactivated", "banned", "restricted", "session_revoked"]):
+                    is_spamblocked = True
+                    spamblock_reason = f"Ограничение Telegram: {html.escape(str(e))}"
+                    remaining_targets = targets[idx:]
+                    break
+                else:
+                    failed += 1
 
             update_mailing_progress(mailing_id, success, failed, 'running')
             await asyncio.sleep(4)
@@ -1471,22 +1506,78 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         await client.disconnect()
         active_mailing_tasks.pop(mailing_id, None)
 
-        for path in media_paths:
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except Exception:
-                pass
+    # ОБРАБОТКА ОБНАРУЖЕННОГО СПАМ-БЛОКА
+    if is_spamblocked:
+        finish_mailing_record(mailing_id, success, failed, 'paused_spam_block')
 
+        # Сохраняем состояние приостановленной рассылки
+        paused_mailings_data[mailing_id] = {
+            "user_id": user_id,
+            "media_paths": media_paths,
+            "mail_text": mail_text,
+            "targets": remaining_targets,
+            "initial_total": total_targets,
+            "success": success,
+            "failed": failed,
+            "blocked_acc_phone": phone
+        }
+
+        # Получаем другие привязанные аккаунты пользователя
+        user_accounts = get_user_accounts(user_id)
+        other_accounts = [acc for acc in user_accounts if acc[0] != acc_id]
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[])
+        for acc in other_accounts:
+            o_acc_id, o_phone, o_session, _, o_fn, o_ln, o_un = acc
+            o_disp = format_account_display_name(o_phone, o_fn, o_ln, o_un)
+            kb.inline_keyboard.append([
+                InlineKeyboardButton(
+                    text=f"📱 Продолжить с {o_disp}",
+                    callback_data=f"resume_mail:{mailing_id}:{o_acc_id}"
+                )
+            ])
+
+        kb.inline_keyboard.append([
+            InlineKeyboardButton(text="❌ Отменить рассылку", callback_data=f"cancel_paused_mail:{mailing_id}")
+        ])
+
+        no_accs_warning = ""
+        if not other_accounts:
+            no_accs_warning = "\n\n⚠️ <i>У вас нет других подключенных аккаунтов. Добавьте новый аккаунт через кнопку «➕ Добавить аккаунт» и вернитесь в «📋 Список рассылок», чтобы продолжить.</i>"
+
+        try:
+            await bot.send_message(
+                user_id,
+                f"⚠️ <b>ВНИМАНИЕ! Аккаунт <code>{html.escape(phone)}</code> получил спам-блок/ограничение!</b>\n\n"
+                f"📌 <b>Причина:</b> {spamblock_reason}\n"
+                f"📊 <b>Отправлено:</b> <b>{success}</b> из <b>{total_targets}</b>\n"
+                f"⏳ <b>Осталось получателей:</b> <b>{len(remaining_targets)}</b>\n\n"
+                f"👇 <b>Выберите аккаунт из списка ниже, чтобы продолжить рассылку с места остановки:</b>{no_accs_warning}",
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
+        return
+
+    # Обычное завершение или остановка пользователем
     final_status = 'stopped' if was_cancelled else 'completed'
     finish_mailing_record(mailing_id, success, failed, final_status)
     if success > 0:
         update_account_last_mailed(acc_id)
 
+    # Удаляем временные файлы медиа только при полном завершении
+    for path in media_paths:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except Exception:
+            pass
+
     try:
         await bot.send_message(
             user_id,
-            f"🏁 <b>Рассылка #{mailing_id} завершена!</b>\n📱 <code>{html.escape(disp_name)}</code>\n✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b>",
+            f"🏁 <b>Рассылка #{mailing_id} завершена!</b>\n📱 Аккаунт: <code>{html.escape(disp_name)}</code>\n✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b> из <b>{total_targets}</b>",
             parse_mode="HTML"
         )
     except Exception:
@@ -1515,6 +1606,72 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
         f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nМатериал сохранён в Избранное аккаунта и рассылается через облако Telegram.",
         parse_mode="HTML"
     )
+
+
+@dp.callback_query(F.data.startswith("resume_mail:"))
+async def process_resume_mailing(callback: types.CallbackQuery):
+    parts = callback.data.split(":")
+    mailing_id = int(parts[1])
+    new_acc_id = int(parts[2])
+
+    p_data = paused_mailings_data.get(mailing_id)
+    if not p_data:
+        await callback.answer("❌ Данные рассылки не найдены или устарели.", show_alert=True)
+        return
+
+    # Получаем аккаунт
+    acc_data = get_account_by_id(new_acc_id, callback.from_user.id)
+    if not acc_data:
+        await callback.answer("❌ Выбранный аккаунт не найден.", show_alert=True)
+        return
+
+    # Проверяем его работоспособность
+    emoji, status_desc = await check_account_full_status(acc_data[2], acc_id=new_acc_id)
+    if emoji != "🟢":
+        await callback.answer(f"❌ Выбранный аккаунт имеет статус {emoji} ({status_desc})!", show_alert=True)
+        return
+
+    # Возобновляем запись рассылки
+    update_mailing_progress(mailing_id, p_data["success"], p_data["failed"], 'running')
+
+    await callback.message.edit_text(
+        f"🚀 <b>Рассылка #{mailing_id} возобновлена!</b>\n"
+        f"📱 Новый аккаунт: <code>{html.escape(acc_data[1])}</code>\n"
+        f"👥 Осталось отправить: <b>{len(p_data['targets'])}</b> получателям.",
+        parse_mode="HTML"
+    )
+
+    # Перезапускаем фоновую задачу с остатком получателей
+    asyncio.create_task(
+        run_background_mailing(
+            mailing_id=mailing_id,
+            user_id=p_data["user_id"],
+            acc_id=new_acc_id,
+            media_paths=p_data["media_paths"],
+            mail_text=p_data["mail_text"],
+            targets=p_data["targets"],
+            initial_total=p_data["initial_total"],
+            already_success=p_data["success"],
+            already_failed=p_data["failed"]
+        )
+    )
+
+
+@dp.callback_query(F.data.startswith("cancel_paused_mail:"))
+async def process_cancel_paused_mailing(callback: types.CallbackQuery):
+    mailing_id = int(callback.data.split(":")[1])
+    p_data = paused_mailings_data.pop(mailing_id, None)
+
+    if p_data:
+        finish_mailing_record(mailing_id, p_data["success"], p_data["failed"], 'stopped')
+        for path in p_data.get("media_paths", []):
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                pass
+
+    await callback.message.edit_text("❌ <b>Рассылка полностью отменена.</b>", parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "cancel_mailing")
@@ -1955,6 +2112,8 @@ async def process_channel(message: types.Message):
 
 async def main():
     init_db()
+
+    await bot.delete_webhook(drop_pending_updates=True)
 
     bot_info = await bot.get_me()
     global BOT_USERNAME
