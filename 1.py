@@ -2,10 +2,11 @@ import asyncio
 import html
 import os
 import re
+import random
 import sqlite3
 import aiohttp
 from datetime import datetime
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Union
 from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, F, types
@@ -358,8 +359,41 @@ class MailingSG(StatesGroup):
 
 
 # =========================================================
-# ПРОВЕРКА АККАУНТОВ И SPAMBOT
+# УМНАЯ АПЕЛЛЯЦИЯ И ПРОВЕРКА SPAMBOT
 # =========================================================
+
+def generate_human_appeal_text() -> str:
+    """Генерирует уникальный живой текст обращения для поддержки, избегая спам-шаблонов."""
+    greetings = [
+        "Здравствуйте, служба поддержки Telegram!",
+        "Добрый день!",
+        "Здравствуйте!",
+        "Приветствую поддержку Telegram!",
+        "Hello Telegram Support team!"
+    ]
+    statements = [
+        "Мой аккаунт был ограничен по ошибке.",
+        "Похоже, ограничения были наложены ошибочно.",
+        "Произошла ошибка при автоматической блокировке аккаунта.",
+        "Мой профиль попал под спам-блок случайно.",
+        "My account was limited by mistake."
+    ]
+    explanations = [
+        "Я использую Telegram только для личного общения и работы. Никакого спама или массовых рассылок не совершалось.",
+        "Я никому не рассылал нежелательные сообщения и не нарушал правил платформы, переписывался только по делу.",
+        "Никаких массовых сообщений или рекламы с этого аккаунта не отправлялось, система ошиблась.",
+        "Я общался исключительно с друзьями и клиентами по делу, никакого спама незнакомцам не писал.",
+        "I have not sent any spam or unwanted messages to users. I use Telegram for personal chats only."
+    ]
+    requests = [
+        "Пожалуйста, проверьте мой аккаунт и снимите ограничения. Заранее спасибо!",
+        "Прошу пересмотреть решение и разблокировать отправку сообщений. Спасибо за помощь!",
+        "Проверьте, пожалуйста, информацию и помогите восстановить полный доступ.",
+        "Надеюсь на вашу помощь в снятии спам-блока. Заранее благодарю!",
+        "Please review my account and release restrictions. Thank you!"
+    ]
+    return f"{random.choice(greetings)} {random.choice(statements)} {random.choice(explanations)} {random.choice(requests)}"
+
 
 async def check_account_full_status(session_str: str, acc_id: Optional[int] = None) -> tuple[str, str]:
     client = TelegramClient(
@@ -379,15 +413,34 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
             update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
 
         try:
-            async with client.conversation('@SpamBot', timeout=4) as conv:
+            async with client.conversation('@SpamBot', timeout=5) as conv:
                 await conv.send_message('/start')
                 resp = await conv.get_response()
-                text = resp.text.lower()
+                text = resp.text.lower() if resp and resp.text else ""
 
-                if any(phrase in text for phrase in ["свободен", "good news", "никаких ограничений", "no limits"]):
+                clean_phrases = [
+                    "свободен", "good news", "никаких ограничений", "no limits",
+                    "free as a bird", "ограничений нет", "не ограничен", "абсолютно свободен"
+                ]
+                block_phrases = [
+                    "ограничен", "limited", "жалоб", "наложены ограничения",
+                    "пока не можете", "к сожалению"
+                ]
+
+                if any(phrase in text for phrase in clean_phrases):
                     return "🟢", "Активен"
-                else:
+                elif any(phrase in text for phrase in block_phrases):
                     return "🟡", "Спам-блок"
+                else:
+                    await conv.send_message('/start')
+                    resp2 = await conv.get_response()
+                    text2 = resp2.text.lower() if resp2 and resp2.text else ""
+                    if any(phrase in text2 for phrase in clean_phrases):
+                        return "🟢", "Активен"
+                    elif any(phrase in text2 for phrase in block_phrases):
+                        return "🟡", "Спам-блок"
+                    else:
+                        return "🟢", "Активен"
         except Exception:
             return "🟢", "Активен"
 
@@ -403,40 +456,32 @@ async def get_account_status_emoji(session_str: str, acc_id: Optional[int] = Non
 
 
 async def smart_click_or_send_step(conv, prev_resp, keywords: list, default_text: str):
+    """Умно сканирует и нажимает на нужную кнопку SpamBot. Если кнопок нет — отправляет текст."""
     if not prev_resp:
         return None
 
     if prev_resp.buttons:
-        target_row, target_col = None, None
         for r_idx, row in enumerate(prev_resp.buttons):
             for c_idx, button in enumerate(row):
                 btn_txt = button.text.lower()
                 if any(kw.lower() in btn_txt for kw in keywords):
-                    target_row, target_col = r_idx, c_idx
-                    break
-            if target_row is not None:
-                break
-
-        if target_row is None and len(prev_resp.buttons) > 0 and len(prev_resp.buttons[0]) > 0:
-            target_row, target_col = 0, 0
-
-        if target_row is not None:
-            try:
-                await prev_resp.click(target_row, target_col)
-                return await conv.get_response()
-            except Exception:
-                pass
+                    try:
+                        await prev_resp.click(r_idx, c_idx)
+                        return await conv.get_response()
+                    except Exception:
+                        pass
+        try:
+            await prev_resp.click(0, 0)
+            return await conv.get_response()
+        except Exception:
+            pass
 
     await conv.send_message(default_text)
     return await conv.get_response()
 
 
 async def submit_spambot_appeal(session_str: str, custom_text: Optional[str] = None) -> tuple[bool, str]:
-    default_appeal = (
-        custom_text or
-        "Здравствуйте! Аккаунт был ограничен по ошибке. Спам не рассылался. Проверьте и снимите ограничения."
-    )
-
+    """Умное динамическое прохождение диалога в @SpamBot с авто-кликами и живым текстом."""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         connection_retries=2, retry_delay=1
@@ -446,23 +491,72 @@ async def submit_spambot_appeal(session_str: str, custom_text: Optional[str] = N
         if not await client.is_user_authorized():
             return False, "❌ Сессия недействительна."
 
-        async with client.conversation('@SpamBot', timeout=10) as conv:
+        async with client.conversation('@SpamBot', timeout=12) as conv:
             await conv.send_message('/start')
-            resp1 = await conv.get_response()
-            text1 = resp1.text.lower() if resp1 and resp1.text else ""
+            resp = await conv.get_response()
 
-            if any(phrase in text1 for phrase in ["свободен", "good news", "никаких ограничений", "no limits"]):
+            clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "ограничений нет", "не ограничен"]
+            already_phrases = ["заявка уже", "на рассмотрении", "уже отправлена", "reviewing", "pending"]
+
+            text = resp.text.lower() if resp and resp.text else ""
+
+            if any(p in text for p in clean_phrases):
                 return True, "🟢 Ограничений нет."
 
-            resp2 = await smart_click_or_send_step(conv, resp1, ["mistake", "ошибка"], "This is a mistake")
-            resp3 = await smart_click_or_send_step(conv, resp2, ["yes", "да"], "Yes")
-            resp4 = await smart_click_or_send_step(conv, resp3, ["confirm", "подтвержд", "yes"], "Yes")
+            if any(p in text for p in already_phrases):
+                return True, "⏳ Заявка уже находится на рассмотрении."
 
-            await conv.send_message(default_appeal)
+            # ШАГ 1: Нажимаем кнопку "Это ошибка" / "This is a mistake"
+            resp = await smart_click_or_send_step(
+                conv, resp,
+                keywords=["ошибка", "mistake", "жалоба", "подать", "appeal"],
+                default_text="This is a mistake"
+            )
+
+            if not resp:
+                return False, "❌ Не удалось получить ответ от SpamBot."
+
+            text = resp.text.lower() if resp.text else ""
+            if any(p in text for p in clean_phrases):
+                return True, "🟢 Ограничений нет."
+            if any(p in text for p in already_phrases):
+                return True, "⏳ Заявка уже находится на рассмотрении."
+
+            # ШАГ 2: Нажимаем кнопку "Да" / "Yes" (подтверждаем)
+            resp = await smart_click_or_send_step(
+                conv, resp,
+                keywords=["да", "yes", "уверен", "confirm", "подтвержд"],
+                default_text="Yes"
+            )
+
+            if not resp:
+                return False, "❌ Не удалось получить ответ от SpamBot."
+
+            text = resp.text.lower() if resp.text else ""
+            if any(p in text for p in clean_phrases):
+                return True, "🟢 Ограничений нет."
+
+            # ШАГ 3: Нажимаем кнопку "Нет, ничего подобного" / "No, I didn't"
+            resp = await smart_click_or_send_step(
+                conv, resp,
+                keywords=["нет", "no", "не делал", "never"],
+                default_text="No, I didn't"
+            )
+
+            if not resp:
+                return False, "❌ Не удалось получить ответ от SpamBot."
+
+            # ШАГ 4: Отправляем сгенерированный живой текст обращения
+            appeal_msg = custom_text or generate_human_appeal_text()
+            await conv.send_message(appeal_msg)
             resp_final = await conv.get_response()
 
-            final_text = resp_final.text[:250] if resp_final and resp_final.text else "Заявка принята."
-            return True, f"✅ <b>Заявка отправлена:</b>\n{html.escape(final_text)}"
+            final_text = resp_final.text[:300] if resp_final and resp_final.text else "Заявка принята."
+            return True, (
+                f"✅ <b>Заявка отправлена:</b>\n"
+                f"💬 <i>«{html.escape(appeal_msg)}»</i>\n\n"
+                f"📌 <b>Ответ SpamBot:</b>\n{html.escape(final_text)}"
+            )
 
     except Exception as e:
         return False, f"❌ Ошибка: {html.escape(str(e))}"
@@ -495,18 +589,20 @@ def main_keyboard(user_id: int = 0):
     return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
 
-async def check_access(message: types.Message) -> bool:
-    user_id = message.from_user.id
+async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
+    user_id = event.from_user.id
     status = get_user_access_status(user_id)
 
     if status == "approved":
         return True
 
+    msg = event.message if isinstance(event, types.CallbackQuery) else event
+
     if status == "denied":
-        await message.answer("❌ <b>Отказано в доступе.</b>", parse_mode="HTML")
+        await msg.answer("❌ <b>Отказано в доступе.</b>", parse_mode="HTML")
         return False
 
-    await message.answer("⏳ <b>Ожидайте подтверждения доступа администратором.</b>", parse_mode="HTML")
+    await msg.answer("⏳ <b>Ожидайте подтверждения доступа администратором.</b>", parse_mode="HTML")
     return False
 
 
@@ -784,7 +880,7 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДОБАВЛЕНИЕ АККАУНТА (ИСПРАВЛЕНО И ОПТИМИЗИРОВАНО)
+# ДОБАВЛЕНИЕ АККАУНТА
 # =========================================================
 
 @dp.message(F.text == "➕ Добавить аккаунт")
@@ -844,14 +940,12 @@ async def process_code(message: types.Message, state: FSMContext):
             username=getattr(me, 'username', '') or ""
         )
 
-        # Авто-разрешение доступа в базу данных
         set_user_access_status(message.from_user.id, "approved")
         if me and getattr(me, 'id', None):
             set_user_access_status(me.id, "approved")
 
         await state.clear()
         
-        # Исправление ошибки edit_text: удаляем промежуточное сообщение и отправляем новое с нижним меню
         try:
             await status_msg.delete()
         except Exception:
@@ -895,14 +989,12 @@ async def process_2fa(message: types.Message, state: FSMContext):
             username=getattr(me, 'username', '') or ""
         )
 
-        # Авто-разрешение доступа в базу данных
         set_user_access_status(message.from_user.id, "approved")
         if me and getattr(me, 'id', None):
             set_user_access_status(me.id, "approved")
 
         await state.clear()
 
-        # Исправление ошибки edit_text: удаляем промежуточное сообщение и отправляем новое с нижним меню
         try:
             await status_msg.delete()
         except Exception:
@@ -926,16 +1018,31 @@ async def process_2fa(message: types.Message, state: FSMContext):
 # =========================================================
 
 @dp.message(F.text == "📱 Мои аккаунты")
-async def show_my_accounts(message: types.Message):
-    if not await check_access(message):
+async def show_my_accounts_cmd(message: types.Message):
+    await show_my_accounts(message)
+
+
+async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
+    if not await check_access(event):
         return
 
-    accounts = get_user_accounts(message.from_user.id)
+    user_id = event.from_user.id
+    accounts = get_user_accounts(user_id)
+
+    target_msg = event.message if isinstance(event, types.CallbackQuery) else None
+
     if not accounts:
-        await message.answer("❌ У вас нет привязанных аккаунтов.", reply_markup=main_keyboard(message.from_user.id))
+        text = "❌ У вас нет привязанных аккаунтов."
+        if target_msg:
+            await target_msg.edit_text(text)
+        else:
+            await event.answer(text, reply_markup=main_keyboard(user_id))
         return
 
-    status_msg = await message.answer("⏳ Загрузка аккаунтов...")
+    if target_msg:
+        await target_msg.edit_text("⏳ Загрузка аккаунтов...")
+    else:
+        target_msg = await event.answer("⏳ Загрузка аккаунтов...")
 
     async def get_acc_btn(acc):
         acc_id, phone, session_str, _, first_name, last_name, username = acc
@@ -946,7 +1053,7 @@ async def show_my_accounts(message: types.Message):
     buttons = await asyncio.gather(*[get_acc_btn(acc) for acc in accounts])
     kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
 
-    await status_msg.edit_text(f"📱 <b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>", reply_markup=kb, parse_mode="HTML")
+    await target_msg.edit_text(f"📱 <b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("acc_info:"))
@@ -1009,7 +1116,7 @@ async def process_account_appeal(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "acc_list")
 async def back_to_account_list(callback: types.CallbackQuery):
-    await show_my_accounts(callback.message)
+    await show_my_accounts(callback)
 
 
 @dp.callback_query(F.data.startswith("acc_del:"))
@@ -1174,7 +1281,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     was_cancelled = False
 
     try:
-        # Загружаем медиа 1 раз в "Избранное" пользователя
         saved_media = None
         if media_paths:
             uploaded_msg = await client.send_file('me', file=media_paths, caption=mail_text)
@@ -1194,7 +1300,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         else:
             await client.send_message('me', mail_text)
 
-        # Рассылка пользователям напрямую с серверов Telegram
         for target in targets:
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
