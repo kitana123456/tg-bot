@@ -361,11 +361,11 @@ class MailingSG(StatesGroup):
 
 
 # =========================================================
-# ИНТЕРАКТИВНАЯ АПЕЛЛЯЦИЯ SPAMBOT (С ФИЛЬТРАЦИЕЙ ССЫЛОК)
+# ИНТЕРАКТИВНАЯ УМНАЯ АПЕЛЛЯЦИЯ SPAMBOT
 # =========================================================
 
 def extract_urls_from_telethon_msg(resp) -> list[str]:
-    """Извлекает только ВНЕШНИЕ ссылки капчи/проверки, игнорируя служебные ссылки на сам t.me/spambot"""
+    """Извлекает только ВНЕШНИЕ ссылки капчи/проверки, игнорируя служебные ссылки на t.me/spambot"""
     urls = []
     if not resp:
         return urls
@@ -385,7 +385,6 @@ def extract_urls_from_telethon_msg(resp) -> list[str]:
     filtered_urls = []
     for u in set(urls):
         u_lower = u.lower()
-        # Игнорируем стандартные внутренние ссылки редиректа на чат бот
         if any(ignore in u_lower for ignore in ["t.me/spambot", "telegram.org/spambot", "t.me/share"]):
             continue
         filtered_urls.append(u)
@@ -541,7 +540,7 @@ async def smart_click_or_send_step(conv, prev_resp, keywords: list, default_text
 async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optional[str]]:
     """
     ФАЗА 1: Начинает диалог с SpamBot.
-    Автоматически нажимает кнопки внутри Telegram через Telethon.
+    Нажимает встроенные кнопки и проверяет, нужна ли внешняя ссылка с капчей.
     """
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
@@ -567,7 +566,7 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
             if any(p in text1 for p in already_phrases):
                 return 'pending', "⏳ Заявка уже находится на рассмотрении.", None
 
-            # Нажимаем кнопки шагов прямо в Telegram
+            # Проходим по кнопкам вопросов
             resp2 = await smart_click_or_send_step(conv, resp1, ["ошибка", "mistake", "жалоба", "appeal"], "This is a mistake")
             resp3 = await smart_click_or_send_step(conv, resp2, ["да", "yes", "уверен", "confirm"], "Yes")
             resp4 = await smart_click_or_send_step(conv, resp3, ["нет", "no", "не делал", "never"], "No, I didn't")
@@ -581,11 +580,11 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
 
             verification_url = urls[0] if urls else None
 
-            # Если есть внешняя веб-ссылка проверки — отдаем её пользователю
+            # Если есть внешняя веб-ссылка проверки — отдаем её для кнопки
             if verification_url:
                 return 'needs_verification', resp4.text if resp4 else "Требуется верификация", verification_url
 
-            # Если внешней ссылки нет — отправляем текст обращения напрямую
+            # Если внешней ссылки нет — сразу отправляем текст обращения
             appeal_msg = generate_human_appeal_text()
             await conv.send_message(appeal_msg)
             resp_final = await conv.get_response()
@@ -604,7 +603,10 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
 
 
 async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
-    """ФАЗА 2: Завершает отправку текста обращения в @SpamBot."""
+    """
+    ФАЗА 2: Вызывается ПОСЛЕ того, как пользователь прошел капчу на веб-странице.
+    Заходит в @SpamBot, нажимает Done / Готово, отвечает на вопросы и отправляет апелляцию.
+    """
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         connection_retries=2, retry_delay=1
@@ -614,38 +616,56 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
         if not await client.is_user_authorized():
             return False, "❌ Сессия недействительна."
 
-        async with client.conversation('@SpamBot', timeout=12) as conv:
+        async with client.conversation('@SpamBot', timeout=15) as conv:
             await conv.send_message('/start')
-            resp1 = await conv.get_response()
+            resp = await conv.get_response()
 
             clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "ограничений нет", "не ограничен"]
             already_phrases = ["заявка уже", "на рассмотрении", "уже отправлена", "reviewing", "pending"]
 
-            text1 = resp1.text.lower() if resp1 and resp1.text else ""
+            text = resp.text.lower() if resp and resp.text else ""
 
-            if any(p in text1 for p in clean_phrases):
+            if any(p in text for p in clean_phrases):
                 return True, "🎉 <b>Отличные новости! Спам-блок полностью снят!</b>"
 
-            if any(p in text1 for p in already_phrases):
-                return True, "⏳ <b>Заявка успешно принята и находится на рассмотрении поддержки!</b>"
+            if any(p in text for p in already_phrases):
+                return True, "⏳ <b>Заявка уже находится на рассмотрении поддержки!</b>"
 
-            resp2 = await smart_click_or_send_step(conv, resp1, ["ошибка", "mistake", "жалоба", "appeal"], "This is a mistake")
-            resp3 = await smart_click_or_send_step(conv, resp2, ["да", "yes", "уверен", "confirm"], "Yes")
-            resp4 = await smart_click_or_send_step(conv, resp3, ["нет", "no", "не делал", "never"], "No, I didn't")
+            # 1. Нажимаем кнопку 'Done' / 'Готово' / 'Далее', если она появилась после капчи
+            resp = await smart_click_or_send_step(
+                conv, resp,
+                keywords=["done", "готово", "прошел", "прошел капчу", "подтвердил", "далее", "confirm", "completed"],
+                default_text="Done"
+            )
 
+            text = resp.text.lower() if resp and resp.text else ""
+            if any(p in text for p in clean_phrases):
+                return True, "🎉 <b>Спам-блок полностью снят!</b>"
+
+            # 2. Проходим стандартные шаги подтверждения
+            resp = await smart_click_or_send_step(conv, resp, ["ошибка", "mistake", "жалоба", "appeal"], "This is a mistake")
+            resp = await smart_click_or_send_step(conv, resp, ["да", "yes", "уверен", "confirm"], "Yes")
+            resp = await smart_click_or_send_step(conv, resp, ["нет", "no", "не делал", "never"], "No, I didn't")
+
+            # 3. Нажимаем Done еще раз на всякий случай
+            text_sub = resp.text.lower() if resp and resp.text else ""
+            if any(kw in text_sub for kw in ["done", "готово", "подтвердить"]):
+                resp = await smart_click_or_send_step(conv, resp, ["done", "готово", "confirm"], "Done")
+
+            # 4. Отправляем живой человеческий текст апелляции
             appeal_msg = generate_human_appeal_text()
             await conv.send_message(appeal_msg)
             resp_final = await conv.get_response()
 
-            final_text = resp_final.text[:300] if resp_final and resp_final.text else "Заявка принята."
+            final_text = resp_final.text[:350] if resp_final and resp_final.text else "Заявка принята."
             return True, (
-                f"🎉 <b>Апелляция успешно завершена и отправлена!</b>\n"
-                f"💬 <i>«{html.escape(appeal_msg)}»</i>\n\n"
-                f"📌 <b>Ответ SpamBot:</b>\n{html.escape(final_text)}"
+                f"🎉 <b>Апелляция успешно отправлена в @SpamBot!</b>\n\n"
+                f"💬 <b>Отправленный текст:</b>\n<i>«{html.escape(appeal_msg)}»</i>\n\n"
+                f"📌 <b>Финальный ответ SpamBot:</b>\n{html.escape(final_text)}"
             )
 
     except Exception as e:
-        return False, f"❌ Ошибка при завершении: {html.escape(str(e))}"
+        return False, f"❌ Ошибка при продолжении диалога: {html.escape(str(e))}"
     finally:
         await client.disconnect()
 
@@ -962,10 +982,13 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
 
     for acc_id, disp, status, text, url in results:
-        if status == 'needs_verification':
-            report_lines.append(f"<code>{html.escape(disp)}</code>:\n⚠️ <b>Нужна капча:</b> <a href='{url}'>Ссылка</a>")
+        if status == 'needs_verification' and url:
+            report_lines.append(f"<code>{html.escape(disp)}</code>:\n⚠️ <b>Нужно пройти верификацию по кнопке ниже:</b>")
             kb.inline_keyboard.append([
-                InlineKeyboardButton(text=f"✅ {disp} — Я прошел капчу", callback_data=f"finish_appeal:{acc_id}")
+                InlineKeyboardButton(text=f"🌐 Капча: {disp}", url=url)
+            ])
+            kb.inline_keyboard.append([
+                InlineKeyboardButton(text=f"✅ Я прошел капчу ({disp})", callback_data=f"finish_appeal:{acc_id}")
             ])
         elif status == 'completed':
             report_lines.append(f"<code>{html.escape(disp)}</code>: ✅ Заявка отправлена")
@@ -981,8 +1004,7 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
     await callback.message.edit_text(
         "📩 <b>Результаты запуска апелляций:</b>\n\n" + "\n\n".join(report_lines),
         reply_markup=kb,
-        parse_mode="HTML",
-        disable_web_page_preview=True
+        parse_mode="HTML"
     )
 
 
@@ -1236,16 +1258,18 @@ async def process_account_appeal(callback: types.CallbackQuery):
     await callback.message.edit_text("⏳ Запуск диалога с @SpamBot...")
     status, text, verification_url = await run_spambot_dialog_phase1(acc_data[2])
 
-    if status == 'needs_verification':
+    if status == 'needs_verification' and verification_url:
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Я прошел капчу, продолжить", callback_data=f"finish_appeal:{acc_id}")],
+            [InlineKeyboardButton(text="🌐 Открыть капчу / верификацию", url=verification_url)],
+            [InlineKeyboardButton(text="✅ Я прошел капчу (нажать Done)", callback_data=f"finish_appeal:{acc_id}")],
             [InlineKeyboardButton(text="🔙 К аккаунту", callback_data=f"acc_info:{acc_id}")]
         ])
         msg_text = (
             f"⚠️ <b>Требуется пройти верификацию / капчу!</b>\n\n"
-            f"🔗 <b>Ссылка для подтверждения:</b>\n{html.escape(verification_url)}\n\n"
-            f"1️⃣ Перейдите по ссылке выше и пройдите проверку.\n"
-            f"2️⃣ После подтверждения нажмите кнопку ниже <b>«✅ Я прошел капчу, продолжить»</b>, чтобы бот завершил апелляцию."
+            f"1️⃣ Нажмите синюю кнопку <b>«🌐 Открыть капчу / верификацию»</b> ниже.\n"
+            f"2️⃣ Пройдите проверку на открывшейся странице.\n"
+            f"3️⃣ Вернитесь в этот чат и нажмите кнопку <b>«✅ Я прошел капчу (нажать Done)»</b>.\n\n"
+            f"<i>После этого бот автоматически зайдёт в @SpamBot, нажмёт Done и завершит апелляцию.</i>"
         )
         await callback.message.edit_text(msg_text, reply_markup=kb, parse_mode="HTML")
     else:
@@ -1261,7 +1285,7 @@ async def process_finish_appeal(callback: types.CallbackQuery):
         await callback.answer("Аккаунт не найден", show_alert=True)
         return
 
-    await callback.message.edit_text("⏳ Проверяю верификацию и завершаю диалог с @SpamBot...")
+    await callback.message.edit_text("⏳ Захожу в @SpamBot, нажимаю Done и завершаю апелляцию...")
     ok, text = await run_spambot_dialog_phase2(acc_data[2])
 
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 К аккаунту", callback_data=f"acc_info:{acc_id}")]])
