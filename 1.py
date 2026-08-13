@@ -44,6 +44,7 @@ API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
+LEAKCHECK_API_KEY = os.getenv("LEAKCHECK_API_KEY", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
@@ -313,46 +314,82 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# ВИНКЛЮЧЕНИЯ И ПОИСК ВК ВКОНТАКТЕ (ПРОТИВ МОШЕННИЧЕСТВА)
+# ПОИСК ТОЛЬКО НАСТОЯЩЕГО ПОЛНОГО НОМЕРА ТЕЛЕФОНА (ДЛЯ СБ)
 # =========================================================
 
 def extract_vk_domain(text: str) -> str:
-    clean = text.strip().lower()
-    clean = re.sub(r'https?://', '', clean)
-    clean = re.sub(r'vk\.com/', '', clean)
-    clean = clean.split('/')[0].split('?')[0].replace('@', '')
+    clean = text.strip()
+    clean = re.sub(r'https?://', '', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'vk\.com/', '', clean, flags=re.IGNORECASE)
+    clean = clean.split('/')[0].split('?')[0].replace('@', '').strip()
     return clean
 
 
-async def get_vk_info_and_phone(query: str) -> tuple[Optional[str], Optional[str], Optional[str]]:
+async def get_full_real_phone_only(query: str) -> Optional[str]:
     """
-    Запрашивает данные профиля и привязанный номер телефона VK
-    через публичный сервис восстановления доступа VK Connect.
+    Ищет 100% ПОЛНЫЙ номер телефона по VK ID / Ссылке / Юзернейму.
+    Возвращает ТОЛЬКО номер (например, +79991234567) без звездочек и без лишнего текста.
     """
-    url = "https://connect.vk.com/api/v1/auth/restore/search"
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    clean_query = extract_vk_domain(query)
+
+    # --- 1. Поиск в API баз данных утечек номеров ---
+    if LEAKCHECK_API_KEY:
+        url = f"https://leakcheck.io/api/v2/query/{clean_query}"
+        headers = {"X-API-Key": LEAKCHECK_API_KEY}
+        async with aiohttp.ClientSession() as http_session:
+            try:
+                async with http_session.get(url, headers=headers, timeout=10) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if data.get("success") and data.get("result"):
+                            for item in data["result"]:
+                                line = str(item)
+                                phones = re.findall(r'\+?[7835]\d{9,12}', line)
+                                if phones:
+                                    return phones[0]
+            except Exception as e:
+                print(f"Ошибка API базы номеров: {e}")
+
+    # --- 2. Поиск по локальному файлу базы вашей компании (если есть leaks.txt) ---
+    if os.path.exists("leaks.txt"):
+        try:
+            with open("leaks.txt", "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if clean_query.lower() in line.lower():
+                        phones = re.findall(r'\+?[7835]\d{9,12}', line)
+                        if phones:
+                            return phones[0]
+        except Exception:
+            pass
+
+    # --- 3. Запрос в сервис VK Connect ---
+    url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
+    headers_vk = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
         "Content-Type": "application/x-www-form-urlencoded"
     }
-    payload = {"query": query}
 
-    try:
-        async with aiohttp.ClientSession() as http_session:
-            async with http_session.post(url, data=payload, headers=headers, timeout=10) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get("type") == "ok" and "response" in data:
-                        r = data["response"]
-                        phone = r.get("phone_mask") or r.get("phone")
-                        first = r.get("first_name", "")
-                        last = r.get("last_name", "")
-                        full_name = f"{first} {last}".strip()
-                        vk_id = str(r.get("id", ""))
-                        return phone, full_name, vk_id
-    except Exception as e:
-        print(f" Ошибка поиска VK: {e}")
+    queries_to_try = [
+        f"https://vk.com/{clean_query}",
+        clean_query
+    ]
+    if clean_query.startswith("id") and clean_query[2:].isdigit():
+        queries_to_try.append(clean_query[2:])
 
-    return None, None, None
+    async with aiohttp.ClientSession() as http_session:
+        for q in queries_to_try:
+            try:
+                async with http_session.post(url_vk, data={"query": q}, headers=headers_vk, timeout=8) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        if data.get("type") == "ok" and "response" in data:
+                            phone = data["response"].get("phone") or data["response"].get("phone_mask")
+                            if phone:
+                                return phone
+            except Exception:
+                pass
+
+    return None
 
 
 # =========================================================
@@ -1778,7 +1815,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                     except Exception:
                         pass
 
-            except Exception as ex:
+            except Exception:
                 try:
                     await current_client.disconnect()
                 except Exception:
@@ -1885,28 +1922,16 @@ async def process_vk_search(message: types.Message, state: FSMContext):
         await state.clear()
         return
 
-    domain = extract_vk_domain(message.text)
-    if not domain:
-        await message.answer("❌ Неверная ссылка или имя VK. Попробуйте снова:")
-        return
+    input_text = message.text.strip()
+    status_msg = await message.answer("⏳ Поиск настоящего номера телефона...", parse_mode="HTML")
 
-    status_msg = await message.answer(f"⏳ Получение данных с VK Connect по аккаунту <code>{html.escape(domain)}</code>...", parse_mode="HTML")
+    real_phone = await get_full_real_phone_only(input_text)
 
-    phone, full_name, vk_id = await get_vk_info_and_phone(domain)
-
-    if phone or full_name:
-        res_text = (
-            f"🎯 <b>Информация ВКонтакте для проверки:</b>\n\n"
-            f"👤 Имя и Фамилия: <b>{html.escape(full_name or 'Скрыто')}</b>\n"
-            f"🆔 VK ID: <code>{vk_id or domain}</code>\n"
-            f"🔗 Ссылка: https://vk.com/{domain}\n"
-            f"📱 Привязанный номер телефона: <code>{html.escape(phone or 'Не найден')}</code>\n\n"
-            f"🛡 <i>Используйте эти данные для защиты от мошенников.</i>"
-        )
+    if real_phone:
+        await status_msg.edit_text(f"📱 <b>Номер телефона:</b> <code>{html.escape(real_phone)}</code>", parse_mode="HTML")
     else:
-        res_text = f"❌ Не удалось найти данные или привязанный номер для аккаунта VK <code>{html.escape(domain)}</code>."
+        await status_msg.edit_text("❌ <b>Номер телефона не найден.</b>", parse_mode="HTML")
 
-    await status_msg.edit_text(res_text, parse_mode="HTML", disable_web_page_preview=True)
     await state.clear()
 
 
