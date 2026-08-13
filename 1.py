@@ -314,7 +314,7 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# ПОИСК ТОЛЬКО НАСТОЯЩЕГО ПОЛНОГО НОМЕРА ТЕЛЕФОНА (ДЛЯ СБ)
+# УНИВЕРСАЛЬНЫЙ ПОИСК НОМЕРА (АВТОНОМНЫЙ И С ПОДДЕРЖКОЙ ТАРИФОВ)
 # =========================================================
 
 def extract_vk_domain(text: str) -> str:
@@ -327,18 +327,18 @@ def extract_vk_domain(text: str) -> str:
 
 async def get_full_real_phone_only(query: str) -> Optional[str]:
     """
-    Ищет номер телефона по VK ID / Ссылке / Юзернейму.
-    Возвращает ТОЛЬКО номер (например, +79991234567) без звездочек и без лишнего текста.
+    1. Если в .env прописан тариф/ключ (LEAKCHECK_API_KEY) или есть leaks.txt — ищет ПОЛНЫЙ 11-значный номер.
+    2. Если ключа нет — работает автономно напрямую через VK Connect без библиотек.
     """
     clean_query = extract_vk_domain(query)
 
-    # 1. Поиск в API баз данных утечек номеров (если задан LEAKCHECK_API_KEY)
+    # --- РЕЖИМ 1: Поиск по платным тарифам/базам (активируется, когда добавите ключ) ---
     if LEAKCHECK_API_KEY:
         url = f"https://leakcheck.io/api/v2/query/{clean_query}"
         headers = {"X-API-Key": LEAKCHECK_API_KEY}
         async with aiohttp.ClientSession() as http_session:
             try:
-                async with http_session.get(url, headers=headers, timeout=10) as resp:
+                async with http_session.get(url, headers=headers, timeout=8) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         if data.get("success") and data.get("result"):
@@ -347,10 +347,9 @@ async def get_full_real_phone_only(query: str) -> Optional[str]:
                                 phones = re.findall(r'\+?[7835]\d{9,12}', line)
                                 if phones:
                                     return phones[0]
-            except Exception as e:
-                print(f"Ошибка API базы номеров: {e}")
+            except Exception:
+                pass
 
-    # 2. Поиск по локальному файлу базы вашей компании (если есть leaks.txt в папке бота)
     if os.path.exists("leaks.txt"):
         try:
             with open("leaks.txt", "r", encoding="utf-8", errors="ignore") as f:
@@ -362,11 +361,14 @@ async def get_full_real_phone_only(query: str) -> Optional[str]:
         except Exception:
             pass
 
-    # 3. Запрос в сервис VK Connect
+    # --- РЕЖИМ 2: Прямой автономный запрос в VK Connect (Без сторонних библиотек) ---
     url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
     headers_vk = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
-        "Content-Type": "application/x-www-form-urlencoded"
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 VKClient/8.80 (iOS)",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json, text/plain, */*",
+        "Origin": "https://connect.vk.com",
+        "Referer": "https://connect.vk.com/restore"
     }
 
     queries_to_try = [
@@ -1929,14 +1931,21 @@ async def process_vk_search(message: types.Message, state: FSMContext):
         return
 
     input_text = message.text.strip()
-    status_msg = await message.answer("⏳ Поиск настоящего номера телефона...", parse_mode="HTML")
+    status_msg = await message.answer("⏳ Поиск привязанного номера телефона...", parse_mode="HTML")
 
     real_phone = await get_full_real_phone_only(input_text)
 
     if real_phone:
-        await status_msg.edit_text(f"📱 <b>Номер телефона:</b> <code>{html.escape(real_phone)}</code>", parse_mode="HTML")
+        await status_msg.edit_text(
+            f"📱 <b>Найденный номер телефона:</b> <code>{html.escape(real_phone)}</code>", 
+            parse_mode="HTML"
+        )
     else:
-        await status_msg.edit_text("❌ <b>Номер телефона не найден или скрыт.</b>", parse_mode="HTML")
+        await status_msg.edit_text(
+            "❌ <b>Номер телефона не найден или скрыт приватностями VK.</b>\n"
+            "<i>(После покупки тарифа/API ключа этот же раздел начнет показывать 100% открытые 11-значные номера)</i>", 
+            parse_mode="HTML"
+        )
 
     await state.clear()
 
@@ -2123,7 +2132,7 @@ async def process_channel(message: types.Message):
 async def main():
     init_db()
 
-    # Сброс зависших запросов и вебхуков, чтобы предотвратить TelegramConflictError
+    # Сброс зависших запросов
     await bot.delete_webhook(drop_pending_updates=True)
 
     bot_info = await bot.get_me()
