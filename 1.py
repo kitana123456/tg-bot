@@ -59,6 +59,7 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
 
+
 # =========================================================
 # БАЗА ДАННЫХ
 # =========================================================
@@ -114,11 +115,11 @@ def format_datetime(dt_str: Optional[str]) -> str:
 
 
 def format_account_display_name(
-    phone: str,
-    first_name: Optional[str] = None,
-    last_name: Optional[str] = None,
-    username: Optional[str] = None,
-    emoji: Optional[str] = None
+        phone: str,
+        first_name: Optional[str] = None,
+        last_name: Optional[str] = None,
+        username: Optional[str] = None,
+        emoji: Optional[str] = None
 ) -> str:
     name_parts = [p for p in [first_name, last_name] if p]
     full_name = " ".join(name_parts).strip()
@@ -152,7 +153,7 @@ def update_mailing_progress(mailing_id: int, success: int, failed: int, status: 
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            UPDATE mailings 
+            UPDATE mailings
             SET success_count = ?, failed_count = ?, status = ?
             WHERE id = ?
         """, (success, failed, status, mailing_id))
@@ -163,7 +164,7 @@ def finish_mailing_record(mailing_id: int, success: int, failed: int, status: st
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            UPDATE mailings 
+            UPDATE mailings
             SET success_count = ?, failed_count = ?, status = ?, ended_at = CURRENT_TIMESTAMP
             WHERE id = ?
         """, (success, failed, status, mailing_id))
@@ -236,7 +237,8 @@ def get_all_managed_users():
         return [row for row in cursor.fetchall() if row[0] != ADMIN_ID]
 
 
-def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name: str = "", last_name: str = "", username: str = ""):
+def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name: str = "", last_name: str = "",
+                      username: str = ""):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -250,8 +252,8 @@ def update_account_profile_info(acc_id: int, first_name: str, last_name: str, us
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            UPDATE user_accounts 
-            SET first_name = ?, last_name = ?, username = ? 
+            UPDATE user_accounts
+            SET first_name = ?, last_name = ?, username = ?
             WHERE id = ?
         """, (first_name or "", last_name or "", username or "", acc_id))
         conn.commit()
@@ -359,11 +361,81 @@ class MailingSG(StatesGroup):
 
 
 # =========================================================
-# УМНАЯ АПЕЛЛЯЦИЯ И ПРОВЕРКА SPAMBOT
+# УМНАЯ АПЕЛЛЯЦИЯ, PLAYWRIGHT И ДЕТЕКЦИЯ СРОКОВ SPAMBOT
 # =========================================================
 
+async def open_url_in_browser_and_wait(url: str, wait_seconds: int = 10) -> bool:
+    """Открывает ссылку в Headless Chromium, ждёт N секунд и закрывает."""
+    try:
+        from playwright.async_api import async_playwright
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            await asyncio.sleep(wait_seconds)
+            await browser.close()
+        return True
+    except Exception as e:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, timeout=10) as resp:
+                    await resp.text()
+                    await asyncio.sleep(wait_seconds)
+            return True
+        except Exception:
+            return False
+
+
+def extract_urls_from_telethon_msg(resp) -> list[str]:
+    """Извлекает ссылки из текста сообщения и из inline-кнопок"""
+    urls = []
+    if not resp:
+        return urls
+
+    if hasattr(resp, 'text') and resp.text:
+        found_urls = re.findall(r'https?://[^\s<>"]+', resp.text)
+        urls.extend(found_urls)
+
+    if hasattr(resp, 'buttons') and resp.buttons:
+        for row in resp.buttons:
+            for button in row:
+                if hasattr(button, 'url') and button.url:
+                    urls.append(button.url)
+                elif hasattr(button, 'button') and getattr(button.button, 'url', None):
+                    urls.append(button.button.url)
+
+    return list(set(urls))
+
+
+def parse_spambot_expiration(text: str) -> str:
+    """Парсит ответ SpamBot и возвращает дату окончания спамблока или статус Навсегда."""
+    text_lower = text.lower()
+
+    # Проверка на вечный/бессрочный блок
+    perm_keywords = [
+        "dura lex", "не будут сняты", "permanent", "навсегда", 
+        "cannot be removed", "не подлежит разблокировке", "dura lex, sed lex"
+    ]
+    if any(kw in text_lower for kw in perm_keywords):
+        return "Спам-блок (Навсегда)"
+
+    # Поиск даты на русском языке: "до 25 августа 2026 года, 15:30 UTC" или "до 25 авг 2026"
+    ru_match = re.search(r'до\s+([0-9]{1,2}\s+[а-яА-Яa-zA-Z]+(?:\s+[0-9]{4})?(?:[^\.\n,\n]*?)(?:utc|г\.?|года)?)', text, re.IGNORECASE)
+    if ru_match:
+        date_str = ru_match.group(1).strip()
+        return f"Спам-блок (до {date_str})"
+
+    # Поиск даты на английском языке: "until 25 Aug 2026, 15:30 UTC"
+    en_match = re.search(r'until\s+([0-9]{1,2}\s+[a-zA-A]+(?:\s+[0-9]{4})?(?:[^\.\n,\n]*?)(?:utc)?)', text, re.IGNORECASE)
+    if en_match:
+        date_str = en_match.group(1).strip()
+        return f"Спам-блок (до {date_str})"
+
+    return "Спам-блок"
+
+
 def generate_human_appeal_text() -> str:
-    """Генерирует уникальный живой текст обращения для поддержки, избегая спам-шаблонов."""
+    """Генерирует уникальный живой текст обращения для поддержки."""
     greetings = [
         "Здравствуйте, служба поддержки Telegram!",
         "Добрый день!",
@@ -416,7 +488,8 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
             async with client.conversation('@SpamBot', timeout=5) as conv:
                 await conv.send_message('/start')
                 resp = await conv.get_response()
-                text = resp.text.lower() if resp and resp.text else ""
+                raw_text = resp.text if resp and resp.text else ""
+                text = raw_text.lower()
 
                 clean_phrases = [
                     "свободен", "good news", "никаких ограничений", "no limits",
@@ -424,21 +497,24 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
                 ]
                 block_phrases = [
                     "ограничен", "limited", "жалоб", "наложены ограничения",
-                    "пока не можете", "к сожалению"
+                    "пока не можете", "к сожалению", "dura lex"
                 ]
 
                 if any(phrase in text for phrase in clean_phrases):
                     return "🟢", "Активен"
                 elif any(phrase in text for phrase in block_phrases):
-                    return "🟡", "Спам-блок"
+                    desc = parse_spambot_expiration(raw_text)
+                    return "🟡", desc
                 else:
                     await conv.send_message('/start')
                     resp2 = await conv.get_response()
-                    text2 = resp2.text.lower() if resp2 and resp2.text else ""
+                    raw_text2 = resp2.text if resp2 and resp2.text else ""
+                    text2 = raw_text2.lower()
                     if any(phrase in text2 for phrase in clean_phrases):
                         return "🟢", "Активен"
                     elif any(phrase in text2 for phrase in block_phrases):
-                        return "🟡", "Спам-блок"
+                        desc = parse_spambot_expiration(raw_text2)
+                        return "🟡", desc
                     else:
                         return "🟢", "Активен"
         except Exception:
@@ -456,7 +532,6 @@ async def get_account_status_emoji(session_str: str, acc_id: Optional[int] = Non
 
 
 async def smart_click_or_send_step(conv, prev_resp, keywords: list, default_text: str):
-    """Умно сканирует и нажимает на нужную кнопку SpamBot. Если кнопок нет — отправляет текст."""
     if not prev_resp:
         return None
 
@@ -481,11 +556,13 @@ async def smart_click_or_send_step(conv, prev_resp, keywords: list, default_text
 
 
 async def submit_spambot_appeal(session_str: str, custom_text: Optional[str] = None) -> tuple[bool, str]:
-    """Умное динамическое прохождение диалога в @SpamBot с авто-кликами и живым текстом."""
+    """Умное динамическое прохождение диалога с Playwright авто-открытием ссылок."""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         connection_retries=2, retry_delay=1
     )
+    opened_links = []
+
     try:
         await client.connect()
         if not await client.is_user_authorized():
@@ -493,12 +570,12 @@ async def submit_spambot_appeal(session_str: str, custom_text: Optional[str] = N
 
         async with client.conversation('@SpamBot', timeout=12) as conv:
             await conv.send_message('/start')
-            resp = await conv.get_response()
+            resp1 = await conv.get_response()
 
             clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "ограничений нет", "не ограничен"]
             already_phrases = ["заявка уже", "на рассмотрении", "уже отправлена", "reviewing", "pending"]
 
-            text = resp.text.lower() if resp and resp.text else ""
+            text = resp1.text.lower() if resp1 and resp1.text else ""
 
             if any(p in text for p in clean_phrases):
                 return True, "🟢 Ограничений нет."
@@ -506,56 +583,60 @@ async def submit_spambot_appeal(session_str: str, custom_text: Optional[str] = N
             if any(p in text for p in already_phrases):
                 return True, "⏳ Заявка уже находится на рассмотрении."
 
-            # ШАГ 1: Нажимаем кнопку "Это ошибка" / "This is a mistake"
-            resp = await smart_click_or_send_step(
-                conv, resp,
+            # ШАГ 1: Нажимаем кнопку "Это ошибка"
+            resp2 = await smart_click_or_send_step(
+                conv, resp1,
                 keywords=["ошибка", "mistake", "жалоба", "подать", "appeal"],
                 default_text="This is a mistake"
             )
 
-            if not resp:
-                return False, "❌ Не удалось получить ответ от SpamBot."
-
-            text = resp.text.lower() if resp.text else ""
-            if any(p in text for p in clean_phrases):
-                return True, "🟢 Ограничений нет."
-            if any(p in text for p in already_phrases):
-                return True, "⏳ Заявка уже находится на рассмотрении."
-
-            # ШАГ 2: Нажимаем кнопку "Да" / "Yes" (подтверждаем)
-            resp = await smart_click_or_send_step(
-                conv, resp,
+            # ШАГ 2: Нажимаем кнопку "Да"
+            resp3 = await smart_click_or_send_step(
+                conv, resp2,
                 keywords=["да", "yes", "уверен", "confirm", "подтвержд"],
                 default_text="Yes"
             )
 
-            if not resp:
-                return False, "❌ Не удалось получить ответ от SpamBot."
-
-            text = resp.text.lower() if resp.text else ""
-            if any(p in text for p in clean_phrases):
-                return True, "🟢 Ограничений нет."
-
-            # ШАГ 3: Нажимаем кнопку "Нет, ничего подобного" / "No, I didn't"
-            resp = await smart_click_or_send_step(
-                conv, resp,
+            # ШАГ 3: Нажимаем кнопку "Нет, ничего подобного"
+            resp4 = await smart_click_or_send_step(
+                conv, resp3,
                 keywords=["нет", "no", "не делал", "never"],
                 default_text="No, I didn't"
             )
 
-            if not resp:
-                return False, "❌ Не удалось получить ответ от SpamBot."
-
-            # ШАГ 4: Отправляем сгенерированный живой текст обращения
+            # ШАГ 4: Отправляем сгенерированный живой текст
             appeal_msg = custom_text or generate_human_appeal_text()
             await conv.send_message(appeal_msg)
             resp_final = await conv.get_response()
 
+            # --- АВТО-ОТКРЫТИЕ ССЫЛОК ЧЕРЕЗ BROWSER ---
+            all_responses = [resp1, resp2, resp3, resp4, resp_final]
+            found_urls = []
+            for r in all_responses:
+                found_urls.extend(extract_urls_from_telethon_msg(r))
+            
+            found_urls = list(set(found_urls))
+
+            for url in found_urls:
+                if "t.me" not in url or "spambot" in url or "verify" in url:
+                    success = await open_url_in_browser_and_wait(url, wait_seconds=10)
+                    if success:
+                        opened_links.append(url)
+
             final_text = resp_final.text[:300] if resp_final and resp_final.text else "Заявка принята."
+
+            links_report = ""
+            if opened_links:
+                links_str = "\n".join([f"🔗 {html.escape(u)}" for u in opened_links])
+                links_report = (
+                    f"\n\n🌐 <b>ИИ зашел по ссылке(ам), подождал 10 сек и вышел:</b>\n{links_str}\n"
+                    f"👉 <i>Если требуется вручную пройти капчу/подтверждение, перейдите по ссылке выше.</i>"
+                )
+
             return True, (
                 f"✅ <b>Заявка отправлена:</b>\n"
                 f"💬 <i>«{html.escape(appeal_msg)}»</i>\n\n"
-                f"📌 <b>Ответ SpamBot:</b>\n{html.escape(final_text)}"
+                f"📌 <b>Ответ SpamBot:</b>\n{html.escape(final_text)}{links_report}"
             )
 
     except Exception as e:
@@ -648,7 +729,8 @@ async def approve_user_callback(callback: types.CallbackQuery):
     set_user_access_status(target_user_id, "approved")
     await callback.message.edit_text(f"✅ Доступ разрешен <code>{target_user_id}</code>", parse_mode="HTML")
     try:
-        await bot.send_message(target_user_id, "🎉 <b>Доступ разрешен!</b>", reply_markup=main_keyboard(target_user_id), parse_mode="HTML")
+        await bot.send_message(target_user_id, "🎉 <b>Доступ разрешен!</b>", reply_markup=main_keyboard(target_user_id),
+                               parse_mode="HTML")
     except Exception:
         pass
 
@@ -674,7 +756,8 @@ async def admin_panel_cmd(message: types.Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for uid, status in users:
         emoji = "✅" if status == "approved" else ("❌" if status == "denied" else "⏳")
-        kb.inline_keyboard.append([InlineKeyboardButton(text=f"{emoji} Пользователь {uid}", callback_data=f"adm_user:{uid}")])
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text=f"{emoji} Пользователь {uid}", callback_data=f"adm_user:{uid}")])
 
     await message.answer("👑 <b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
 
@@ -688,12 +771,15 @@ async def process_adm_user_manage(callback: types.CallbackQuery):
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if status == "approved":
-        kb.inline_keyboard.append([InlineKeyboardButton(text="❌ Заблокировать", callback_data=f"adm_revoke:{target_user_id}")])
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text="❌ Заблокировать", callback_data=f"adm_revoke:{target_user_id}")])
     else:
-        kb.inline_keyboard.append([InlineKeyboardButton(text="✅ Выдать доступ", callback_data=f"adm_grant:{target_user_id}")])
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text="✅ Выдать доступ", callback_data=f"adm_grant:{target_user_id}")])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="adm_back_list")])
-    await callback.message.edit_text(f"👤 <b>Пользователь:</b> <code>{target_user_id}</code>\nСтатус: <b>{status}</b>", reply_markup=kb, parse_mode="HTML")
+    await callback.message.edit_text(f"👤 <b>Пользователь:</b> <code>{target_user_id}</code>\nСтатус: <b>{status}</b>",
+                                     reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_revoke:"))
@@ -724,7 +810,8 @@ async def process_adm_back_list(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for uid, status in users:
         emoji = "✅" if status == "approved" else ("❌" if status == "denied" else "⏳")
-        kb.inline_keyboard.append([InlineKeyboardButton(text=f"{emoji} Пользователь {uid}", callback_data=f"adm_user:{uid}")])
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text=f"{emoji} Пользователь {uid}", callback_data=f"adm_user:{uid}")])
     await callback.message.edit_text("👑 <b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
 
 
@@ -743,9 +830,11 @@ async def show_mailings_list_cmd(message: types.Message):
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for m_id, phone, status, total, success, failed, text_prev, _, _ in mailings:
-        st_icon = "🔄" if status == 'running' else ("✅" if status == 'completed' else ("🛑" if status == 'stopped' else "❌"))
+        st_icon = "🔄" if status == 'running' else (
+            "✅" if status == 'completed' else ("🛑" if status == 'stopped' else "❌"))
         kb.inline_keyboard.append([
-            InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}", callback_data=f"mail_info:{m_id}")
+            InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}",
+                                 callback_data=f"mail_info:{m_id}")
         ])
 
     await message.answer("📋 <b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
@@ -789,9 +878,11 @@ async def mail_list_back_callback(callback: types.CallbackQuery):
     mailings = get_user_mailings(callback.from_user.id)
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for m_id, phone, status, total, success, failed, text_prev, _, _ in mailings:
-        st_icon = "🔄" if status == 'running' else ("✅" if status == 'completed' else ("🛑" if status == 'stopped' else "❌"))
+        st_icon = "🔄" if status == 'running' else (
+            "✅" if status == 'completed' else ("🛑" if status == 'stopped' else "❌"))
         kb.inline_keyboard.append([
-            InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}", callback_data=f"mail_info:{m_id}")
+            InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}",
+                                 callback_data=f"mail_info:{m_id}")
         ])
     await callback.message.edit_text("📋 <b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
@@ -832,7 +923,8 @@ async def run_account_checker(message: types.Message):
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if has_yellow:
-        kb.inline_keyboard.append([InlineKeyboardButton(text="📩 Апелляция для всех 🟡", callback_data="appeal_all_yellow")])
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text="📩 Апелляция для всех 🟡", callback_data="appeal_all_yellow")])
     if has_red:
         kb.inline_keyboard.append([InlineKeyboardButton(text="🗑 Удалить невалид 🔴", callback_data="clean_dead_accs")])
 
@@ -910,7 +1002,8 @@ async def process_phone(message: types.Message, state: FSMContext):
         session_str = client.session.save()
         await state.update_data(phone=phone, phone_code_hash=res.phone_code_hash, temp_session=session_str)
         await state.set_state(AddAccountSG.waiting_for_code)
-        await status_msg.edit_text(f"📩 Введите код из Telegram для <code>{html.escape(phone)}</code>:", parse_mode="HTML")
+        await status_msg.edit_text(f"📩 Введите код из Telegram для <code>{html.escape(phone)}</code>:",
+                                   parse_mode="HTML")
     except Exception as e:
         await status_msg.edit_text(f"❌ Ошибка:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
         await state.clear()
@@ -945,7 +1038,7 @@ async def process_code(message: types.Message, state: FSMContext):
             set_user_access_status(me.id, "approved")
 
         await state.clear()
-        
+
         try:
             await status_msg.delete()
         except Exception:
@@ -1053,7 +1146,8 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
     buttons = await asyncio.gather(*[get_acc_btn(acc) for acc in accounts])
     kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
 
-    await target_msg.edit_text(f"📱 <b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>", reply_markup=kb, parse_mode="HTML")
+    await target_msg.edit_text(f"📱 <b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>", reply_markup=kb,
+                               parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("acc_info:"))
@@ -1072,9 +1166,11 @@ async def process_account_info(callback: types.CallbackQuery):
     try:
         await client.connect()
         if not await client.is_user_authorized():
-            await callback.message.edit_text(f"❌ Неактивен <code>{html.escape(phone)}</code>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="🗑 Удалить", callback_data=f"acc_del:{acc_id}")
-            ]]), parse_mode="HTML")
+            await callback.message.edit_text(f"❌ Неактивен <code>{html.escape(phone)}</code>",
+                                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                                 InlineKeyboardButton(text="🗑 Удалить",
+                                                                      callback_data=f"acc_del:{acc_id}")
+                                             ]]), parse_mode="HTML")
             return
 
         me = await client.get_me()
@@ -1110,7 +1206,8 @@ async def process_account_appeal(callback: types.CallbackQuery):
 
     await callback.message.edit_text("⏳ Отправка апелляции...")
     ok, text = await submit_spambot_appeal(acc_data[2])
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data=f"acc_info:{acc_id}")]])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="🔙 Назад", callback_data=f"acc_info:{acc_id}")]])
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -1198,7 +1295,8 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
         print(f"Ошибка скачивания медиа: {e}")
 
     if prompt_msg_id:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Перейти к тексту", callback_data="mail_media_done")]])
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="✅ Перейти к тексту", callback_data="mail_media_done")]])
         try:
             await bot.edit_message_text(
                 f"🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>{len(media_paths)}</b> файлов\n\nОтправляйте ещё или нажимайте кнопку.",
@@ -1229,7 +1327,8 @@ async def process_mailing_text(message: types.Message, state: FSMContext):
 
 @dp.message(MailingSG.waiting_for_targets, F.text)
 async def process_mailing_targets(message: types.Message, state: FSMContext):
-    targets = [line.strip() if line.strip().startswith("@") else f"@{line.strip()}" for line in message.text.strip().split("\n") if line.strip()]
+    targets = [line.strip() if line.strip().startswith("@") else f"@{line.strip()}" for line in
+               message.text.strip().split("\n") if line.strip()]
     targets = list(dict.fromkeys(targets))
 
     if not targets:
@@ -1258,7 +1357,8 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     )
 
 
-async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_paths: List[str], mail_text: str, targets: List[str]):
+async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_paths: List[str], mail_text: str,
+                                 targets: List[str]):
     acc_data = get_account_by_id(acc_id, user_id)
     if not acc_data:
         finish_mailing_record(mailing_id, 0, len(targets), 'error')
@@ -1284,7 +1384,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         saved_media = None
         if media_paths:
             uploaded_msg = await client.send_file('me', file=media_paths, caption=mail_text)
-            
+
             for path in media_paths:
                 try:
                     if os.path.exists(path):
@@ -1396,7 +1496,8 @@ async def ask_channel(message: types.Message):
 @dp.message(StateFilter(None), F.text)
 async def process_channel(message: types.Message):
     text = message.text.strip()
-    if not (text.startswith("https://t.me/") or text.startswith("http://t.me/") or text.startswith("@") or text.startswith("+")):
+    if not (text.startswith("https://t.me/") or text.startswith("http://t.me/") or text.startswith(
+            "@") or text.startswith("+")):
         return
 
     if not await check_access(message):
@@ -1418,7 +1519,8 @@ async def process_channel(message: types.Message):
         channel = None
 
         if "+" in text or "joinchat/" in text:
-            invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
+            invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else \
+            text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
             try:
                 res = await parser_client(ImportChatInviteRequest(invite_hash))
                 if hasattr(res, 'chats') and res.chats:
@@ -1538,7 +1640,8 @@ async def process_channel(message: types.Message):
         doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
         total = len(usernames) + len(user_ids)
 
-        await message.answer_document(doc, caption=f"✅ <b>Готово! Собрано уникальных участника(ов): {total}</b>", parse_mode="HTML")
+        await message.answer_document(doc, caption=f"✅ <b>Готово! Собрано уникальных участника(ов): {total}</b>",
+                                      parse_mode="HTML")
         await status_msg.delete()
 
     except Exception as e:
