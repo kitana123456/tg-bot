@@ -43,6 +43,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))  # ID Главного админа
+TG_SESSION = os.getenv("TG_SESSION", "").strip()  # StringSession для системного клиента
 
 MAX_ACCOUNTS_PER_USER = 50  # Лимит на 50 аккаунтов
 
@@ -62,10 +63,16 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 active_mailing_tasks: Dict[int, bool] = {}
 
 # Глобальный системный клиент для сбора комментариев
-system_tg = TelegramClient(
-    "system_global_session", API_ID, API_HASH,
-    connection_retries=5, retry_delay=2
-)
+if TG_SESSION:
+    system_tg = TelegramClient(
+        StringSession(TG_SESSION), API_ID, API_HASH,
+        connection_retries=5, retry_delay=2
+    )
+else:
+    system_tg = TelegramClient(
+        "system_global_session", API_ID, API_HASH,
+        connection_retries=5, retry_delay=2
+    )
 
 
 # =========================================================
@@ -1852,12 +1859,28 @@ async def process_channel(message: types.Message):
 async def main():
     init_db()
 
+    # 1. Сбрасываем старые вебхуки и зависшие обновления (защита от TelegramConflictError)
+    await bot.delete_webhook(drop_pending_updates=True)
+
     bot_info = await bot.get_me()
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
 
     print("🔄 Запуск системного модуля сбора...")
-    await system_tg.start()
+    
+    # 2. Безопасное подключение системного Telethon-клиента (без вызова input() в консоль)
+    await system_tg.connect()
+    if not await system_tg.is_user_authorized():
+        if TG_SESSION:
+            await system_tg.disconnect()
+            raise RuntimeError(
+                "❌ Переменная TG_SESSION недействительна или сессия завершена! "
+                "Получите новую StringSession и обновите её в .env / Railway Variables."
+            )
+        else:
+            print("⚠️ Локальный запуск без TG_SESSION: требуется авторизация...")
+            await system_tg.start()
+
     print("✅ Системный модуль сбора активен.")
 
     asyncio.create_task(auto_clean_temp_files())
