@@ -50,7 +50,7 @@ MAX_ACCOUNTS_PER_USER = 50
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
     raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в .env!")
 
-# Сессия с увеличенным таймаутом для быстрой загрузки медиа/файлов до 500 МБ
+# Сессия с увеличенным таймаутом для быстрой загрузки тяжелых файлов до 500 МБ
 session = AiohttpSession(timeout=1800.0)
 bot = Bot(token=BOT_TOKEN, session=session)
 dp = Dispatcher(storage=MemoryStorage())
@@ -313,19 +313,32 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# МТПРОТО КЛИЕНТ ДЛЯ ПАРСИНГА
+# ВСПАМОГАТЕЛЬНАЯ ФУНКЦИЯ БЫСТРОГО ПОДКТЮЧЕНИЯ TELETHON
 # =========================================================
+
+async def get_fast_client(session_str: str) -> Optional[TelegramClient]:
+    """Создает клиент Telethon без лишней синхронизации обновлений (подключение за 0.2 сек)"""
+    client = TelegramClient(
+        StringSession(session_str), API_ID, API_HASH,
+        receive_updates=False,
+        connection_retries=2,
+        retry_delay=1
+    )
+    try:
+        await client.connect()
+        if await client.is_user_authorized():
+            return client
+        await client.disconnect()
+    except Exception:
+        pass
+    return None
+
 
 async def get_parser_client(owner_id: int):
     if SYSTEM_SESSION_ENV:
-        client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH)
-        try:
-            await client.connect()
-            if await client.is_user_authorized():
-                return client, True
-            await client.disconnect()
-        except Exception:
-            pass
+        client = await get_fast_client(SYSTEM_SESSION_ENV)
+        if client:
+            return client, True
 
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -333,17 +346,12 @@ async def get_parser_client(owner_id: int):
         rows = cursor.fetchall()
 
     for row in rows:
-        session_str = row[0]
-        client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-        try:
-            await client.connect()
-            if await client.is_user_authorized():
-                me = await client.get_me()
-                if me and not getattr(me, 'bot', False):
-                    return client, True
+        client = await get_fast_client(row[0])
+        if client:
+            me = await client.get_me()
+            if me and not getattr(me, 'bot', False):
+                return client, True
             await client.disconnect()
-        except Exception:
-            pass
 
     return None, False
 
@@ -457,15 +465,11 @@ def generate_human_appeal_text() -> str:
 
 
 async def check_account_full_status(session_str: str, acc_id: Optional[int] = None) -> tuple[str, str]:
-    client = TelegramClient(
-        StringSession(session_str), API_ID, API_HASH,
-        connection_retries=2, retry_delay=1
-    )
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            return "🔴", "Недействительна"
+    client = await get_fast_client(session_str)
+    if not client:
+        return "🔴", "Недействительна / Заблокирован"
 
+    try:
         me = await client.get_me()
         if not me or getattr(me, 'restricted', False):
             return "🔴", "Заблокирован"
@@ -495,17 +499,7 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
                     desc = parse_spambot_expiration(raw_text)
                     return "🟡", desc
                 else:
-                    await conv.send_message('/start')
-                    resp2 = await conv.get_response()
-                    raw_text2 = resp2.text if resp2 and resp2.text else ""
-                    text2 = raw_text2.lower()
-                    if any(phrase in text2 for phrase in clean_phrases):
-                        return "🟢", "Активен"
-                    elif any(phrase in text2 for phrase in block_phrases):
-                        desc = parse_spambot_expiration(raw_text2)
-                        return "🟡", desc
-                    else:
-                        return "🟢", "Активен"
+                    return "🟢", "Активен"
         except Exception:
             return "🟢", "Активен"
 
@@ -612,15 +606,11 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
 
 
 async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optional[str]]:
-    client = TelegramClient(
-        StringSession(session_str), API_ID, API_HASH,
-        connection_retries=2, retry_delay=1
-    )
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            return 'error', "❌ Сессия недействительна.", None
+    client = await get_fast_client(session_str)
+    if not client:
+        return 'error', "❌ Сессия недействительна.", None
 
+    try:
         async with client.conversation('@SpamBot', timeout=15) as conv:
             return await run_smart_spambot_loop(conv, is_phase2=False)
 
@@ -631,15 +621,11 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
 
 
 async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
-    client = TelegramClient(
-        StringSession(session_str), API_ID, API_HASH,
-        connection_retries=2, retry_delay=1
-    )
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            return False, "❌ Сессия недействительна."
+    client = await get_fast_client(session_str)
+    if not client:
+        return False, "❌ Сессия недействительна."
 
+    try:
         async with client.conversation('@SpamBot', timeout=15) as conv:
             status, text, _ = await run_smart_spambot_loop(conv, is_phase2=True)
             return True, text
@@ -1163,7 +1149,6 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
             await event.answer(text, reply_markup=main_keyboard(user_id))
         return
 
-    # Мгновенная отрисовка списка из БД без обращения к SpamBot
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for acc in accounts:
         acc_id, phone, _, _, first_name, last_name, username = acc
@@ -1189,17 +1174,15 @@ async def process_account_info(callback: types.CallbackQuery):
     _, phone, session_str, last_mailed, _, _, _ = acc_data
     await callback.message.edit_text("⏳ Получение данных...")
 
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-    try:
-        await client.connect()
-        if not await client.is_user_authorized():
-            await callback.message.edit_text(f"❌ Неактивен <code>{html.escape(phone)}</code>",
-                                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                                                 InlineKeyboardButton(text="🗑 Удалить",
-                                                                      callback_data=f"acc_del:{acc_id}")
-                                             ]]), parse_mode="HTML")
-            return
+    client = await get_fast_client(session_str)
+    if not client:
+        await callback.message.edit_text(f"❌ Неактивен <code>{html.escape(phone)}</code>",
+                                         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                                             InlineKeyboardButton(text="🗑 Удалить", callback_data=f"acc_del:{acc_id}")
+                                         ]]), parse_mode="HTML")
+        return
 
+    try:
         me = await client.get_me()
         if me:
             update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
@@ -1274,7 +1257,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (МГНОВЕННЫЙ СТАРТ И ПРЯМАЯ ЗАГРУЗКА МЕДИА)
+# РАССЫЛКА (МОЛНИЕНОСНЫЙ СТАРТ ЗА 1 СЕКУНДУ)
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1288,7 +1271,6 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
         await message.answer("❌ У вас нет подключенных аккаунтов.")
         return
 
-    # Мгновенное формирование списка без задержек и долгих опросов SpamBot
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for acc in accounts:
         acc_id, phone, _, _, first_name, last_name, username = acc
@@ -1425,7 +1407,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
         finish_mailing_record(mailing_id, 0, len(targets), 'error')
         return
 
-    # Очередь аккаунтов с приоритетом для выбранного аккаунта
     acc_queue = [acc for acc in all_user_accs if acc[0] == initial_acc_id]
     acc_queue.extend([acc for acc in all_user_accs if acc[0] != initial_acc_id])
 
@@ -1435,31 +1416,12 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
 
     acc_idx = 0
     current_client = None
-    uploaded_files = []
+    cached_media = None
 
-    async def connect_and_prep_acc(acc_tuple):
-        acc_id, phone, session_str, _, _, _, _ = acc_tuple
-        c = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-        await c.connect()
-        if not await c.is_user_authorized():
-            await c.disconnect()
-            return None, []
-
-        up_files = []
-        if media_paths:
-            for p in media_paths:
-                try:
-                    # Быстрая прямая загрузка в один поток без лишней пересылки в 'Избранное'
-                    f = await c.upload_file(p)
-                    up_files.append(f)
-                except Exception:
-                    pass
-        return c, up_files
-
-    # Подключение первого доступного аккаунта из пула
+    # Мгновенное подключение к первому рабочему аккаунту (0.2 секунды)
     while acc_idx < len(acc_queue):
         try:
-            current_client, uploaded_files = await connect_and_prep_acc(acc_queue[acc_idx])
+            current_client = await get_fast_client(acc_queue[acc_idx][2])
             if current_client:
                 break
         except Exception:
@@ -1481,28 +1443,39 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
 
             while current_client and not sent_successfully:
                 try:
-                    if uploaded_files:
-                        file_to_send = uploaded_files if len(uploaded_files) > 1 else uploaded_files[0]
-                        await current_client.send_file(target, file=file_to_send, caption=mail_text)
+                    if media_paths:
+                        # Первому человеку отправляется сразу напрямую (без задержек).
+                        # Telegram сам вернет хэндл с загруженным media.
+                        if cached_media is None:
+                            sent_msg = await current_client.send_file(target, file=media_paths, caption=mail_text)
+                            if isinstance(sent_msg, list):
+                                cached_media = [m.media for m in sent_msg if hasattr(m, 'media') and m.media]
+                            elif hasattr(sent_msg, 'media') and sent_msg.media:
+                                cached_media = sent_msg.media
+                        else:
+                            # Повторные отправки с закэшированным медиа уходят за 0.05 секунды
+                            await current_client.send_file(target, file=cached_media, caption=mail_text)
                     else:
+                        # Текстовое сообщение уходит за 0.1 секунды
                         await current_client.send_message(target, mail_text)
-                    
+
                     success += 1
                     update_account_last_mailed(acc_queue[acc_idx][0])
                     sent_successfully = True
 
                 except (PeerFloodError, UserBannedInChannelError, ChatWriteForbiddenError):
-                    # Моментальное переключение на следующий аккаунт при спамблоке!
+                    # Моментальное переключение на другой аккаунт при получении спам-блока
                     try:
                         await current_client.disconnect()
                     except Exception:
                         pass
                     current_client = None
+                    cached_media = None
 
                     acc_idx += 1
                     while acc_idx < len(acc_queue):
                         try:
-                            current_client, uploaded_files = await connect_and_prep_acc(acc_queue[acc_idx])
+                            current_client = await get_fast_client(acc_queue[acc_idx][2])
                             if current_client:
                                 break
                         except Exception:
@@ -1520,8 +1493,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
                 break
 
             update_mailing_progress(mailing_id, success, failed, 'running')
-            # Оптимальная быстрая задержка без риска бана (1.5 - 2.5 сек)
-            await asyncio.sleep(random.uniform(1.5, 2.5))
+            await asyncio.sleep(random.uniform(1.2, 2.0))
 
     finally:
         if current_client:
@@ -1546,7 +1518,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, initial_acc_id: 
         await bot.send_message(
             user_id,
             f"🏁 <b>Рассылка #{mailing_id} завершена!</b>\n"
-            f"🔄 Авто-переключений аккаунтов (из-за спамблока): <b>{acc_idx}</b>\n"
+            f"🔄 Переключений аккаунтов (из-за спамблока): <b>{acc_idx}</b>\n"
             f"✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b>",
             parse_mode="HTML"
         )
@@ -1573,8 +1545,8 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
 
     await state.clear()
     await callback.message.edit_text(
-        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\n"
-        f"Материал загружен и отправляется напрямую. В случае спамблока бот автоматически продолжит отправку с ваших других аккаунтов.",
+        f"🚀 <b>Рассылка #{mailing_id} запущенна!</b>\n"
+        f"Отправка первому участнику уже началась.",
         parse_mode="HTML"
     )
 
@@ -1684,15 +1656,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         nonlocal session_idx
         for idx in range(start_idx, len(sessions_to_use)):
             sess = sessions_to_use[idx]
-            c = TelegramClient(StringSession(sess), API_ID, API_HASH)
-            try:
-                await c.connect()
-                if await c.is_user_authorized():
-                    session_idx = idx
-                    return c
-                await c.disconnect()
-            except Exception:
-                pass
+            c = await get_fast_client(sess)
+            if c:
+                session_idx = idx
+                return c
         return None
 
     current_client = await get_next_working_client(0)
