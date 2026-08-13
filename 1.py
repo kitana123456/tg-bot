@@ -1343,12 +1343,18 @@ async def main():
     BOT_USERNAME = bot_info.username
 
     print("🔄 Запуск системного модуля...")
-    await system_tg.start()
+    # Используем BOT_TOKEN для автоматического входа без интерактивного запроса в консоли
+    await system_tg.start(bot_token=BOT_TOKEN)
     print("✅ Модуль сбора активен.")
 
     asyncio.create_task(auto_clean_temp_files())
     print(f"✅ Бот @{BOT_USERNAME} запущен.")
-    await dp.start_polling(bot)
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await system_tg.disconnect()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
