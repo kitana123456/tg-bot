@@ -1623,12 +1623,11 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         await state.clear()
         return
 
-    results = []
-    found_count = 0
-    not_found_count = 0
+    with_username = []
+    without_username = []
 
     try:
-        # Обработка номеров частями по 50 штук (чтобы избежать жестких лимитов Telegram)
+        # Обработка номеров частями по 50 штук
         chunk_size = 50
         for i in range(0, len(cleaned_phones), chunk_size):
             chunk = cleaned_phones[i:i + chunk_size]
@@ -1657,21 +1656,15 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                     if idx in imported_map:
                         uid = imported_map[idx]
                         u_obj = users_map.get(uid)
-                        if u_obj:
-                            found_count += 1
-                            username_str = f"@{u_obj.username}" if getattr(u_obj, 'username', None) else "Без юзернейма"
-                            first_name = getattr(u_obj, 'first_name', '') or ''
-                            last_name = getattr(u_obj, 'last_name', '') or ''
-                            full_name = f"{first_name} {last_name}".strip() or "Без имени"
-                            
-                            line_res = f"{ph} | {username_str} | ID: {u_obj.id} | {full_name}"
-                            results.append(line_res)
+                        if u_obj and getattr(u_obj, 'username', None):
+                            # Формат: +233   @user
+                            with_username.append(f"{ph}   @{u_obj.username}")
                         else:
-                            not_found_count += 1
-                            results.append(f"{ph} | Не найден в Telegram")
+                            # Точно нет юзернейма -> только номер
+                            without_username.append(ph)
                     else:
-                        not_found_count += 1
-                        results.append(f"{ph} | Не найден в Telegram")
+                        # Не найден в TG -> только номер
+                        without_username.append(ph)
 
                 # Очистка добавленных контактов из телефонной книги аккаунта
                 if res.users:
@@ -1680,15 +1673,25 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                     except Exception:
                         pass
 
-            except Exception as ex:
+            except Exception:
                 for ph in chunk:
-                    not_found_count += 1
-                    results.append(f"{ph} | Ошибка проверки: {str(ex)}")
+                    without_username.append(ph)
 
             await asyncio.sleep(2)
 
-        # Формирование TXT-файла с результатами
-        file_content = "\n".join(results)
+        # Формирование результатов в два блока (столбика)
+        file_lines = []
+        if with_username:
+            file_lines.append("=== С ЮЗЕРНЕЙМОМ ===")
+            file_lines.extend(with_username)
+
+        if without_username:
+            if file_lines:
+                file_lines.append("")
+            file_lines.append("=== БЕЗ ЮЗЕРНЕЙМА / НЕ НАЙДЕНЫ ===")
+            file_lines.extend(without_username)
+
+        file_content = "\n".join(file_lines)
         doc = BufferedInputFile(
             file_content.encode("utf-8"),
             filename=f"phone_search_results_{message.from_user.id}.txt"
@@ -1697,9 +1700,9 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         caption = (
             f"✅ <b>Поиск по номерам завершен!</b>\n\n"
             f"📱 Всего номеров: <b>{len(cleaned_phones)}</b>\n"
-            f"🎯 Найдено аккаунтов: <b>{found_count}</b>\n"
-            f"❌ Не найдено: <b>{not_found_count}</b>\n\n"
-            f"📁 <i>Результаты сохранены в TXT файле ниже.</i>"
+            f"👤 С юзернеймом (@user): <b>{len(with_username)}</b>\n"
+            f"❌ Без юзернейма / не найдены: <b>{len(without_username)}</b>\n\n"
+            f"📁 <i>Результаты разделены на 2 списка в TXT файле.</i>"
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
