@@ -68,7 +68,7 @@ active_mailing_tasks: Dict[int, bool] = {}
 
 
 # =========================================================
-# БАЗА ДАННЫХ
+# БАЗА ДАННЫХ И СУТОЧНЫЕ ЛИМИТЫ
 # =========================================================
 
 def init_db():
@@ -108,7 +108,40 @@ def init_db():
                 ended_at TIMESTAMP
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS daily_limits (
+                user_id INTEGER PRIMARY KEY,
+                req_date TEXT NOT NULL,
+                count INTEGER DEFAULT 0
+            )
+        """)
         conn.commit()
+
+
+def check_and_increment_daily_limit(user_id: int, max_limit: int = 200) -> tuple[bool, int]:
+    """Считает суточный лимит пользователя (200 бесплатных запросов в день)"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT req_date, count FROM daily_limits WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        
+        if not row or row[0] != today:
+            cursor.execute("""
+                INSERT INTO daily_limits (user_id, req_date, count) VALUES (?, ?, 1)
+                ON CONFLICT(user_id) DO UPDATE SET req_date = excluded.req_date, count = 1
+            """, (user_id, today))
+            conn.commit()
+            return True, 1
+        else:
+            current_count = row[1]
+            if current_count >= max_limit:
+                return False, current_count
+            
+            new_count = current_count + 1
+            cursor.execute("UPDATE daily_limits SET count = ? WHERE user_id = ?", (new_count, user_id))
+            conn.commit()
+            return True, new_count
 
 
 def format_datetime(dt_str: Optional[str]) -> str:
@@ -314,7 +347,7 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ ПОИСК НОМЕРА (АВТОНОМНЫЙ И С ПОДДЕРЖКОЙ ТАРИФОВ)
+# АВТОМАТИЧЕСКИЙ ПАРСИНГ HTML-КОДА СТРАНИЦЫ И МЕТАДАННЫХ VK
 # =========================================================
 
 def extract_vk_domain(text: str) -> str:
@@ -325,71 +358,97 @@ def extract_vk_domain(text: str) -> str:
     return clean
 
 
-async def get_full_real_phone_only(query: str) -> Optional[str]:
+async def deep_scrape_vk_phone(query: str) -> Optional[str]:
     """
-    1. Если в .env прописан тариф/ключ (LEAKCHECK_API_KEY) или есть leaks.txt — ищет ПОЛНЫЙ 11-значный номер.
-    2. Если ключа нет — работает автономно напрямую через VK Connect без библиотек.
+    Глубокий анализ: сканирует HTML-код профиля, мобильную версию (m.vk.com),
+    теги tel:, XML-данные FOAF и публичные сервисы для поиска номера.
     """
-    clean_query = extract_vk_domain(query)
+    clean_domain = extract_vk_domain(query)
+    found_phones = set()
 
-    # --- РЕЖИМ 1: Поиск по платным тарифам/базам (активируется, когда добавите ключ) ---
-    if LEAKCHECK_API_KEY:
-        url = f"https://leakcheck.io/api/v2/query/{clean_query}"
-        headers = {"X-API-Key": LEAKCHECK_API_KEY}
-        async with aiohttp.ClientSession() as http_session:
-            try:
-                async with http_session.get(url, headers=headers, timeout=8) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        if data.get("success") and data.get("result"):
-                            for item in data["result"]:
-                                line = str(item)
-                                phones = re.findall(r'\+?[7835]\d{9,12}', line)
-                                if phones:
-                                    return phones[0]
-            except Exception:
-                pass
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
+    }
 
-    if os.path.exists("leaks.txt"):
+    async with aiohttp.ClientSession() as http_session:
+        # 1. Сканирование исходного HTML-кода мобильной версии (m.vk.com)
         try:
-            with open("leaks.txt", "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if clean_query.lower() in line.lower():
-                        phones = re.findall(r'\+?[7835]\d{9,12}', line)
-                        if phones:
-                            return phones[0]
+            url_m = f"https://m.vk.com/{clean_domain}"
+            async with http_session.get(url_m, headers=headers, timeout=6) as resp:
+                if resp.status == 200:
+                    html_text = await resp.text()
+                    
+                    # Поиск прямых ссылок вызова tel:+7... в коде страницы
+                    tel_links = re.findall(r'href="tel:(\+?[0-9]{10,15})"', html_text)
+                    for t in tel_links:
+                        found_phones.add(t)
+                    
+                    # Поиск номеров в JS-контексте и блоках контактов HTML-кода
+                    phones_in_code = re.findall(r'(?:\+7|8|7)[\s\-]?\(?\d{3}\)?[\s\-]?\d{3}[\s\-]?\d{2}[\s\-]?\d{2}', html_text)
+                    for p in phones_in_code:
+                        clean_p = re.sub(r'\D', '', p)
+                        if len(clean_p) == 11 and clean_p.startswith(('7', '8')):
+                            found_phones.add("+7" + clean_p[1:])
         except Exception:
             pass
 
-    # --- РЕЖИМ 2: Прямой автономный запрос в VK Connect (Без сторонних библиотек) ---
-    url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
-    headers_vk = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 VKClient/8.80 (iOS)",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json, text/plain, */*",
-        "Origin": "https://connect.vk.com",
-        "Referer": "https://connect.vk.com/restore"
-    }
+        # 2. Сканирование XML кода FOAF (vk.com/foaf.php?name=...)
+        try:
+            url_foaf = f"https://vk.com/foaf.php?name={clean_domain}"
+            async with http_session.get(url_foaf, headers=headers, timeout=6) as resp:
+                if resp.status == 200:
+                    xml_text = await resp.text()
+                    phones_xml = re.findall(r'<ya:(?:phone|mobilePhone)>(.*?)</ya:(?:phone|mobilePhone)>', xml_text)
+                    for p in phones_xml:
+                        clean_p = re.sub(r'\D', '', p)
+                        if len(clean_p) == 11 and clean_p.startswith(('7', '8')):
+                            found_phones.add("+7" + clean_p[1:])
+        except Exception:
+            pass
 
-    queries_to_try = [
-        f"https://vk.com/{clean_query}",
-        clean_query
-    ]
-    if clean_query.startswith("id") and clean_query[2:].isdigit():
-        queries_to_try.append(clean_query[2:])
+        # 3. Запрос к открытым публичным OSINT зеркалам
+        try:
+            url_lc = f"https://leakcheck.io/api/public?check={clean_domain}"
+            async with http_session.get(url_lc, timeout=5) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("success") and data.get("result"):
+                        for item in data["result"]:
+                            phones = re.findall(r'\+?[7835]\d{9,12}', str(item))
+                            for p in phones:
+                                found_phones.add(p)
+        except Exception:
+            pass
 
-    async with aiohttp.ClientSession() as http_session:
+        # 4. Проверка VK Connect сервиса восстановления
+        url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
+        headers_vk = {
+            "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15",
+            "Content-Type": "application/x-www-form-urlencoded"
+        }
+        queries_to_try = [f"https://vk.com/{clean_domain}", clean_domain]
+        if clean_domain.startswith("id") and clean_domain[2:].isdigit():
+            queries_to_try.append(clean_domain[2:])
+
         for q in queries_to_try:
             try:
-                async with http_session.post(url_vk, data={"query": q}, headers=headers_vk, timeout=8) as resp:
+                async with http_session.post(url_vk, data={"query": q}, headers=headers_vk, timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         if data.get("type") == "ok" and "response" in data:
                             phone = data["response"].get("phone") or data["response"].get("phone_mask")
                             if phone:
-                                return phone
+                                found_phones.add(phone)
             except Exception:
                 pass
+
+    # Если найден открытый номер без звездочек — выдаем его первым
+    if found_phones:
+        full_phones = [p for p in found_phones if "*" not in p]
+        if full_phones:
+            return full_phones[0]
+        return list(found_phones)[0]
 
     return None
 
@@ -1904,7 +1963,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК НОМЕРА ВКОНТАКТЕ (VK ПОИСК)
+# ПОИСК НОМЕРА ВКОНТАКТЕ (РУЧНОЙ И АВТОМАТИЧЕСКИЙ В ЧАТЕ)
 # =========================================================
 
 @dp.message(F.text == "🔍 Поиск по VK")
@@ -1930,24 +1989,69 @@ async def process_vk_search(message: types.Message, state: FSMContext):
         await state.clear()
         return
 
-    input_text = message.text.strip()
-    status_msg = await message.answer("⏳ Поиск привязанного номера телефона...", parse_mode="HTML")
+    user_id = message.from_user.id
+    allowed, req_count = check_and_increment_daily_limit(user_id, max_limit=200)
 
-    real_phone = await get_full_real_phone_only(input_text)
+    if not allowed:
+        await message.answer("❌ <b>Превышен бесплатный суточный лимит в 200 запросов!</b>\nПопробуйте завтра.", parse_mode="HTML")
+        await state.clear()
+        return
+
+    input_text = message.text.strip()
+    status_msg = await message.answer(f"⏳ Сканирование кода страницы и данных VK ({req_count}/200)...", parse_mode="HTML")
+
+    real_phone = await deep_scrape_vk_phone(input_text)
 
     if real_phone:
         await status_msg.edit_text(
-            f"📱 <b>Найденный номер телефона:</b> <code>{html.escape(real_phone)}</code>", 
+            f"📱 <b>Найденный номер телефона:</b> <code>{html.escape(real_phone)}</code>\n\n"
+            f"📊 <i>Бесплатный лимит: {req_count}/200 за сегодня</i>", 
             parse_mode="HTML"
         )
     else:
         await status_msg.edit_text(
-            "❌ <b>Номер телефона не найден или скрыт приватностями VK.</b>\n"
-            "<i>(После покупки тарифа/API ключа этот же раздел начнет показывать 100% открытые 11-значные номера)</i>", 
+            f"❌ <b>Номер телефона не найден в коде страницы и контактах VK.</b>\n\n"
+            f"📊 <i>Бесплатный лимит: {req_count}/200 за сегодня</i>", 
             parse_mode="HTML"
         )
 
     await state.clear()
+
+
+# АВТО-ПЕРЕХВАТ ССЫЛОК VK ПРЯМО В ЧАТЕ БЕЗ НАЖАТИЯ КНОПОК
+@dp.message(StateFilter(None), F.text.contains("vk.com/"))
+async def auto_vk_link_detector(message: types.Message):
+    if not await check_access(message):
+        return
+
+    user_id = message.from_user.id
+    allowed, req_count = check_and_increment_daily_limit(user_id, max_limit=200)
+
+    if not allowed:
+        await message.answer("❌ <b>Превышен бесплатный суточный лимит в 200 запросов!</b>", parse_mode="HTML")
+        return
+
+    match = re.search(r'(?:https?://)?(?:www\.)?vk\.com/([a-zA-Z0-9_\.]+)', message.text)
+    if not match:
+        return
+
+    domain = match.group(1)
+    status_msg = await message.answer(f"🔍 <b>Авто-сканирование страницы VK:</b> извлечение номера из кода...", parse_mode="HTML")
+
+    real_phone = await deep_scrape_vk_phone(domain)
+
+    if real_phone:
+        await status_msg.edit_text(
+            f"📱 <b>Найденный номер телефона:</b> <code>{html.escape(real_phone)}</code>\n\n"
+            f"📊 <i>Лимит: {req_count}/200 на сегодня</i>",
+            parse_mode="HTML"
+        )
+    else:
+        await status_msg.edit_text(
+            f"❌ <b>Номер телефона не найден в коде страницы.</b>\n\n"
+            f"📊 <i>Лимит: {req_count}/200 на сегодня</i>",
+            parse_mode="HTML"
+        )
 
 
 # =========================================================
