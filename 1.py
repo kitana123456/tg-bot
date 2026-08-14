@@ -991,9 +991,10 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
     # Надежное получение клиенского соединения через MTProto с фолбэком без прокси
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
-    try:
-        downloaded = False
+    downloaded = False
+    mtproto_error = None
 
+    try:
         # 1. Загрузка файла до 2 ГБ через MTProto Telethon
         if parser_client:
             try:
@@ -1005,7 +1006,7 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
                     try:
                         bot_peer = await parser_client.get_entity(bot_handle)
                         await parser_client.send_message(bot_peer, '/start')
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(1.0)
                     except Exception as e:
                         print(f"⚠️ Ошибка /start боту: {e}")
 
@@ -1014,38 +1015,54 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
                     from_chat_id=message.chat.id,
                     message_id=message.message_id
                 )
-                await asyncio.sleep(1.0)
+                await asyncio.sleep(1.5)
 
                 t_msg = None
                 if bot_peer:
-                    t_msg = await parser_client.get_messages(bot_peer, ids=fw.message_id)
+                    recent_msgs = await parser_client.get_messages(bot_peer, limit=1)
+                    if recent_msgs:
+                        t_msg = recent_msgs[0]
 
                 if t_msg and t_msg.media:
                     await status_msg.edit_text("⏳ Скачивание крупного архива (до 2 ГБ) через MTProto...")
                     await parser_client.download_media(t_msg, file=archive_path)
                     downloaded = True
+                else:
+                    mtproto_error = "Не удалось получить файл из пересланного сообщения"
             except Exception as e:
+                mtproto_error = str(e)
                 print(f"⚠️ Ошибка скачивания через MTProto: {e}")
 
-        # 2. Фолбэк на Bot API (для файлов до 20 МБ)
+        # 2. Фолбэк на Bot API (для мелких файлов до 20 МБ)
         if not downloaded:
-            try:
-                await status_msg.edit_text("⏳ Скачивание архива через Bot API...")
-                await bot.download(doc, destination=archive_path)
-                downloaded = True
-            except Exception as e:
+            if doc.file_size and doc.file_size <= 20 * 1024 * 1024:
+                try:
+                    await status_msg.edit_text("⏳ Скачивание архива через Bot API...")
+                    await bot.download(doc, destination=archive_path)
+                    downloaded = True
+                except Exception as e:
+                    mtproto_error = str(e)
+
+        if not downloaded:
+            if parser_client:
                 await status_msg.edit_text(
-                    "❌ <b>Файл слишком большой (>20 МБ).</b>\n"
-                    "Для скачивания архивов до 2 ГБ добавьте хотя бы 1 аккаунт через «➕ Добавить аккаунт».",
+                    f"❌ <b>Не удалось скачать архив через аккаунт.</b>\n"
+                    f"Ошибка: <code>{html.escape(mtproto_error or 'Таймаут подключения')}</code>",
                     parse_mode="HTML"
                 )
-                return
+            else:
+                await status_msg.edit_text(
+                    "❌ <b>Файл слишком большой (>20 МБ).</b>\n"
+                    "Не удалось подключить ни один аккаунт. Проверьте статусы аккаунтов в разделе «🔍 Чекер аккаунтов».",
+                    parse_mode="HTML"
+                )
+            return
 
         if not os.path.exists(archive_path):
             await status_msg.edit_text("❌ Не удалось скачать архив.")
             return
 
-        # 3. Распаковка
+        # 3. Распаковка архива
         await status_msg.edit_text("⏳ Распаковка файлов из архива...")
         os.makedirs(extract_dir, exist_ok=True)
 
@@ -1072,7 +1089,7 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
 
         await status_msg.edit_text(f"📦 Распаковано <b>{len(extracted_files)}</b> файлов. Отправка в чат...", parse_mode="HTML")
 
-        # 4. Отправка файлов пользователю обратно
+        # 4. Отправка извлеченных файлов пользователю (поддержка крупных файлов до 2 ГБ через MTProto)
         for file_path in extracted_files:
             file_name = os.path.basename(file_path)
             file_size = os.path.getsize(file_path)
