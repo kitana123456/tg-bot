@@ -1433,7 +1433,13 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
             media_msg_ids.append(message.message_id)
             await state.update_data(media_msg_ids=media_msg_ids)
 
-        count = len(media_msg_ids)
+    # Дебаунс 0.6с: дает всем параллельным сообщениям из пачки успеть сохраниться
+    await asyncio.sleep(0.6)
+
+    # Запрашиваем самое актуальное количество файлов
+    data = await state.get_data()
+    current_ids = data.get("media_msg_ids", [])
+    count = len(current_ids)
 
     if prompt_msg_id:
         kb = InlineKeyboardMarkup(
@@ -1541,7 +1547,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception as e:
                     print(f"⚠️ Ошибка обращения к боту: {e}")
 
-            # 2. Копируем сообщения напрямую без проверки приватности пересылки
+            # 2. Копируем сообщения через облако (без проверки настроек приватности)
             for msg_id in media_msg_ids:
                 try:
                     await bot.copy_message(
@@ -1555,7 +1561,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             await asyncio.sleep(1.5)
 
-            # 3. Извлекаем скопированные сообщения
+            # 3. Извлекаем последние скопированные сообщения
             forwarded_telethon_msgs = []
             if bot_peer:
                 try:
@@ -1568,7 +1574,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             print(f"📊 Получено медиафайлов в Telethon: {len(forwarded_telethon_msgs)} из {len(media_msg_ids)}")
 
-            # 4. Прекашируем сообщения как полноценный Альбом в Избранное 'me'
+            # 4. Сохраняем как единый облачный Альбом в Избранном 'me'
             if forwarded_telethon_msgs:
                 try:
                     if len(forwarded_telethon_msgs) == 1:
@@ -1589,7 +1595,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             try:
                 if saved_media_file:
-                    # Пересылка 1 полноценного альбома с текстом
+                    # Пересылка альбома с текстом напрямую из облака Telegram
                     await client.send_file(target, file=saved_media_file, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
