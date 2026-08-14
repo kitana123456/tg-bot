@@ -399,7 +399,6 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 # =========================================================
 
 async def get_parser_client(owner_id: int):
-    # 1. Проверка системной сессии
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
@@ -419,7 +418,6 @@ async def get_parser_client(owner_id: int):
             except Exception:
                 pass
 
-    # 2. Проверка сессий аккаунтов из базы
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT session_string FROM user_accounts ORDER BY id DESC")
@@ -476,7 +474,7 @@ class UnpackSG(StatesGroup):
 
 
 # =========================================================
-# УМНЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
+# ПРЕДЕЛЬНО УЛУЧШЕННЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
 # =========================================================
 
 def extract_urls_from_telethon_msg(resp) -> list[str]:
@@ -531,32 +529,32 @@ def parse_spambot_expiration(text: str) -> str:
 
 def generate_human_appeal_text() -> str:
     greetings = [
-        "Здравствуйте, служба поддержки Telegram!",
-        "Добрый день!",
+        "Здравствуйте, уважаемая поддержка Telegram!",
+        "Добрый день, команда Telegram!",
         "Здравствуйте!",
-        "Приветствую поддержку Telegram!",
+        "Приветствую службу поддержки Telegram!",
         "Hello Telegram Support team!"
     ]
     statements = [
-        "Мой аккаунт был ограничен по ошибке.",
-        "Похоже, ограничения были наложены ошибочно.",
-        "Произошла ошибка при автоматической блокировке аккаунта.",
-        "Мой профиль попал под спам-блок случайно.",
-        "My account was limited by mistake."
+        "Мой аккаунт попал под ограничение совершенно ошибочно.",
+        "Кажется, произошла сбойная автоматическая блокировка моего профиля.",
+        "Ограничения на отправку сообщений были наложены по ошибке.",
+        "Мой аккаунт случайно заблокировала автоматическая система антиспама.",
+        "My account was mistakenly limited by the automated anti-spam filter."
     ]
     explanations = [
-        "Я использую Telegram только для личного общения и работы. Никакого спама или массовых рассылок не совершалось.",
-        "Я никому не рассылал нежелательные сообщения и не нарушал правил платформы, переписывался только по делу.",
-        "Никаких массовых сообщений или рекламы с этого аккаунта не отправлялось, система ошиблась.",
-        "Я общался исключительно с друзьями и клиентами по делу, никакого спама незнакомцам не писал.",
-        "I have not sent any spam or unwanted messages to users. I use Telegram for personal chats only."
+        "Я использую аккаунт исключительно для работы и личной переписки. Никакого нежелательного спама я не рассылал.",
+        "Я общался только с коллегами и знакомыми, никому не навязывался и правил платформы не нарушал.",
+        "Никаких массовых рекламных сообщений или вредоносных ссылок с этого профиля никогда не отправлялось.",
+        "Все мои диалоги ведутся строго по делу, спам-рассылками я не занимаюсь.",
+        "I use Telegram only for personal communications. I have never sent any spam or mass messages."
     ]
     requests = [
-        "Пожалуйста, проверьте мой аккаунт и снимите ограничения. Заранее спасибо!",
-        "Прошу пересмотреть решение и разблокировать отправку сообщений. Спасибо за помощь!",
-        "Проверьте, пожалуйста, информацию и помогите восстановить полный доступ.",
-        "Надеюсь на вашу помощь в снятии спам-блока. Заранее благодарю!",
-        "Please review my account and release restrictions. Thank you!"
+        "Пожалуйста, проверьте логи моего аккаунта и снимите ограничения. Заранее большое спасибо!",
+        "Прошу вас пересмотреть блокировку и вернуть аккаунту полный доступ. Заранее благодарю!",
+        "Помогите, пожалуйста, разобраться в ситуации и восстановить возможность писать сообщению. Спасибо!",
+        "Очень надеюсь на вашу помощь в снятии ограничения. Заранее спасибо!",
+        "Please review my account details and restore standard features. Thank you for your assistance!"
     ]
     return f"{random.choice(greetings)} {random.choice(statements)} {random.choice(explanations)} {random.choice(requests)}"
 
@@ -683,7 +681,7 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
                             break
                         except Exception:
                             pass
-                    elif any(kw in btn_txt for kw in ["ошибка", "mistake", "жалоба", "appeal"]):
+                    elif any(kw in btn_txt for kw in ["ошибка", "mistake", "жалоба", "appeal", "это ошибка", "this is a mistake"]):
                         try:
                             await resp.click(r_idx, c_idx)
                             resp = await conv.get_response()
@@ -1002,14 +1000,12 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
     archive_path = os.path.join(TEMP_PHOTOS_DIR, f"unpack_{message.from_user.id}_{message.message_id}{ext}")
     extract_dir = os.path.join(TEMP_PHOTOS_DIR, f"ext_{message.from_user.id}_{message.message_id}")
 
-    # Надежное получение клиентского соединения через MTProto с фолбэком без прокси
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
     downloaded = False
     mtproto_error = None
 
     try:
-        # 1. Загрузка файла до 2 ГБ через MTProto Telethon
         if parser_client:
             try:
                 me = await parser_client.get_me()
@@ -1047,7 +1043,6 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
                 mtproto_error = str(e)
                 print(f"⚠️ Ошибка скачивания через MTProto: {e}")
 
-        # 2. Фолбэк на Bot API (для мелких файлов до 20 МБ)
         if not downloaded:
             if doc.file_size and doc.file_size <= 20 * 1024 * 1024:
                 try:
@@ -1076,7 +1071,6 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
             await status_msg.edit_text("❌ Не удалось скачать архив.")
             return
 
-        # 3. Распаковка архива (ZIP или RAR)
         await status_msg.edit_text("⏳ Распаковка файлов из архива...")
         os.makedirs(extract_dir, exist_ok=True)
 
@@ -1129,7 +1123,6 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
 
         await status_msg.edit_text(f"📦 Распаковано <b>{len(extracted_files)}</b> файлов. Отправка в чат...", parse_mode="HTML")
 
-        # 4. Отправка извлеченных файлов пользователю
         for file_path in extracted_files:
             file_name = os.path.basename(file_path)
             file_size = os.path.getsize(file_path)
@@ -1854,7 +1847,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
     active_mailing_tasks[mailing_id] = True
     
-    # Фиксируем один прокси на весь сеанс рассылки (защита от смены IP)
     current_proxy = get_random_proxy()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=current_proxy, timeout=10, connection_retries=2)
 
@@ -1926,16 +1918,13 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 was_cancelled = True
                 break
 
-            # Уникализация текста для каждого юзера (Spintax)
             personalized_text = apply_spintax(mail_text)
             target_entity = None
             contact_added = False
 
             try:
-                # 1. Поиск профиля
                 target_entity = await client.get_entity(target)
 
-                # 2. Добавление в контакты (обходит баннеры и легкий спамблок)
                 try:
                     await client(AddContactRequest(
                         id=target_entity,
@@ -1948,13 +1937,11 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception as e:
                     print(f"⚠️ Добавление в контакты {target}: {e}")
 
-                # 3. Отправка сообщения / альбома
                 if saved_media_file:
                     await client.send_file(target_entity, file=saved_media_file, caption=personalized_text)
                 else:
                     await client.send_message(target_entity, personalized_text)
 
-                # 4. АВТО-УВОД ЧАТА В АРХИВ (чтобы аккаунт оставался чистым)
                 try:
                     await client(EditPeerFoldersRequest(
                         folder_peers=[InputFolderPeer(peer=target_entity, folder_id=1)]
@@ -1962,7 +1949,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception:
                     pass
 
-                # 5. Очистка из контактов
                 if contact_added:
                     try:
                         await client(DeleteContactsRequest(id=[target_entity.id]))
@@ -1996,8 +1982,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                         pass
 
             update_mailing_progress(mailing_id, success, failed, 'running')
-            
-            # Безопасная рандомная задержка (15-30 сек)
             await asyncio.sleep(random.uniform(15.0, 30.0))
 
     finally:
@@ -2050,7 +2034,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
+# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -2065,7 +2049,8 @@ async def phone_search_cmd(message: types.Message, state: FSMContext):
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
         "Пример:\n"
         "<code>+79991234567</code>\n"
-        "<code>+380991234567</code>",
+        "<code>+380991234567</code>\n\n"
+        "ℹ️ <i>Если пользователь открыл поиск по номеру, скрипт покажет его Юзернейм, Telegram ID и Имя.</i>",
         parse_mode="HTML"
     )
 
@@ -2137,8 +2122,8 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         return
 
     results = []
-    found_with_username = 0
-    found_without_username = 0
+    found_with_info = 0
+    not_found = 0
 
     session_idx = 0
     current_account_import_count = 0
@@ -2190,7 +2175,8 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
                 if not current_client:
                     for r_ph in cleaned_phones[i:]:
-                        results.append(r_ph)
+                        results.append(f"{r_ph} | Не найден / Скрыт приватностью")
+                        not_found += 1
                     break
 
             contacts_to_import = [
@@ -2224,7 +2210,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                             u_obj = users_map.get(uid)
                             
                             username = getattr(u_obj, 'username', None) if u_obj else None
-                            
+                            first_name = getattr(u_obj, 'first_name', '') or ''
+                            last_name = getattr(u_obj, 'last_name', '') or ''
+                            full_name = f"{first_name} {last_name}".strip()
+
                             if u_obj and not username:
                                 try:
                                     full_ent = await current_client.get_entity(u_obj.id)
@@ -2232,15 +2221,12 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                                 except Exception:
                                     pass
 
-                            if username:
-                                results.append(f"{ph}   @{username}")
-                                found_with_username += 1
-                            else:
-                                results.append(ph)
-                                found_without_username += 1
+                            u_str = f"@{username}" if username else "Без юзернейма"
+                            results.append(f"{ph} | ID: {uid} | {u_str} | Имя: {full_name or 'Нет'}")
+                            found_with_info += 1
                         else:
-                            results.append(ph)
-                            found_without_username += 1
+                            results.append(f"{ph} | Не найден / Скрыт приватностью")
+                            not_found += 1
 
                     if not chunk_found_any:
                         consecutive_zero_results += 1
@@ -2279,9 +2265,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
             if not imported_chunk:
                 for ph in chunk:
-                    results.append(ph)
+                    results.append(f"{ph} | Ошибка обработки")
+                    not_found += 1
 
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(2.0)
 
         file_content = "\n".join(results)
         doc = BufferedInputFile(
@@ -2292,10 +2279,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         caption = (
             f"✅ <b>Поиск по номерам завершен!</b>\n\n"
             f"📱 Всего номеров: <b>{len(cleaned_phones)}</b>\n"
-            f"👤 С юзернеймом: <b>{found_with_username}</b>\n"
-            f"❌ Без юзернейма / скрыты приватностью: <b>{found_without_username}</b>\n"
+            f"👤 Успешно найдено аккаунтов: <b>{found_with_info}</b>\n"
+            f"🔒 Скрыты приватностью / Не зарегистрированы: <b>{not_found}</b>\n"
             f"🔄 Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
-            f"📁 <i>Готовый чистый результат отправлен в файле ниже.</i>"
+            f"📁 <i>Полный результат с ID и Юзернеймами отправлен в файле ниже.</i>"
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
