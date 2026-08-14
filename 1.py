@@ -19,8 +19,8 @@ from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboar
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
-from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest
-from telethon.tl.types import InputPhoneContact, User
+from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest
+from telethon.tl.types import InputPhoneContact, User, InputUser
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -230,6 +230,20 @@ def finish_mailing_record(mailing_id: int, success: int, failed: int, status: st
             SET success_count = ?, failed_count = ?, status = ?, ended_at = CURRENT_TIMESTAMP
             WHERE id = ?
         """, (success, failed, status, mailing_id))
+        conn.commit()
+
+
+def delete_mailing_record(mailing_id: int, user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM mailings WHERE id = ? AND user_id = ?", (mailing_id, user_id))
+        conn.commit()
+
+
+def clear_user_mailings(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM mailings WHERE user_id = ?", (user_id,))
         conn.commit()
 
 
@@ -710,29 +724,38 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
 
 
 # =========================================================
-# КЛАВИАТУРЫ И АВТОРИЗАЦИЯ
+# КЛАВИАТУРЫ И ОГРАНИЧЕНИЕ ПРАВ
 # =========================================================
 
 def main_keyboard(user_id: int = 0):
-    kb = [
-        [
-            types.KeyboardButton(text="🔎 Собрать комментарии"),
-            types.KeyboardButton(text="📱 Поиск по номерам")
-        ],
-        [
-            types.KeyboardButton(text="➕ Добавить аккаунт"),
-            types.KeyboardButton(text="📱 Мои аккаунты")
-        ],
-        [
-            types.KeyboardButton(text="🔍 Чекер аккаунтов"),
-            types.KeyboardButton(text="📢 Рассылка")
-        ],
-        [
-            types.KeyboardButton(text="📋 Список рассылок")
-        ]
-    ]
     if user_id == ADMIN_ID:
-        kb.append([types.KeyboardButton(text="👑 Админ-панель")])
+        # Меню для администратора (полный доступ к функциям)
+        kb = [
+            [
+                types.KeyboardButton(text="🔎 Собрать комментарии"),
+                types.KeyboardButton(text="📱 Поиск по номерам")
+            ],
+            [
+                types.KeyboardButton(text="➕ Добавить аккаунт"),
+                types.KeyboardButton(text="📱 Мои аккаунты")
+            ],
+            [
+                types.KeyboardButton(text="🔍 Чекер аккаунтов"),
+                types.KeyboardButton(text="📢 Рассылка")
+            ],
+            [
+                types.KeyboardButton(text="📋 Список рассылок"),
+                types.KeyboardButton(text="👑 Админ-панель")
+            ]
+        ]
+    else:
+        # Ограниченное меню для пользователей для рассылки
+        kb = [
+            [
+                types.KeyboardButton(text="📢 Рассылка"),
+                types.KeyboardButton(text="📋 Список рассылок")
+            ]
+        ]
 
     return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
 
@@ -883,7 +906,7 @@ async def process_adm_back_list(callback: types.CallbackQuery):
 
 
 # =========================================================
-# СПИСОК РАССЫЛОК
+# СПИСОК И УДАЛЕНИЕ РАССЫЛОК
 # =========================================================
 
 @dp.message(F.text == "📋 Список рассылок")
@@ -903,6 +926,8 @@ async def show_mailings_list_cmd(message: types.Message):
             InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}",
                                  callback_data=f"mail_info:{m_id}")
         ])
+
+    kb.inline_keyboard.append([InlineKeyboardButton(text="🗑 Очистить всю историю", callback_data="clear_all_mailings")])
 
     await message.answer("📋 <b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
@@ -927,8 +952,24 @@ async def show_mailing_detail_callback(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if status == 'running':
         kb.inline_keyboard.append([InlineKeyboardButton(text="🛑 Остановить", callback_data=f"stop_mail:{m_id}")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="🗑 Удалить эту рассылку", callback_data=f"del_mail:{m_id}")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="🔙 Назад", callback_data="mail_list_back")])
     await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("del_mail:"))
+async def delete_single_mailing_callback(callback: types.CallbackQuery):
+    m_id = int(callback.data.split(":")[1])
+    delete_mailing_record(m_id, callback.from_user.id)
+    await callback.answer("Рассылка удалена", show_alert=True)
+    await mail_list_back_callback(callback)
+
+
+@dp.callback_query(F.data == "clear_all_mailings")
+async def clear_all_mailings_callback(callback: types.CallbackQuery):
+    clear_user_mailings(callback.from_user.id)
+    await callback.answer("Вся история рассылок очищена", show_alert=True)
+    await callback.message.edit_text("📋 История рассылок очищена.", reply_markup=None)
 
 
 @dp.callback_query(F.data.startswith("stop_mail:"))
@@ -943,6 +984,10 @@ async def stop_specific_mailing_callback(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "mail_list_back")
 async def mail_list_back_callback(callback: types.CallbackQuery):
     mailings = get_user_mailings(callback.from_user.id)
+    if not mailings:
+        await callback.message.edit_text("📋 Рассылок пока нет.")
+        return
+
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for m_id, phone, status, total, success, failed, text_prev, _, _ in mailings:
         st_icon = "🔄" if status == 'running' else (
@@ -951,17 +996,22 @@ async def mail_list_back_callback(callback: types.CallbackQuery):
             InlineKeyboardButton(text=f"{st_icon} #{m_id} | {phone} | {success}/{total}",
                                  callback_data=f"mail_info:{m_id}")
         ])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="🗑 Очистить всю историю", callback_data="clear_all_mailings")])
     await callback.message.edit_text("📋 <b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 # =========================================================
-# ЧЕКЕР АККАУНТОВ
+# ЧЕКЕР АККАУНТОВ (ТОЛЬКО ДЛЯ АДМИНА)
 # =========================================================
 
 @dp.message(F.text == "🔍 Чекер аккаунтов")
 async def run_account_checker(message: types.Message):
     if not await check_access(message):
         return
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ Этот раздел доступен только администратору.")
+        return
+
     accounts = get_user_accounts(message.from_user.id)
     if not accounts:
         await message.answer("❌ Нет аккаунтов для проверки.")
@@ -1004,6 +1054,8 @@ async def run_account_checker(message: types.Message):
 
 @dp.callback_query(F.data == "appeal_all_yellow")
 async def appeal_all_yellow_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
     accounts = get_user_accounts(callback.from_user.id)
     await callback.message.edit_text("⏳ Запуск ИИ-апелляций для аккаунтов со спам-блоком...")
     semaphore = asyncio.Semaphore(3)
@@ -1049,6 +1101,8 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "clean_dead_accs")
 async def clean_dead_accounts_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
     accounts = get_user_accounts(callback.from_user.id)
     await callback.message.edit_text("⏳ Очистка...")
     deleted = 0
@@ -1062,13 +1116,17 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДОБАВЛЕНИЕ АККАУНТА С АВТОМАТИЧЕСКИМ /START
+# ДОБАВЛЕНИЕ АККАУНТА (ТОЛЬКО ДЛЯ АДМИНА)
 # =========================================================
 
 @dp.message(F.text == "➕ Добавить аккаунт")
 async def add_account_start(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ Этот раздел доступен только администратору.")
+        return
+
     count = count_user_accounts(message.from_user.id)
     if count >= MAX_ACCOUNTS_PER_USER:
         await message.answer(f"❌ Лимит в {MAX_ACCOUNTS_PER_USER} аккаунтов достигнут.")
@@ -1226,11 +1284,14 @@ async def process_2fa(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# ПРОСМОТР И УПРАВЛЕНИЕ АККАУНТАМИ
+# ПРОСМОТР И УПРАВЛЕНИЕ АККАУНТАМИ (ТОЛЬКО ДЛЯ АДМИНА)
 # =========================================================
 
 @dp.message(F.text == "📱 Мои аккаунты")
 async def show_my_accounts_cmd(message: types.Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ Этот раздел доступен только администратору.")
+        return
     await show_my_accounts(message)
 
 
@@ -1271,6 +1332,8 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
 
 @dp.callback_query(F.data.startswith("acc_info:"))
 async def process_account_info(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
     acc_id = int(callback.data.split(":")[1])
     acc_data = get_account_by_id(acc_id, callback.from_user.id)
 
@@ -1323,6 +1386,8 @@ async def process_account_info(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("acc_appeal:"))
 async def process_account_appeal(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
     acc_id = int(callback.data.split(":")[1])
     acc_data = get_account_by_id(acc_id, callback.from_user.id)
     if not acc_data:
@@ -1344,6 +1409,8 @@ async def process_account_appeal(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("finish_appeal:"))
 async def process_finish_appeal(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
     acc_id = int(callback.data.split(":")[1])
     acc_data = get_account_by_id(acc_id, callback.from_user.id)
     if not acc_data:
@@ -1364,6 +1431,8 @@ async def back_to_account_list(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("acc_del:"))
 async def process_account_delete(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
     acc_id = int(callback.data.split(":")[1])
     delete_account_from_db(acc_id, callback.from_user.id)
     await callback.answer("Удалено", show_alert=True)
@@ -1380,9 +1449,14 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
         return
 
     await state.clear()
+    
+    # Для пользователя загружаем доступные аккаунты системы (админа или собственные)
     accounts = get_user_accounts(message.from_user.id)
+    if not accounts and message.from_user.id != ADMIN_ID:
+        accounts = get_user_accounts(ADMIN_ID)
+
     if not accounts:
-        await message.answer("❌ У вас нет подключенных аккаунтов.")
+        await message.answer("❌ В системе нет доступных аккаунтов для рассылки.")
         return
 
     status_msg = await message.answer(f"⏳ Сканирование аккаунтов...")
@@ -1436,7 +1510,6 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
     # Дебаунс 0.6с: дает всем параллельным сообщениям из пачки успеть сохраниться
     await asyncio.sleep(0.6)
 
-    # Запрашиваем самое актуальное количество файлов
     data = await state.get_data()
     current_ids = data.get("media_msg_ids", [])
     count = len(current_ids)
@@ -1506,7 +1579,11 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
 
 async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_msg_ids: List[int], mail_text: str,
                                  targets: List[str]):
+    # Подгрузка аккаунта
     acc_data = get_account_by_id(acc_id, user_id)
+    if not acc_data:
+        acc_data = get_account_by_id(acc_id, ADMIN_ID)
+        
     if not acc_data:
         finish_mailing_record(mailing_id, 0, len(targets), 'error')
         return
@@ -1537,7 +1614,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
             me = await client.get_me()
             bot_handle = get_bot_handle()
             
-            # 1. Гарантированный диалог с ботом
             bot_peer = None
             if bot_handle:
                 try:
@@ -1547,7 +1623,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception as e:
                     print(f"⚠️ Ошибка обращения к боту: {e}")
 
-            # 2. Копируем сообщения через облако (без проверки настроек приватности)
             for msg_id in media_msg_ids:
                 try:
                     await bot.copy_message(
@@ -1561,7 +1636,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             await asyncio.sleep(1.5)
 
-            # 3. Извлекаем последние скопированные сообщения
             forwarded_telethon_msgs = []
             if bot_peer:
                 try:
@@ -1574,7 +1648,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             print(f"📊 Получено медиафайлов в Telethon: {len(forwarded_telethon_msgs)} из {len(media_msg_ids)}")
 
-            # 4. Сохраняем как единый облачный Альбом в Избранном 'me'
             if forwarded_telethon_msgs:
                 try:
                     if len(forwarded_telethon_msgs) == 1:
@@ -1587,7 +1660,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception as e:
                     print(f"❌ Ошибка компоновки альбома: {e}")
 
-        # 5. Процесс рассылки пользователям
         for target in targets:
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
@@ -1595,7 +1667,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             try:
                 if saved_media_file:
-                    # Пересылка альбома с текстом напрямую из облака Telegram
                     await client.send_file(target, file=saved_media_file, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
@@ -1659,12 +1730,15 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (ОПТИМИЗИРОВАННЫЙ ПАКЕТНЫЙ РЕЖИМ)
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (МОДЕРНИЗИРОВАННЫЙ С АВТО-ОЧИСТКОЙ И ГЛУБОКИМ ПОИСКОМ)
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
 async def phone_search_cmd(message: types.Message, state: FSMContext):
     if not await check_access(message):
+        return
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ Этот раздел доступен только администратору.")
         return
 
     await state.set_state(PhoneSearchSG.waiting_for_phones)
@@ -1682,6 +1756,10 @@ async def phone_search_cmd(message: types.Message, state: FSMContext):
 @dp.message(PhoneSearchSG.waiting_for_phones, F.text | F.document)
 async def process_phone_search_input(message: types.Message, state: FSMContext):
     if not await check_access(message):
+        await state.clear()
+        return
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ Этот раздел доступен только администратору.")
         await state.clear()
         return
 
@@ -1733,7 +1811,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     user_accs = get_user_accounts(message.from_user.id)
     for acc in user_accs:
-        sessions_to_use.append(acc[2])  # session_string
+        sessions_to_use.append(acc[2])
 
     sessions_to_use = list(dict.fromkeys(sessions_to_use))
 
@@ -1751,7 +1829,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 20  # Оптимальный лимит проверок на 1 аккаунт
+    MAX_PER_ACCOUNT = 15  # Безопасная пачка на 1 аккаунт
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
@@ -1762,6 +1840,13 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 await c.connect()
                 if await c.is_user_authorized():
                     session_idx = idx
+                    # Принудительная очистка зависших контактов с прошлых поисков
+                    try:
+                        saved_contacts = await c(GetContactsRequest(hash=0))
+                        if hasattr(saved_contacts, 'users') and saved_contacts.users:
+                            await c(DeleteContactsRequest(id=[u.id for u in saved_contacts.users]))
+                    except Exception:
+                        pass
                     return c
                 await c.disconnect()
             except Exception:
@@ -1776,17 +1861,21 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         return
 
     try:
-        chunk_size = 20  # Размер одной пачки для проверки
+        chunk_size = 10  # Пачка по 10 номеров для максимальной надежности
+        consecutive_zero_results = 0
+
         for i in range(0, len(cleaned_phones), chunk_size):
             chunk = cleaned_phones[i:i + chunk_size]
 
-            if current_account_import_count >= MAX_PER_ACCOUNT:
+            # Ротация аккаунта при достижении лимита или при 2 пустых ответах подряд (софт-бан сессии на поиск)
+            if current_account_import_count >= MAX_PER_ACCOUNT or consecutive_zero_results >= 2:
                 try:
                     await current_client.disconnect()
                 except Exception:
                     pass
                 current_client = await get_next_working_client(session_idx + 1)
                 current_account_import_count = 0
+                consecutive_zero_results = 0
 
                 if not current_client:
                     for r_ph in cleaned_phones[i:]:
@@ -1797,7 +1886,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 InputPhoneContact(
                     client_id=idx,
                     phone=ph,
-                    first_name=f"Cont_{idx}",
+                    first_name=f"C_{idx}",
                     last_name=""
                 )
                 for idx, ph in enumerate(chunk)
@@ -1815,12 +1904,26 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                     users_map = {u.id: u for u in getattr(res, 'users', [])}
                     imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
 
+                    chunk_found_any = False
+
                     for idx, ph in enumerate(chunk):
                         if idx in imported_map:
+                            chunk_found_any = True
                             uid = imported_map[idx]
                             u_obj = users_map.get(uid)
-                            if u_obj and getattr(u_obj, 'username', None):
-                                results.append(f"{ph}   @{u_obj.username}")
+                            
+                            username = getattr(u_obj, 'username', None) if u_obj else None
+                            
+                            # Двухуровневый глубокий запрос юзернейма, если ТГ не отдал его сразу
+                            if u_obj and not username:
+                                try:
+                                    full_ent = await current_client.get_entity(u_obj.id)
+                                    username = getattr(full_ent, 'username', None)
+                                except Exception:
+                                    pass
+
+                            if username:
+                                results.append(f"{ph}   @{username}")
                                 found_with_username += 1
                             else:
                                 results.append(ph)
@@ -1829,6 +1932,12 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                             results.append(ph)
                             found_without_username += 1
 
+                    if not chunk_found_any:
+                        consecutive_zero_results += 1
+                    else:
+                        consecutive_zero_results = 0
+
+                    # Мгновенная очистка контактов из аккаунта
                     if res.users:
                         try:
                             await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
@@ -1844,6 +1953,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         pass
                     current_client = await get_next_working_client(session_idx + 1)
                     current_account_import_count = 0
+                    consecutive_zero_results = 0
                     if not current_client:
                         break
 
@@ -1854,6 +1964,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         pass
                     current_client = await get_next_working_client(session_idx + 1)
                     current_account_import_count = 0
+                    consecutive_zero_results = 0
                     if not current_client:
                         break
 
@@ -1861,7 +1972,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 for ph in chunk:
                     results.append(ph)
 
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(2.5)
 
         file_content = "\n".join(results)
         doc = BufferedInputFile(
@@ -1893,12 +2004,15 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# УМНЫЙ СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ С АВТО-ВСТУПЛЕНИЕМ
+# УМНЫЙ СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ (ТОЛЬКО ДЛЯ АДМИНА)
 # =========================================================
 
 @dp.message(F.text == "🔎 Собрать комментарии")
 async def ask_channel(message: types.Message):
     if not await check_access(message):
+        return
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ Этот раздел доступен только администратору.")
         return
 
     await message.answer(
@@ -1918,6 +2032,9 @@ async def process_channel(message: types.Message):
         return
 
     if not await check_access(message):
+        return
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("❌ Этот раздел доступен только администратору.")
         return
 
     status_msg = await message.answer("⏳ Анализ ссылки и подключение аккаунта...")
