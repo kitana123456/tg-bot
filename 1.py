@@ -347,8 +347,16 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# УЛУЧШЕННЫЙ ПАРСИНГ VK
+# ВАЛИДАЦИЯ И ПАРСИНГ VK
 # =========================================================
+
+VALID_MOBILE_PREFIXES = (
+    '79',   # Россия mobile
+    '770', '771', '775', '776', '777', '778', '700', '701', '702', '705', '707', '708', # Казахстан mobile
+    '38039', '38050', '38063', '38066', '38067', '38068', '38073', '38091', '38092', '38093', '38094', '38095', '38096', '38097', '38098', '38099', # Украина
+    '37525', '37529', '37533', '37544', # Беларусь
+    '992', '993', '994', '995', '996', '998' # СНГ
+)
 
 def extract_vk_domain(text: str) -> str:
     clean = text.strip()
@@ -365,34 +373,47 @@ def normalize_phone_format(phone: str) -> Optional[str]:
         return phone_clean
     
     digits = re.sub(r'\D', '', phone_clean)
-    if len(digits) == 11:
-        if digits.startswith(('7', '8')):
-            return "+7" + digits[1:]
+    if len(digits) == 11 and digits.startswith(('7', '8')):
+        return "+7" + digits[1:]
     elif 10 <= len(digits) <= 15:
         return "+" + digits
     return None
 
 def is_valid_mobile_phone(phone: str) -> bool:
-    if not phone: return False
-    if "*" in phone: return True
+    """Жесткий фильтр для отсечения рандомных ID ВКонтакте."""
+    if not phone:
+        return False
+    
+    # Если это маска VK Connect (+7 9** *** ** 12)
+    if "*" in phone:
+        digits_only = re.sub(r'\D', '', phone)
+        if digits_only.startswith(('79', '77', '380', '375', '99')):
+            return True
+        return False
+
     clean = re.sub(r'\D', '', phone)
+    if len(clean) == 11 and clean.startswith('8'):
+        clean = '7' + clean[1:]
+
+    # Проверка длины и валидных кодов мобильных операторов
     if 10 <= len(clean) <= 15:
-        return True
+        if clean.startswith(VALID_MOBILE_PREFIXES):
+            return True
     return False
 
 async def deep_scrape_vk_phone(query: str) -> Optional[str]:
-    """Глубокий анализ с авто-определением ID, FOAF, VK Connect API и мобильной версией."""
+    """Точный парсинг номеров VK без мусорных и рандомных чисел."""
     clean_domain = extract_vk_domain(query)
     
     headers = {
-        "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
     }
 
     async with aiohttp.ClientSession() as http_session:
         numeric_id = None
         
-        # 1. Сначала определяем реальный numeric ID если передан alias
+        # 1. Получаем точный числовой ID пользователя
         if clean_domain.startswith("id") and clean_domain[2:].isdigit():
             numeric_id = clean_domain[2:]
         else:
@@ -404,11 +425,31 @@ async def deep_scrape_vk_phone(query: str) -> Optional[str]:
                         m_id = re.search(r'ya:user_id="(\d+)"', xml_text) or re.search(r'foaf:primaryTopic\s+rdf:nodeID="user(\d+)"', xml_text)
                         if m_id:
                             numeric_id = m_id.group(1)
-            except Exception: pass
+            except Exception:
+                pass
+
+        # 2. Если подключен LeakCheck API Key — проверяем утечки
+        if LEAKCHECK_API_KEY:
+            try:
+                search_term = f"vk.com/id{numeric_id}" if numeric_id else f"vk.com/{clean_domain}"
+                lc_url = f"https://leakcheck.io/api/v2/query/{search_term}"
+                lc_headers = {**headers, "X-API-Key": LEAKCHECK_API_KEY}
+                async with http_session.get(lc_url, headers=lc_headers, timeout=5) as resp:
+                    if resp.status == 200:
+                        lc_data = await resp.json()
+                        if lc_data.get("success") and lc_data.get("result"):
+                            for item in lc_data["result"]:
+                                line = str(item.get("line") or item.get("line_masked") or "")
+                                found_p = re.findall(r'\+?[7839][0-9]{9,14}', line)
+                                for fp in found_p:
+                                    if is_valid_mobile_phone(fp):
+                                        return normalize_phone_format(fp)
+            except Exception:
+                pass
 
         search_queries = list(dict.fromkeys([q for q in [clean_domain, numeric_id] if q]))
 
-        # 2. VK Connect Restore API
+        # 3. Официальное API привязок VK Connect Restore (получение точной маски или номера)
         url_vk = "https://connect.vk.com/api/v1/auth/restore/search"
         headers_vk = {**headers, "Content-Type": "application/x-www-form-urlencoded"}
         
@@ -417,14 +458,16 @@ async def deep_scrape_vk_phone(query: str) -> Optional[str]:
                 async with http_session.post(url_vk, data={"query": q}, headers=headers_vk, timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        if data.get("type") == "ok" and "response" in data:
-                            resp_data = data["response"]
-                            p = resp_data.get("phone") or resp_data.get("phone_mask") or resp_data.get("masked_phone")
-                            if p and is_valid_mobile_phone(p):
-                                return normalize_phone_format(p)
-            except Exception: pass
+                        if isinstance(data, dict) and data.get("type") == "ok":
+                            resp_obj = data.get("response")
+                            if isinstance(resp_obj, dict):
+                                p = resp_obj.get("phone") or resp_obj.get("phone_mask") or resp_obj.get("masked_phone")
+                                if p and isinstance(p, str) and is_valid_mobile_phone(p):
+                                    return normalize_phone_format(p)
+            except Exception:
+                pass
 
-        # 3. FOAF XML (Скрытые телефоны из профилей)
+        # 4. Проверка метаданных профиля FOAF XML
         try:
             url_foaf = f"https://vk.com/foaf.php?name={clean_domain}"
             async with http_session.get(url_foaf, headers=headers, timeout=5) as resp:
@@ -434,27 +477,34 @@ async def deep_scrape_vk_phone(query: str) -> Optional[str]:
                     for m in matches:
                         if is_valid_mobile_phone(m):
                             return normalize_phone_format(m)
-        except Exception: pass
+        except Exception:
+            pass
 
-        # 4. Мобильная версия профиля (Инфо-вкладка)
+        # 5. Мобильная версия профиля (Только точный блок контактов)
         for path in [clean_domain, f"id{numeric_id}" if numeric_id else None]:
-            if not path: continue
+            if not path:
+                continue
             try:
                 url_m = f"https://m.vk.com/{path}?act=info"
                 async with http_session.get(url_m, headers=headers, timeout=6) as resp:
                     if resp.status == 200:
                         html_text = await resp.text()
                         
+                        # Проверка кликабельных ссылок вызова
                         tels = re.findall(r'href="tel:(\+?[0-9]{10,15})"', html_text)
                         for t in tels:
                             if is_valid_mobile_phone(t):
                                 return normalize_phone_format(t)
                         
-                        potential = re.findall(r'(?:\+?7|8)[\s\-]?[0-9]{3}[\s\-]?[0-9]{3}[\s\-]?[0-9]{2}[\s\-]?[0-9]{2}', html_text)
-                        for p in potential:
-                            if is_valid_mobile_phone(p):
-                                return normalize_phone_format(p)
-            except Exception: pass
+                        # Проверка только текстовых полей контактов профиля
+                        contact_matches = re.findall(r'(?:Моб\.\s*телефон|Телефон|Mob\.\s*phone):\s*([^\n<]+)', html_text, re.IGNORECASE)
+                        for cm in contact_matches:
+                            found_p = re.findall(r'\+?[0-9\s\-\(\)]{10,18}', cm)
+                            for fp in found_p:
+                                if is_valid_mobile_phone(fp):
+                                    return normalize_phone_format(fp)
+            except Exception:
+                pass
 
     return None
 
@@ -1708,7 +1758,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (ОБНОВЛЕННЫЙ ВЫВОД)
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -1954,7 +2004,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК НОМЕРА ВКОНТАКТЕ (РУЧНОЙ И АВТОМАТИЧЕСКИЙ В ЧАТЕ)
+# ПОИСК НОМЕРА ВКОНТАКТЕ
 # =========================================================
 
 @dp.message(F.text == "🔍 Поиск по VK")
@@ -2009,7 +2059,7 @@ async def process_vk_search(message: types.Message, state: FSMContext):
     await state.clear()
 
 
-# АВТО-ПЕРЕХВАТ ССЫЛОК VK ПРЯМО В ЧАТЕ БЕЗ НАЖАТИЯ КНОПОК
+# АВТО-ПЕРЕХВАТ ССЫЛОК VK ПРЯМО В ЧАТЕ
 @dp.message(StateFilter(None), F.text.contains("vk.com/"))
 async def auto_vk_link_detector(message: types.Message):
     if not await check_access(message):
@@ -2046,7 +2096,7 @@ async def auto_vk_link_detector(message: types.Message):
 
 
 # =========================================================
-# УМНЫЙ СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ С АВТО-ВСТУПЛЕНИЕМ
+# УМНЫЙ СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
 # =========================================================
 
 @dp.message(F.text == "🔎 Собрать комментарии")
