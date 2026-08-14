@@ -62,6 +62,7 @@ if os.path.dirname(DB_PATH):
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
+media_lock = asyncio.Lock()  # Блокировщик для предотвращения потери файлов при пачке
 
 
 # =========================================================
@@ -1054,7 +1055,7 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДОБАВЛЕНИЕ АККАУНТА
+# ДОБАВЛЕНИЕ АККАУНТА С АВТОМАТИЧЕСКИМ /START
 # =========================================================
 
 @dp.message(F.text == "➕ Добавить аккаунт")
@@ -1081,7 +1082,6 @@ async def process_phone(message: types.Message, state: FSMContext):
     try:
         await client.connect()
     except Exception:
-        # Если прокси сдох — ретрай без прокси
         client = TelegramClient(StringSession(), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
         await client.connect()
 
@@ -1118,6 +1118,13 @@ async def process_code(message: types.Message, state: FSMContext):
         final_session = client.session.save()
         me = await client.get_me()
 
+        # АВТО-ОТПРАВКА /START БОТУ ДЛЯ ГАРАНТИИ ДИАЛОГА
+        if BOT_USERNAME:
+            try:
+                await client.send_message(BOT_USERNAME, '/start')
+            except Exception:
+                pass
+
         add_account_to_db(
             message.from_user.id, phone, final_session,
             first_name=getattr(me, 'first_name', '') or "",
@@ -1138,7 +1145,7 @@ async def process_code(message: types.Message, state: FSMContext):
 
         await message.answer(
             f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
-            f"✅ Доступ к боту автоматически разрешен.",
+            f"✅ Автоматический диалог с ботом инициализирован.",
             reply_markup=main_keyboard(message.from_user.id),
             parse_mode="HTML"
         )
@@ -1171,6 +1178,13 @@ async def process_2fa(message: types.Message, state: FSMContext):
         final_session = client.session.save()
         me = await client.get_me()
 
+        # АВТО-ОТПРАВКА /START БОТУ
+        if BOT_USERNAME:
+            try:
+                await client.send_message(BOT_USERNAME, '/start')
+            except Exception:
+                pass
+
         add_account_to_db(
             message.from_user.id, phone, final_session,
             first_name=getattr(me, 'first_name', '') or "",
@@ -1191,7 +1205,7 @@ async def process_2fa(message: types.Message, state: FSMContext):
 
         await message.answer(
             f"🎉 <b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
-            f"✅ Доступ к боту автоматически разрешен.",
+            f"✅ Автоматический диалог с ботом инициализирован.",
             reply_markup=main_keyboard(message.from_user.id),
             parse_mode="HTML"
         )
@@ -1348,7 +1362,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (ОБЛАЧНАЯ ПЕРЕСЫЛКА БЕЗ СКАЧИВАНИЯ НА ДИСК)
+# РАССЫЛКА (ОБЛАЧНЫЕ АЛЬБОМЫ БЕЗ СКАЧИВАНИЯ НА ДИСК)
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1387,7 +1401,7 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
     ])
 
     prompt_msg = await callback.message.edit_text(
-        "🖼🎥 <b>Загрузка фото/видео/файлов (До 20 шт):</b>\nДобавлено: <b>0</b>\n\nОтправляйте медиа любого размера (без ограничений МБ) или нажмите <b>«✅ Перейти к тексту»</b>.",
+        "🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nДобавлено: <b>0</b>\n\nОтправляйте медиа любого размера (хоть 10 файлов разом!) или нажмите <b>«✅ Перейти к тексту»</b>.",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1398,23 +1412,27 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
 
 @dp.message(MailingSG.waiting_for_media, F.photo | F.video | F.document | F.animation)
 async def process_mailing_media(message: types.Message, state: FSMContext):
-    data = await state.get_data()
-    media_msg_ids: List[int] = data.get("media_msg_ids", [])
-    prompt_msg_id: Optional[int] = data.get("prompt_msg_id")
+    async with media_lock:
+        data = await state.get_data()
+        media_msg_ids: List[int] = data.get("media_msg_ids", [])
+        prompt_msg_id: Optional[int] = data.get("prompt_msg_id")
 
-    if len(media_msg_ids) >= 20:
-        return
+        if len(media_msg_ids) >= 20:
+            return
 
-    # Сохраняем ID сообщений для мгновенной облачной пересылки (без скачивания на диск!)
-    media_msg_ids.append(message.message_id)
-    await state.update_data(media_msg_ids=media_msg_ids)
+        # Гарантированное сохранение всех сообщений пачки
+        if message.message_id not in media_msg_ids:
+            media_msg_ids.append(message.message_id)
+            await state.update_data(media_msg_ids=media_msg_ids)
+
+        count = len(media_msg_ids)
 
     if prompt_msg_id:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="✅ Перейти к тексту", callback_data="mail_media_done")]])
         try:
             await bot.edit_message_text(
-                f"🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nДобавлено: <b>{len(media_msg_ids)}</b> файлов (без ограничений по размеру!)\n\nОтправляйте ещё или нажимайте кнопку.",
+                f"🖼🎥 <b>Загрузка материалов:</b>\nДобавлено: <b>{count}</b> файлов (объединятся в 1 альбом)\n\nОтправляйте ещё или нажмите кнопку.",
                 chat_id=message.chat.id,
                 message_id=prompt_msg_id,
                 reply_markup=kb,
@@ -1430,7 +1448,7 @@ async def media_done_callback(callback: types.CallbackQuery, state: FSMContext):
         await state.update_data(media_msg_ids=[])
 
     await state.set_state(MailingSG.waiting_for_text)
-    await callback.message.edit_text("✍️ <b>Введите текст сообщения:</b>", parse_mode="HTML")
+    await callback.message.edit_text("✍️ <b>Введите текст сообщения (он прикрепится к альбому):</b>", parse_mode="HTML")
 
 
 @dp.message(MailingSG.waiting_for_text, F.text)
@@ -1465,7 +1483,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     await message.answer(
         f"📋 <b>Подтверждение рассылки:</b>\n"
         f"👥 Получателей: <b>{len(targets)}</b>\n"
-        f"🖼🎥 Медиафайлов: <b>{len(media_msg_ids)}</b>\n"
+        f"🖼🎥 Медиафайлов: <b>{len(media_msg_ids)}</b> (в 1 альбоме)\n"
         f"✍️ Длина текста: <b>{len(mail_text)}</b> символов",
         reply_markup=kb,
         parse_mode="HTML"
@@ -1503,12 +1521,15 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         saved_media = None
         if media_msg_ids:
             me = await client.get_me()
-            try:
-                await client.send_message(BOT_USERNAME, '/start')
-            except Exception:
-                pass
+            
+            # Гарантия диалога между аккаунтом и ботом
+            if BOT_USERNAME:
+                try:
+                    await client.send_message(BOT_USERNAME, '/start')
+                except Exception:
+                    pass
 
-            # Облачная пересылка медиа через серверы Telegram (без скачивания на диск)
+            # Облачный сбор всех файлов
             telethon_media_list = []
             for msg_id in media_msg_ids:
                 try:
@@ -1521,10 +1542,19 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                     if t_msg and t_msg.media:
                         telethon_media_list.append(t_msg.media)
                 except Exception as e:
-                    print(f"Ошибка пересылки медиа для Telethon: {e}")
+                    print(f"Ошибка пересылки медиа: {e}")
 
+            # Прекаширование всех файлов в 1 ЕДИНЫЙ АЛЬБОМ
             if telethon_media_list:
-                saved_media = telethon_media_list if len(telethon_media_list) > 1 else telethon_media_list[0]
+                if len(telethon_media_list) == 1:
+                    uploaded = await client.send_file('me', file=telethon_media_list[0], caption=mail_text)
+                    saved_media = uploaded.media
+                else:
+                    uploaded_album = await client.send_file('me', file=telethon_media_list, caption=mail_text)
+                    if isinstance(uploaded_album, list):
+                        saved_media = [item.media for item in uploaded_album]
+                    else:
+                        saved_media = uploaded_album.media
 
         for target in targets:
             if not active_mailing_tasks.get(mailing_id, True):
@@ -1533,6 +1563,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             try:
                 if saved_media:
+                    # Рассылка 1 готового альбома с текстом
                     await client.send_file(target, file=saved_media, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
@@ -1583,7 +1614,7 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
 
     await state.clear()
     await callback.message.edit_text(
-        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nМатериал передается через облачную сеть Telegram.",
+        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nВсе медиа скомпонованы в 1 альбом и рассылаются через облако Telegram.",
         parse_mode="HTML"
     )
 
