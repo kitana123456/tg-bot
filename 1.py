@@ -42,6 +42,8 @@ API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH")
 ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
+DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
+PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
@@ -60,6 +62,59 @@ if os.path.dirname(DB_PATH):
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
+
+
+# =========================================================
+# Вспомогательные функции прокси
+# =========================================================
+
+def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
+    """Преобразует строку прокси в формат для Telethon."""
+    if not proxy_str or not proxy_str.strip():
+        return None
+
+    proxy_str = proxy_str.strip()
+    pattern = r'^(socks5|socks4|http)://(?:([^:@]+):([^:@]+)@)?([^:@]+):(\d+)$'
+    match = re.match(pattern, proxy_str, re.IGNORECASE)
+
+    if not match:
+        return None
+
+    proto, user, password, ip, port = match.groups()
+    return (
+        proto.lower(),
+        ip,
+        int(port),
+        True,
+        user or None,
+        password or None
+    )
+
+
+def get_random_proxy() -> Optional[tuple]:
+    """Автоматически находит и выбирает случайный прокси."""
+    # 1. Проверка переменной окружения PROXIES_RAW (для Railway)
+    if PROXIES_RAW_ENV:
+        lines = [line.strip() for line in PROXIES_RAW_ENV.splitlines() if line.strip() and not line.startswith("#")]
+        if lines:
+            return parse_proxy(random.choice(lines))
+
+    # 2. Проверка локального файла proxies.txt
+    proxy_file = "proxies.txt"
+    if os.path.exists(proxy_file):
+        try:
+            with open(proxy_file, "r", encoding="utf-8") as f:
+                lines = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+            if lines:
+                return parse_proxy(random.choice(lines))
+        except Exception:
+            pass
+
+    # 3. Проверка одиночного дефолтного прокси из .env
+    if DEFAULT_PROXY_ENV:
+        return parse_proxy(DEFAULT_PROXY_ENV)
+
+    return None
 
 
 # =========================================================
@@ -314,7 +369,7 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 async def get_parser_client(owner_id: int):
     if SYSTEM_SESSION_ENV:
-        client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH)
+        client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy())
         try:
             await client.connect()
             if await client.is_user_authorized():
@@ -330,7 +385,7 @@ async def get_parser_client(owner_id: int):
 
     for row in rows:
         session_str = row[0]
-        client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy())
         try:
             await client.connect()
             if await client.is_user_authorized():
@@ -455,6 +510,7 @@ def generate_human_appeal_text() -> str:
 async def check_account_full_status(session_str: str, acc_id: Optional[int] = None) -> tuple[str, str]:
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
+        proxy=get_random_proxy(),
         connection_retries=2, retry_delay=1
     )
     try:
@@ -610,6 +666,7 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
 async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optional[str]]:
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
+        proxy=get_random_proxy(),
         connection_retries=2, retry_delay=1
     )
     try:
@@ -629,6 +686,7 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
 async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
+        proxy=get_random_proxy(),
         connection_retries=2, retry_delay=1
     )
     try:
@@ -1021,7 +1079,7 @@ async def process_phone(message: types.Message, state: FSMContext):
     phone = message.text.strip().replace(" ", "")
     status_msg = await message.answer("⏳ Отправка кода...")
 
-    client = TelegramClient(StringSession(), API_ID, API_HASH)
+    client = TelegramClient(StringSession(), API_ID, API_HASH, proxy=get_random_proxy())
     await client.connect()
 
     try:
@@ -1045,7 +1103,7 @@ async def process_code(message: types.Message, state: FSMContext):
     phone, phone_code_hash, temp_session = data["phone"], data["phone_code_hash"], data["temp_session"]
     status_msg = await message.answer("⏳ Вход...")
 
-    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH)
+    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=get_random_proxy())
     await client.connect()
 
     try:
@@ -1094,7 +1152,7 @@ async def process_2fa(message: types.Message, state: FSMContext):
     phone, temp_session = data["phone"], data["temp_session"]
     status_msg = await message.answer("⏳ Проверка 2FA...")
 
-    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH)
+    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=get_random_proxy())
     await client.connect()
 
     try:
@@ -1189,7 +1247,7 @@ async def process_account_info(callback: types.CallbackQuery):
     _, phone, session_str, last_mailed, _, _, _ = acc_data
     await callback.message.edit_text("⏳ Получение данных...")
 
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy())
     try:
         await client.connect()
         if not await client.is_user_authorized():
@@ -1417,7 +1475,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     disp_name = format_account_display_name(phone, first_name, last_name, username)
 
     active_mailing_tasks[mailing_id] = True
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy())
 
     try:
         await client.connect()
@@ -1593,7 +1651,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     status_msg = await message.answer(f"⏳ Начинаем обработку <b>{len(cleaned_phones)}</b> номеров...", parse_mode="HTML")
 
-    # Сбор всех аккаунтов пользователя для пула ротации
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
         sessions_to_use.append(SYSTEM_SESSION_ENV)
@@ -1618,13 +1675,13 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 20  # Оптимальный лимит запросов на 1 аккаунт
+    MAX_PER_ACCOUNT = 20  # Оптимальный лимит проверок на 1 аккаунт
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
         for idx in range(start_idx, len(sessions_to_use)):
             sess = sessions_to_use[idx]
-            c = TelegramClient(StringSession(sess), API_ID, API_HASH)
+            c = TelegramClient(StringSession(sess), API_ID, API_HASH, proxy=get_random_proxy())
             try:
                 await c.connect()
                 if await c.is_user_authorized():
@@ -1647,7 +1704,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         for i in range(0, len(cleaned_phones), chunk_size):
             chunk = cleaned_phones[i:i + chunk_size]
 
-            # Если текущий аккаунт достиг лимита — переключаемся на следующий
             if current_account_import_count >= MAX_PER_ACCOUNT:
                 try:
                     await current_client.disconnect()
@@ -1697,7 +1753,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                             results.append(ph)
                             found_without_username += 1
 
-                    # Очистка контактов из записной книжки аккаунта
                     if res.users:
                         try:
                             await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
@@ -1706,8 +1761,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
                     imported_chunk = True
 
-                except FloodWaitError as e:
-                    # В случае таймаута ротируем аккаунт
+                except FloodWaitError:
                     try:
                         await current_client.disconnect()
                     except Exception:
@@ -1718,7 +1772,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         break
 
                 except Exception:
-                    # При ошибке переключаемся на следующий аккаунт из базы
                     try:
                         await current_client.disconnect()
                     except Exception:
@@ -1734,7 +1787,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
             await asyncio.sleep(2.0)
 
-        # ФОРМИРОВАНИЕ ЧИСТОГО TXT ДЛЯ СКАЧИВАНИЯ
         file_content = "\n".join(results)
         doc = BufferedInputFile(
             file_content.encode("utf-8"),
@@ -1826,7 +1878,6 @@ async def process_channel(message: types.Message):
         if not channel:
             channel = await parser_client.get_entity(text)
 
-        # РЕЖИМ 1: ПАРСИНГ ПОДАРКОВ ПРОФИЛЯ
         if isinstance(channel, User):
             await status_msg.edit_text("🎁 Сканирование подарков пользователя...")
             usernames, user_ids = set(), set()
@@ -1872,7 +1923,6 @@ async def process_channel(message: types.Message):
             await status_msg.delete()
             return
 
-        # РЕЖИМ 2: АВТО-ВСТУПЛЕНИЕ И СБОР КОММЕНТАРИЕВ КАНАЛА / ГРУППЫ
         await status_msg.edit_text("🔄 Вступаю в канал/чат...")
         try:
             await parser_client(JoinChannelRequest(channel=channel))
