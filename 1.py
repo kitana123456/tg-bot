@@ -31,7 +31,7 @@ from telethon.errors import (
     InviteHashExpiredError,
     SessionPasswordNeededError,
     FloodWaitError,
-    UserSpamBannedError,
+    RPCError,
 )
 from telethon.sessions import StringSession
 
@@ -1977,10 +1977,14 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 await asyncio.sleep(wait_time)
                 continue
 
-            except (PeerFloodError, UserSpamBannedError):
+            except PeerFloodError:
                 print(f"🛑 На аккаунте {phone} сработал спамблок. Остановка без бана сессии.")
                 failed += 1
                 break
+
+            except RPCError as e:
+                print(f"⚠️ Ошибка Telethon RPC при отправке {target}: {e}")
+                failed += 1
 
             except Exception as e:
                 print(f"❌ Ошибка отправки пользователю {target}: {e}")
