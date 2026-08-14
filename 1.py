@@ -33,7 +33,7 @@ from telethon.sessions import StringSession
 load_dotenv()
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_ID = int(os.getenv("API_ID", 0))
+API_ID = int(os.getenv("API_ID", 0)) if os.getenv("API_ID") else 0
 API_HASH = os.getenv("API_HASH")
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
@@ -42,10 +42,7 @@ PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 TEMP_DIR = os.getenv("TEMP_PHOTOS_DIR", "temp_files")
 
 if not BOT_TOKEN or not API_ID or not API_HASH:
-    raise ValueError("Проверьте BOT_TOKEN, API_ID и API_HASH в .env!")
-
-if not SYSTEM_SESSION_ENV:
-    print("⚠️ ВНИМАНИЕ: SYSTEM_SESSION не указана в .env. Бот не сможет выполнять поиск по номерам и парсинг!")
+    raise ValueError("Проверьте BOT_TOKEN, API_ID и API_HASH в вашем .env файле!")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -113,7 +110,7 @@ async def get_system_client() -> Optional[TelegramClient]:
             return client
         await client.disconnect()
     except Exception:
-        # Пробуем без прокси в случае ошибки
+        # Пробуем подключиться напрямую без прокси
         client = TelegramClient(
             StringSession(SYSTEM_SESSION_ENV),
             API_ID,
@@ -150,6 +147,9 @@ def main_keyboard() -> types.ReplyKeyboardMarkup:
 
 class PhoneSearchSG(StatesGroup):
     waiting_for_phones = State()
+
+class CommentsSG(StatesGroup):
+    waiting_for_link = State()
 
 
 # =========================================================
@@ -232,7 +232,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     client = await get_system_client()
     if not client:
-        await status_msg.edit_text("❌ <b>Ошибка подключения к системному аккаунту.</b>\nОбратитесь к администратору бота.")
+        await status_msg.edit_text("❌ <b>Ошибка подключения к системному аккаунту.</b>\nПроверьте переменную SYSTEM_SESSION в .env")
         await state.clear()
         return
 
@@ -241,7 +241,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     found_without_username = 0
 
     try:
-        # Очистка контактов перед началом работы
         try:
             saved_contacts = await client(GetContactsRequest(hash=0))
             if hasattr(saved_contacts, 'users') and saved_contacts.users:
@@ -290,16 +289,16 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                     else:
                         results.append(f"{ph}   (Не найден / Скрыт)")
 
-                if res.users:
+                if getattr(res, 'users', None):
                     try:
                         await client(DeleteContactsRequest(id=[u.id for u in res.users]))
                     except Exception:
                         pass
 
             except FloodWaitError as e:
-                await status_msg.edit_text(f"⏳ Превышен лимит Telegram. Ожидание {e.seconds} секунд...")
+                await status_msg.edit_text(f"⏳ Ограничение Telegram. Ожидание {e.seconds} сек...")
                 await asyncio.sleep(e.seconds)
-            except Exception as e:
+            except Exception:
                 for ph in chunk:
                     results.append(f"{ph}   (Ошибка)")
 
@@ -334,27 +333,30 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 # =========================================================
 
 @dp.message(F.text == "🔎 Собрать комментарии")
-async def ask_channel(message: types.Message):
+async def ask_channel(message: types.Message, state: FSMContext):
+    await state.set_state(CommentsSG.waiting_for_link)
     await message.answer(
         "🔎 <b>Отправьте ссылку или юзернейм:</b>\n"
-        "• <b>Канал / Чат</b>: соберёт комментаторов (автоматический вход при необходимости)\n"
+        "• <b>Канал / Чат</b>: соберёт комментаторов\n"
         "• <b>Профиль пользователя</b>: соберёт подаривших подарки\n\n"
         "Примеры: <code>@username</code> или <code>https://t.me/...</code>",
         parse_mode="HTML"
     )
 
 
-@dp.message(StateFilter(None), F.text)
-async def process_channel(message: types.Message):
+@dp.message(CommentsSG.waiting_for_link, F.text)
+async def process_channel(message: types.Message, state: FSMContext):
     text = message.text.strip()
     if not (text.startswith("https://t.me/") or text.startswith("http://t.me/") or text.startswith("@") or text.startswith("+")):
+        await message.answer("❌ Неверный формат ссылки. Отправьте юзернейм (например, @channel) или ссылку.")
         return
 
     status_msg = await message.answer("⏳ Анализ ссылки и подключение...")
 
     client = await get_system_client()
     if not client:
-        await status_msg.edit_text("❌ <b>Ошибка подключения к системному аккаунту.</b>\nОбратитесь к администратору бота.")
+        await status_msg.edit_text("❌ <b>Ошибка подключения к системному аккаунту.</b>\nПроверьте переменную SYSTEM_SESSION в .env")
+        await state.clear()
         return
 
     try:
@@ -374,6 +376,7 @@ async def process_channel(message: types.Message):
                 channel = getattr(check, 'chat', None)
             except (InviteHashInvalidError, InviteHashExpiredError):
                 await status_msg.edit_text("❌ Недействительная ссылка-приглашение.")
+                await state.clear()
                 return
 
         if not channel:
@@ -406,6 +409,7 @@ async def process_channel(message: types.Message):
 
             if not usernames and not user_ids:
                 await status_msg.edit_text("❌ У этого профиля нет открытых подарков или дарителей.")
+                await state.clear()
                 return
 
             content = "\n".join(sorted(usernames))
@@ -423,6 +427,7 @@ async def process_channel(message: types.Message):
                 parse_mode="HTML"
             )
             await status_msg.delete()
+            await state.clear()
             return
 
         # Если это Канал / Группа -> Парсим комментаторов
@@ -449,6 +454,7 @@ async def process_channel(message: types.Message):
                 discussion_chat = channel
             else:
                 await status_msg.edit_text("❌ У этого канала нет подключенной группы комментариев.")
+                await state.clear()
                 return
 
         try:
@@ -472,6 +478,7 @@ async def process_channel(message: types.Message):
 
         if not usernames and not user_ids:
             await status_msg.edit_text("❌ Комментаторы не найдены.")
+            await state.clear()
             return
 
         content = "\n".join(sorted(usernames))
@@ -489,6 +496,7 @@ async def process_channel(message: types.Message):
         await status_msg.edit_text(f"❌ Ошибка при сборе:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
         await client.disconnect()
+        await state.clear()
 
 
 # =========================================================
