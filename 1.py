@@ -474,7 +474,7 @@ class UnpackSG(StatesGroup):
 
 
 # =========================================================
-# ПРЕДЕЛЬНО УЛУЧШЕННЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
+# УМНЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
 # =========================================================
 
 def extract_urls_from_telethon_msg(resp) -> list[str]:
@@ -529,32 +529,32 @@ def parse_spambot_expiration(text: str) -> str:
 
 def generate_human_appeal_text() -> str:
     greetings = [
-        "Здравствуйте, уважаемая поддержка Telegram!",
-        "Добрый день, команда Telegram!",
+        "Здравствуйте, служба поддержки Telegram!",
+        "Добрый день!",
         "Здравствуйте!",
-        "Приветствую службу поддержки Telegram!",
+        "Приветствую поддержку Telegram!",
         "Hello Telegram Support team!"
     ]
     statements = [
-        "Мой аккаунт попал под ограничение совершенно ошибочно.",
-        "Кажется, произошла сбойная автоматическая блокировка моего профиля.",
-        "Ограничения на отправку сообщений были наложены по ошибке.",
-        "Мой аккаунт случайно заблокировала автоматическая система антиспама.",
-        "My account was mistakenly limited by the automated anti-spam filter."
+        "Мой аккаунт был ограничен по ошибке.",
+        "Похоже, ограничения были наложены ошибочно.",
+        "Произошла ошибка при автоматической блокировке аккаунта.",
+        "Мой профиль попал под спам-блок случайно.",
+        "My account was limited by mistake."
     ]
     explanations = [
-        "Я использую аккаунт исключительно для работы и личной переписки. Никакого нежелательного спама я не рассылал.",
-        "Я общался только с коллегами и знакомыми, никому не навязывался и правил платформы не нарушал.",
-        "Никаких массовых рекламных сообщений или вредоносных ссылок с этого профиля никогда не отправлялось.",
-        "Все мои диалоги ведутся строго по делу, спам-рассылками я не занимаюсь.",
-        "I use Telegram only for personal communications. I have never sent any spam or mass messages."
+        "Я использую Telegram только для личного общения и работы. Никакого спама или массовых рассылок не совершалось.",
+        "Я никому не рассылал нежелательные сообщения и не нарушал правил платформы, переписывался только по делу.",
+        "Никаких массовых сообщений или рекламы с этого аккаунта не отправлялось, система ошиблась.",
+        "Я общался исключительно с друзьями и клиентами по делу, никакого спама незнакомцам не писал.",
+        "I have not sent any spam or unwanted messages to users. I use Telegram for personal chats only."
     ]
     requests = [
-        "Пожалуйста, проверьте логи моего аккаунта и снимите ограничения. Заранее большое спасибо!",
-        "Прошу вас пересмотреть блокировку и вернуть аккаунту полный доступ. Заранее благодарю!",
-        "Помогите, пожалуйста, разобраться в ситуации и восстановить возможность писать сообщению. Спасибо!",
-        "Очень надеюсь на вашу помощь в снятии ограничения. Заранее спасибо!",
-        "Please review my account details and restore standard features. Thank you for your assistance!"
+        "Пожалуйста, проверьте мой аккаунт и снимите ограничения. Заранее спасибо!",
+        "Прошу пересмотреть решение и разблокировать отправку сообщений. Спасибо за помощь!",
+        "Проверьте, пожалуйста, информацию и помогите восстановить полный доступ.",
+        "Надеюсь на вашу помощь в снятии спам-блока. Заранее благодарю!",
+        "Please review my account and release restrictions. Thank you!"
     ]
     return f"{random.choice(greetings)} {random.choice(statements)} {random.choice(explanations)} {random.choice(requests)}"
 
@@ -2034,7 +2034,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
+# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (СТРОГИЙ ФОРМАТВЫВОДА)
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -2045,12 +2045,11 @@ async def phone_search_cmd(message: types.Message, state: FSMContext):
     await state.set_state(PhoneSearchSG.waiting_for_phones)
     await message.answer(
         "📱 <b>Поиск аккаунтов по номерам телефонов:</b>\n\n"
-        "Отправьте номера телефонов <b>в столбик</b> (со знаком <code>+</code>) "
+        "Отправьте номера телефонов <b>в столбик</b> "
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
         "Пример:\n"
-        "<code>+79991234567</code>\n"
-        "<code>+380991234567</code>\n\n"
-        "ℹ️ <i>Если пользователь открыл поиск по номеру, скрипт покажет его Юзернейм, Telegram ID и Имя.</i>",
+        "<code>380991234567</code>\n"
+        "<code>+79991234567</code>",
         parse_mode="HTML"
     )
 
@@ -2089,11 +2088,9 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         line_clean = line.strip()
         if not line_clean:
             continue
-        phone = re.sub(r'[^\d+]', '', line_clean)
-        if not phone.startswith("+"):
-            phone = "+" + phone
-        if len(phone) >= 8:
-            cleaned_phones.append(phone)
+        digits = re.sub(r'[^\d]', '', line_clean)
+        if len(digits) >= 8:
+            cleaned_phones.append(digits)
 
     cleaned_phones = list(dict.fromkeys(cleaned_phones))
 
@@ -2122,8 +2119,8 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         return
 
     results = []
-    found_with_info = 0
-    not_found = 0
+    found_with_username = 0
+    found_without_username = 0
 
     session_idx = 0
     current_account_import_count = 0
@@ -2175,14 +2172,14 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
                 if not current_client:
                     for r_ph in cleaned_phones[i:]:
-                        results.append(f"{r_ph} | Не найден / Скрыт приватностью")
-                        not_found += 1
+                        results.append(r_ph)
+                        found_without_username += 1
                     break
 
             contacts_to_import = [
                 InputPhoneContact(
                     client_id=idx,
-                    phone=ph,
+                    phone=f"+{ph}",
                     first_name=f"C_{idx}",
                     last_name=""
                 )
@@ -2210,10 +2207,8 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                             u_obj = users_map.get(uid)
                             
                             username = getattr(u_obj, 'username', None) if u_obj else None
-                            first_name = getattr(u_obj, 'first_name', '') or ''
-                            last_name = getattr(u_obj, 'last_name', '') or ''
-                            full_name = f"{first_name} {last_name}".strip()
 
+                            # Глубокий запрос сущности профиля, если юзернейм изначально не закэшировался
                             if u_obj and not username:
                                 try:
                                     full_ent = await current_client.get_entity(u_obj.id)
@@ -2221,12 +2216,15 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                                 except Exception:
                                     pass
 
-                            u_str = f"@{username}" if username else "Без юзернейма"
-                            results.append(f"{ph} | ID: {uid} | {u_str} | Имя: {full_name or 'Нет'}")
-                            found_with_info += 1
+                            if username:
+                                results.append(f"{ph} @{username}")
+                                found_with_username += 1
+                            else:
+                                results.append(f"{ph}")
+                                found_without_username += 1
                         else:
-                            results.append(f"{ph} | Не найден / Скрыт приватностью")
-                            not_found += 1
+                            results.append(f"{ph}")
+                            found_without_username += 1
 
                     if not chunk_found_any:
                         consecutive_zero_results += 1
@@ -2265,8 +2263,8 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
             if not imported_chunk:
                 for ph in chunk:
-                    results.append(f"{ph} | Ошибка обработки")
-                    not_found += 1
+                    results.append(f"{ph}")
+                    found_without_username += 1
 
             await asyncio.sleep(2.0)
 
@@ -2279,10 +2277,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         caption = (
             f"✅ <b>Поиск по номерам завершен!</b>\n\n"
             f"📱 Всего номеров: <b>{len(cleaned_phones)}</b>\n"
-            f"👤 Успешно найдено аккаунтов: <b>{found_with_info}</b>\n"
-            f"🔒 Скрыты приватностью / Не зарегистрированы: <b>{not_found}</b>\n"
+            f"👤 Найдено с юзернеймом: <b>{found_with_username}</b>\n"
+            f"❌ Без юзернейма / скрыты: <b>{found_without_username}</b>\n"
             f"🔄 Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
-            f"📁 <i>Полный результат с ID и Юзернеймами отправлен в файле ниже.</i>"
+            f"📁 <i>Готовый чистый результат отправлен в файле ниже.</i>"
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
