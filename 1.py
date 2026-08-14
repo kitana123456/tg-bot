@@ -389,7 +389,6 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 # =========================================================
 
 async def get_parser_client(owner_id: int):
-    # 1. Проверка системной сессии
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
@@ -409,7 +408,6 @@ async def get_parser_client(owner_id: int):
             except Exception:
                 pass
 
-    # 2. Проверка сессий аккаунтов из базы
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT session_string FROM user_accounts ORDER BY id DESC")
@@ -959,7 +957,7 @@ async def process_adm_back_list(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАСПАКОВКА АРХИВОВ (ZIP ДО 2 ГБ ЧЕРЕЗ MTPROTO)
+# РАСПАКОВКА АРХИВОВ (ZIP И RAR ДО 2 ГБ ЧЕРЕЗ MTPROTO)
 # =========================================================
 
 @dp.message(F.text == "📦 Распаковать архив")
@@ -968,8 +966,8 @@ async def unpack_archive_start(message: types.Message, state: FSMContext):
         return
     await state.set_state(UnpackSG.waiting_for_archive)
     await message.answer(
-        "📦 <b>Отправьте ZIP-архив с файлами (до 2 ГБ):</b>\n"
-        "Бот автоматически извлечет все файлы и пришлет их вам обратно в чат.",
+        "📦 <b>Отправьте ZIP или RAR архив с файлами (до 2 ГБ):</b>\n"
+        "Бот автоматически извлечет все файлы (до 200 шт) и пришлет их вам обратно в чат.",
         parse_mode="HTML"
     )
 
@@ -979,16 +977,20 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
     doc = message.document
     filename_lower = doc.file_name.lower() if doc.file_name else ""
 
-    if not (filename_lower.endswith('.zip') or doc.mime_type in ['application/zip', 'application/x-zip-compressed']):
-        await message.answer("❌ Пожалуйста, отправьте файл формата <b>.zip</b>", parse_mode="HTML")
+    is_zip = filename_lower.endswith('.zip') or doc.mime_type in ['application/zip', 'application/x-zip-compressed']
+    is_rar = filename_lower.endswith('.rar') or doc.mime_type in ['application/x-rar', 'application/x-rar-compressed', 'application/vnd.rar']
+
+    if not (is_zip or is_rar):
+        await message.answer("❌ Пожалуйста, отправьте файл формата <b>.zip</b> или <b>.rar</b>", parse_mode="HTML")
         return
 
     status_msg = await message.answer("⏳ Подключение аккаунта для загрузки...")
 
-    archive_path = os.path.join(TEMP_PHOTOS_DIR, f"unpack_{message.from_user.id}_{message.message_id}.zip")
+    ext = ".rar" if is_rar else ".zip"
+    archive_path = os.path.join(TEMP_PHOTOS_DIR, f"unpack_{message.from_user.id}_{message.message_id}{ext}")
     extract_dir = os.path.join(TEMP_PHOTOS_DIR, f"ext_{message.from_user.id}_{message.message_id}")
 
-    # Надежное получение клиенского соединения через MTProto с фолбэком без прокси
+    # Надежное получение клиентского соединения через MTProto с фолбэком без прокси
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
     downloaded = False
@@ -1062,18 +1064,36 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
             await status_msg.edit_text("❌ Не удалось скачать архив.")
             return
 
-        # 3. Распаковка архива
+        # 3. Распаковка архива (ZIP или RAR)
         await status_msg.edit_text("⏳ Распаковка файлов из архива...")
         os.makedirs(extract_dir, exist_ok=True)
 
-        with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-            file_list = [f for f in zip_ref.namelist() if not f.endswith('/') and '__MACOSX' not in f]
-            
-            if len(file_list) > 50:
-                await status_msg.edit_text("❌ В архиве слишком много файлов (максимум 50 за раз).")
+        if is_rar:
+            try:
+                import rarfile
+            except ImportError:
+                await status_msg.edit_text("❌ На сервере не установлен модуль `rarfile`. Добавьте `rarfile` в requirements.txt на GitHub.")
                 return
-            
-            zip_ref.extractall(extract_dir)
+
+            try:
+                with rarfile.RarFile(archive_path, 'r') as rar_ref:
+                    file_list = [f for f in rar_ref.namelist() if not f.endswith('/') and '__MACOSX' not in f]
+                    if len(file_list) > 200:
+                        await status_msg.edit_text("❌ В архиве слишком много файлов (максимум 200 за раз).")
+                        return
+                    rar_ref.extractall(extract_dir)
+            except Exception as e:
+                await status_msg.edit_text(f"❌ Ошибка чтения .rar архива:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+                return
+        else:
+            with zipfile.ZipFile(archive_path, 'r') as zip_ref:
+                file_list = [f for f in zip_ref.namelist() if not f.endswith('/') and '__MACOSX' not in f]
+                
+                if len(file_list) > 200:
+                    await status_msg.edit_text("❌ В архиве слишком много файлов (максимум 200 за раз).")
+                    return
+                
+                zip_ref.extractall(extract_dir)
 
         extracted_files = []
         for root, _, files in os.walk(extract_dir):
@@ -1089,7 +1109,7 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
 
         await status_msg.edit_text(f"📦 Распаковано <b>{len(extracted_files)}</b> файлов. Отправка в чат...", parse_mode="HTML")
 
-        # 4. Отправка извлеченных файлов пользователю (поддержка крупных файлов до 2 ГБ через MTProto)
+        # 4. Отправка извлеченных файлов пользователю
         for file_path in extracted_files:
             file_name = os.path.basename(file_path)
             file_size = os.path.getsize(file_path)
@@ -1111,7 +1131,7 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
                     if parser_client:
                         await parser_client.send_file(message.chat.id, file=file_path, caption=file_name)
 
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.4)
 
         await status_msg.delete()
 
