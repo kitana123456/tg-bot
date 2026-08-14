@@ -23,6 +23,7 @@ from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelReq
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
+from telethon.tl.functions.users import GetFullUserRequest
 from telethon.tl.types import InputPhoneContact, InputFolderPeer, User
 from telethon.errors import (
     PeerFloodError,
@@ -2034,7 +2035,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
+# ШТУЧНЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (МАКСИМАЛЬНЫЙ ПРОБИВ)
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -2048,8 +2049,9 @@ async def phone_search_cmd(message: types.Message, state: FSMContext):
         "Отправьте номера телефонов <b>в столбик</b> "
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
         "Пример:\n"
-        "<code>380991234567</code>\n"
-        "<code>+79991234567</code>",
+        "<code>79913541185</code>\n"
+        "<code>79964324944</code>\n\n"
+        "⚡️ <i>Номера обрабатываются поштучно с глубокой проверкой профиля для максимального нахождения @username.</i>",
         parse_mode="HTML"
     )
 
@@ -2098,7 +2100,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         await message.answer("❌ Номера телефонов не найдены. Попробуйте снова:")
         return
 
-    status_msg = await message.answer(f"⏳ Начинаем обработку <b>{len(cleaned_phones)}</b> номеров...", parse_mode="HTML")
+    status_msg = await message.answer(f"⏳ Начинаем поштучную обработку <b>{len(cleaned_phones)}</b> номеров...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
@@ -2124,7 +2126,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 15
+    MAX_PER_ACCOUNT = 10  # Уменьшили порог для стабильности каждого юзербота
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
@@ -2155,88 +2157,71 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         return
 
     try:
-        chunk_size = 10
-        consecutive_zero_results = 0
-
-        for i in range(0, len(cleaned_phones), chunk_size):
-            chunk = cleaned_phones[i:i + chunk_size]
-
-            if current_account_import_count >= MAX_PER_ACCOUNT or consecutive_zero_results >= 2:
+        # ОБРАБОТКА ПО 1 НОМЕРУ (чтобы Telegram не резал результаты в пачках)
+        for ph in cleaned_phones:
+            if current_account_import_count >= MAX_PER_ACCOUNT:
                 try:
                     await current_client.disconnect()
                 except Exception:
                     pass
                 current_client = await get_next_working_client(session_idx + 1)
                 current_account_import_count = 0
-                consecutive_zero_results = 0
 
                 if not current_client:
-                    for r_ph in cleaned_phones[i:]:
-                        results.append(r_ph)
-                        found_without_username += 1
-                    break
+                    results.append(f"{ph}")
+                    found_without_username += 1
+                    continue
 
-            contacts_to_import = [
+            phone_formatted = f"+{ph}"
+            contact_to_import = [
                 InputPhoneContact(
-                    client_id=idx,
-                    phone=f"+{ph}",
-                    first_name=f"C_{idx}",
+                    client_id=0,
+                    phone=phone_formatted,
+                    first_name="Search",
                     last_name=""
                 )
-                for idx, ph in enumerate(chunk)
             ]
 
-            imported_chunk = False
+            imported_single = False
             attempts = 0
 
-            while not imported_chunk and attempts < len(sessions_to_use):
+            while not imported_single and attempts < len(sessions_to_use):
                 attempts += 1
                 try:
-                    res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
-                    current_account_import_count += len(chunk)
+                    res = await current_client(ImportContactsRequest(contacts=contact_to_import))
+                    current_account_import_count += 1
 
-                    users_map = {u.id: u for u in getattr(res, 'users', [])}
-                    imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
+                    users = getattr(res, 'users', [])
+                    
+                    if users:
+                        u_obj = users[0]
+                        username = getattr(u_obj, 'username', None)
 
-                    chunk_found_any = False
+                        # Принудительный глубокий запрос профиля для вытягивания юзернейма
+                        try:
+                            full_user = await current_client(GetFullUserRequest(u_obj.id))
+                            if hasattr(full_user, 'users') and full_user.users:
+                                username = getattr(full_user.users[0], 'username', None) or username
+                        except Exception:
+                            pass
 
-                    for idx, ph in enumerate(chunk):
-                        if idx in imported_map:
-                            chunk_found_any = True
-                            uid = imported_map[idx]
-                            u_obj = users_map.get(uid)
-                            
-                            username = getattr(u_obj, 'username', None) if u_obj else None
-
-                            if u_obj and not username:
-                                try:
-                                    full_ent = await current_client.get_entity(u_obj.id)
-                                    username = getattr(full_ent, 'username', None)
-                                except Exception:
-                                    pass
-
-                            if username:
-                                results.append(f"{ph} @{username}")
-                                found_with_username += 1
-                            else:
-                                results.append(f"{ph}")
-                                found_without_username += 1
+                        if username:
+                            results.append(f"{ph} @{username}")
+                            found_with_username += 1
                         else:
                             results.append(f"{ph}")
                             found_without_username += 1
 
-                    if not chunk_found_any:
-                        consecutive_zero_results += 1
-                    else:
-                        consecutive_zero_results = 0
-
-                    if res.users:
+                        # Удаляем созданный контакт из записной книжки
                         try:
-                            await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
+                            await current_client(DeleteContactsRequest(id=[u_obj.id]))
                         except Exception:
                             pass
+                    else:
+                        results.append(f"{ph}")
+                        found_without_username += 1
 
-                    imported_chunk = True
+                    imported_single = True
 
                 except FloodWaitError:
                     try:
@@ -2245,7 +2230,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         pass
                     current_client = await get_next_working_client(session_idx + 1)
                     current_account_import_count = 0
-                    consecutive_zero_results = 0
                     if not current_client:
                         break
 
@@ -2256,16 +2240,14 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         pass
                     current_client = await get_next_working_client(session_idx + 1)
                     current_account_import_count = 0
-                    consecutive_zero_results = 0
                     if not current_client:
                         break
 
-            if not imported_chunk:
-                for ph in chunk:
-                    results.append(f"{ph}")
-                    found_without_username += 1
+            if not imported_single:
+                results.append(f"{ph}")
+                found_without_username += 1
 
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.5)
 
         file_content = "\n".join(results)
         doc = BufferedInputFile(
@@ -2279,7 +2261,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             f"👤 Найдено с юзернеймом: <b>{found_with_username}</b>\n"
             f"❌ Без юзернейма / скрыты: <b>{found_without_username}</b>\n"
             f"🔄 Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
-            f"📁 <i>Готовый чистый результат отправлен в файле ниже.</i>"
+            f"📁 <i>Готовый результат отправлен в файле ниже.</i>"
         )
 
         await message.answer_document(doc, caption=caption, parse_mode="HTML")
