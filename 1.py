@@ -65,7 +65,7 @@ active_mailing_tasks: Dict[int, bool] = {}
 
 
 # =========================================================
-# Вспомогательные функции прокси
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПРОКСИ
 # =========================================================
 
 def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
@@ -93,13 +93,11 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
 
 def get_random_proxy() -> Optional[tuple]:
     """Автоматически находит и выбирает случайный прокси."""
-    # 1. Проверка переменной окружения PROXIES_RAW (для Railway)
     if PROXIES_RAW_ENV:
         lines = [line.strip() for line in PROXIES_RAW_ENV.splitlines() if line.strip() and not line.startswith("#")]
         if lines:
             return parse_proxy(random.choice(lines))
 
-    # 2. Проверка локального файла proxies.txt
     proxy_file = "proxies.txt"
     if os.path.exists(proxy_file):
         try:
@@ -110,7 +108,6 @@ def get_random_proxy() -> Optional[tuple]:
         except Exception:
             pass
 
-    # 3. Проверка одиночного дефолтного прокси из .env
     if DEFAULT_PROXY_ENV:
         return parse_proxy(DEFAULT_PROXY_ENV)
 
@@ -511,7 +508,7 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         proxy=get_random_proxy(),
-        connection_retries=2, retry_delay=1
+        timeout=5, connection_retries=1
     )
     try:
         await client.connect()
@@ -667,7 +664,7 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         proxy=get_random_proxy(),
-        connection_retries=2, retry_delay=1
+        timeout=5, connection_retries=1
     )
     try:
         await client.connect()
@@ -687,7 +684,7 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         proxy=get_random_proxy(),
-        connection_retries=2, retry_delay=1
+        timeout=5, connection_retries=1
     )
     try:
         await client.connect()
@@ -1079,8 +1076,14 @@ async def process_phone(message: types.Message, state: FSMContext):
     phone = message.text.strip().replace(" ", "")
     status_msg = await message.answer("⏳ Отправка кода...")
 
-    client = TelegramClient(StringSession(), API_ID, API_HASH, proxy=get_random_proxy())
-    await client.connect()
+    client = TelegramClient(StringSession(), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+    
+    try:
+        await client.connect()
+    except Exception:
+        # Если прокси сдох — ретрай без прокси
+        client = TelegramClient(StringSession(), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+        await client.connect()
 
     try:
         res = await client.send_code_request(phone)
@@ -1103,8 +1106,12 @@ async def process_code(message: types.Message, state: FSMContext):
     phone, phone_code_hash, temp_session = data["phone"], data["phone_code_hash"], data["temp_session"]
     status_msg = await message.answer("⏳ Вход...")
 
-    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=get_random_proxy())
-    await client.connect()
+    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+    try:
+        await client.connect()
+    except Exception:
+        client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+        await client.connect()
 
     try:
         await client.sign_in(phone=phone, code=code, phone_code_hash=phone_code_hash)
@@ -1152,8 +1159,12 @@ async def process_2fa(message: types.Message, state: FSMContext):
     phone, temp_session = data["phone"], data["temp_session"]
     status_msg = await message.answer("⏳ Проверка 2FA...")
 
-    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=get_random_proxy())
-    await client.connect()
+    client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+    try:
+        await client.connect()
+    except Exception:
+        client = TelegramClient(StringSession(temp_session), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+        await client.connect()
 
     try:
         await client.sign_in(password=password)
@@ -1247,9 +1258,14 @@ async def process_account_info(callback: types.CallbackQuery):
     _, phone, session_str, last_mailed, _, _, _ = acc_data
     await callback.message.edit_text("⏳ Получение данных...")
 
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy())
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
     try:
         await client.connect()
+    except Exception:
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+        await client.connect()
+
+    try:
         if not await client.is_user_authorized():
             await callback.message.edit_text(f"❌ Неактивен <code>{html.escape(phone)}</code>",
                                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
@@ -1332,7 +1348,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (ОПТИМИЗИРОВАННАЯ: ЧЕРЕЗ СЕРВЕРА TELEGRAM)
+# РАССЫЛКА (ОБЛАЧНАЯ ПЕРЕСЫЛКА БЕЗ СКАЧИВАНИЯ НА ДИСК)
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1371,42 +1387,34 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
     ])
 
     prompt_msg = await callback.message.edit_text(
-        "🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>0</b>\n\nОтправляйте медиа или нажмите <b>«✅ Перейти к тексту»</b>.",
+        "🖼🎥 <b>Загрузка фото/видео/файлов (До 20 шт):</b>\nДобавлено: <b>0</b>\n\nОтправляйте медиа любого размера (без ограничений МБ) или нажмите <b>«✅ Перейти к тексту»</b>.",
         reply_markup=kb,
         parse_mode="HTML"
     )
 
-    await state.update_data(acc_id=acc_id, media_paths=[], prompt_msg_id=prompt_msg.message_id)
+    await state.update_data(acc_id=acc_id, media_msg_ids=[], prompt_msg_id=prompt_msg.message_id)
     await state.set_state(MailingSG.waiting_for_media)
 
 
-@dp.message(MailingSG.waiting_for_media, F.photo | F.video)
+@dp.message(MailingSG.waiting_for_media, F.photo | F.video | F.document | F.animation)
 async def process_mailing_media(message: types.Message, state: FSMContext):
     data = await state.get_data()
-    media_paths: List[str] = data.get("media_paths", [])
+    media_msg_ids: List[int] = data.get("media_msg_ids", [])
     prompt_msg_id: Optional[int] = data.get("prompt_msg_id")
 
-    if len(media_paths) >= 20:
+    if len(media_msg_ids) >= 20:
         return
 
-    file_id = message.photo[-1].file_id if message.photo else message.video.file_id
-    ext = ".jpg" if message.photo else ".mp4"
-    filename = f"mail_{message.from_user.id}_{message.message_id}_{len(media_paths)}{ext}"
-    filepath = os.path.join(TEMP_PHOTOS_DIR, filename)
-
-    try:
-        await bot.download(file_id, destination=filepath)
-        media_paths.append(filepath)
-        await state.update_data(media_paths=media_paths)
-    except Exception as e:
-        print(f"Ошибка скачивания медиа: {e}")
+    # Сохраняем ID сообщений для мгновенной облачной пересылки (без скачивания на диск!)
+    media_msg_ids.append(message.message_id)
+    await state.update_data(media_msg_ids=media_msg_ids)
 
     if prompt_msg_id:
         kb = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="✅ Перейти к тексту", callback_data="mail_media_done")]])
         try:
             await bot.edit_message_text(
-                f"🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nЗагружено: <b>{len(media_paths)}</b> файлов\n\nОтправляйте ещё или нажимайте кнопку.",
+                f"🖼🎥 <b>Загрузка фото/видео (До 20 шт):</b>\nДобавлено: <b>{len(media_msg_ids)}</b> файлов (без ограничений по размеру!)\n\nОтправляйте ещё или нажимайте кнопку.",
                 chat_id=message.chat.id,
                 message_id=prompt_msg_id,
                 reply_markup=kb,
@@ -1419,7 +1427,7 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
 @dp.callback_query(MailingSG.waiting_for_media, F.data.in_({"mail_media_done", "mail_media_skip"}))
 async def media_done_callback(callback: types.CallbackQuery, state: FSMContext):
     if callback.data == "mail_media_skip":
-        await state.update_data(media_paths=[])
+        await state.update_data(media_msg_ids=[])
 
     await state.set_state(MailingSG.waiting_for_text)
     await callback.message.edit_text("✍️ <b>Введите текст сообщения:</b>", parse_mode="HTML")
@@ -1443,7 +1451,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
         return
 
     data = await state.get_data()
-    media_paths = data.get("media_paths", [])
+    media_msg_ids = data.get("media_msg_ids", [])
     mail_text = data.get("mail_text", "")
 
     await state.update_data(targets=targets)
@@ -1457,14 +1465,14 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     await message.answer(
         f"📋 <b>Подтверждение рассылки:</b>\n"
         f"👥 Получателей: <b>{len(targets)}</b>\n"
-        f"🖼🎥 Медиафайлов: <b>{len(media_paths)}</b>\n"
+        f"🖼🎥 Медиафайлов: <b>{len(media_msg_ids)}</b>\n"
         f"✍️ Длина текста: <b>{len(mail_text)}</b> символов",
         reply_markup=kb,
         parse_mode="HTML"
     )
 
 
-async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_paths: List[str], mail_text: str,
+async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_msg_ids: List[int], mail_text: str,
                                  targets: List[str]):
     acc_data = get_account_by_id(acc_id, user_id)
     if not acc_data:
@@ -1475,37 +1483,48 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     disp_name = format_account_display_name(phone, first_name, last_name, username)
 
     active_mailing_tasks[mailing_id] = True
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy())
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
 
     try:
         await client.connect()
     except Exception:
-        finish_mailing_record(mailing_id, 0, len(targets), 'error')
-        active_mailing_tasks.pop(mailing_id, None)
-        return
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+        try:
+            await client.connect()
+        except Exception:
+            finish_mailing_record(mailing_id, 0, len(targets), 'error')
+            active_mailing_tasks.pop(mailing_id, None)
+            return
 
     success, failed = 0, 0
     was_cancelled = False
 
     try:
         saved_media = None
-        if media_paths:
-            uploaded_msg = await client.send_file('me', file=media_paths, caption=mail_text)
+        if media_msg_ids:
+            me = await client.get_me()
+            try:
+                await client.send_message(BOT_USERNAME, '/start')
+            except Exception:
+                pass
 
-            for path in media_paths:
+            # Облачная пересылка медиа через серверы Telegram (без скачивания на диск)
+            telethon_media_list = []
+            for msg_id in media_msg_ids:
                 try:
-                    if os.path.exists(path):
-                        os.remove(path)
-                except Exception:
-                    pass
-            media_paths.clear()
+                    fw = await bot.forward_message(
+                        chat_id=me.id,
+                        from_chat_id=user_id,
+                        message_id=msg_id
+                    )
+                    t_msg = await client.get_messages(BOT_USERNAME, ids=fw.message_id)
+                    if t_msg and t_msg.media:
+                        telethon_media_list.append(t_msg.media)
+                except Exception as e:
+                    print(f"Ошибка пересылки медиа для Telethon: {e}")
 
-            if isinstance(uploaded_msg, list):
-                saved_media = [m.media for m in uploaded_msg if m.media]
-            else:
-                saved_media = uploaded_msg.media
-        else:
-            await client.send_message('me', mail_text)
+            if telethon_media_list:
+                saved_media = telethon_media_list if len(telethon_media_list) > 1 else telethon_media_list[0]
 
         for target in targets:
             if not active_mailing_tasks.get(mailing_id, True):
@@ -1529,13 +1548,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     finally:
         await client.disconnect()
         active_mailing_tasks.pop(mailing_id, None)
-
-        for path in media_paths:
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except Exception:
-                pass
 
     final_status = 'stopped' if was_cancelled else 'completed'
     finish_mailing_record(mailing_id, success, failed, final_status)
@@ -1563,7 +1575,7 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
             mailing_id=mailing_id,
             user_id=user_id,
             acc_id=data["acc_id"],
-            media_paths=data.get("media_paths", []),
+            media_msg_ids=data.get("media_msg_ids", []),
             mail_text=data["mail_text"],
             targets=data["targets"]
         )
@@ -1571,7 +1583,7 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
 
     await state.clear()
     await callback.message.edit_text(
-        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nМатериал сохранён в Избранное аккаунта и рассылается через облако Telegram.",
+        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nМатериал передается через облачную сеть Telegram.",
         parse_mode="HTML"
     )
 
@@ -1681,7 +1693,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         nonlocal session_idx
         for idx in range(start_idx, len(sessions_to_use)):
             sess = sessions_to_use[idx]
-            c = TelegramClient(StringSession(sess), API_ID, API_HASH, proxy=get_random_proxy())
+            c = TelegramClient(StringSession(sess), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
             try:
                 await c.connect()
                 if await c.is_user_authorized():
