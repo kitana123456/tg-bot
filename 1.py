@@ -27,6 +27,7 @@ from telethon.errors import (
     InviteHashInvalidError,
     InviteHashExpiredError,
     SessionPasswordNeededError,
+    FloodWaitError,
 )
 from telethon.sessions import StringSession
 
@@ -1524,7 +1525,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (С АВТО-РОТАЦИЕЙ АККАУНТОВ)
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (ОПТИМИЗИРОВАННЫЙ ПАКЕТНЫЙ РЕЖИМ)
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -1590,7 +1591,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         await message.answer("❌ Номера телефонов не найдены. Попробуйте снова:")
         return
 
-    status_msg = await message.answer(f"⏳ Начинаем поиск по <b>{len(cleaned_phones)}</b> номерам...", parse_mode="HTML")
+    status_msg = await message.answer(f"⏳ Начинаем обработку <b>{len(cleaned_phones)}</b> номеров...", parse_mode="HTML")
 
     # Сбор всех аккаунтов пользователя для пула ротации
     sessions_to_use = []
@@ -1617,7 +1618,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 35  # Безопасная норма проверок на 1 аккаунт
+    MAX_PER_ACCOUNT = 20  # Оптимальный лимит запросов на 1 аккаунт
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
@@ -1642,11 +1643,11 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         return
 
     try:
-        chunk_size = 35  # Оптимальная пачка
+        chunk_size = 20  # Размер одной пачки для проверки
         for i in range(0, len(cleaned_phones), chunk_size):
             chunk = cleaned_phones[i:i + chunk_size]
 
-            # Если текущий аккаунт сделал норму — берем следующий аккаунт из базы
+            # Если текущий аккаунт достиг лимита — переключаемся на следующий
             if current_account_import_count >= MAX_PER_ACCOUNT:
                 try:
                     await current_client.disconnect()
@@ -1656,7 +1657,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 current_account_import_count = 0
 
                 if not current_client:
-                    # Закончились доступные аккаунты! Дописываем оставшиеся номера как есть
                     for r_ph in cleaned_phones[i:]:
                         results.append(r_ph)
                     break
@@ -1665,85 +1665,76 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 InputPhoneContact(
                     client_id=idx,
                     phone=ph,
-                    first_name=f"C_{idx}",
+                    first_name=f"Cont_{idx}",
                     last_name=""
                 )
                 for idx, ph in enumerate(chunk)
             ]
 
-            try:
-                res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
-                current_account_import_count += len(chunk)
+            imported_chunk = False
+            attempts = 0
 
-                users_map = {u.id: u for u in getattr(res, 'users', [])}
-                imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
-
-                for idx, ph in enumerate(chunk):
-                    if idx in imported_map:
-                        uid = imported_map[idx]
-                        u_obj = users_map.get(uid)
-                        if u_obj and getattr(u_obj, 'username', None):
-                            results.append(f"{ph}   @{u_obj.username}")
-                            found_with_username += 1
-                        else:
-                            results.append(ph)
-                            found_without_username += 1
-                    else:
-                        results.append(ph)
-                        found_without_username += 1
-
-                if res.users:
-                    try:
-                        await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
-                    except Exception:
-                        pass
-
-            except Exception:
-                # В случае лимитов от ТГ переключаемся на следующий аккаунт и перепроверяем эту же пачку
+            while not imported_chunk and attempts < len(sessions_to_use):
+                attempts += 1
                 try:
-                    await current_client.disconnect()
-                except Exception:
-                    pass
-                current_client = await get_next_working_client(session_idx + 1)
-                current_account_import_count = 0
+                    res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
+                    current_account_import_count += len(chunk)
 
-                if current_client:
-                    try:
-                        res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
-                        current_account_import_count += len(chunk)
+                    users_map = {u.id: u for u in getattr(res, 'users', [])}
+                    imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
 
-                        users_map = {u.id: u for u in getattr(res, 'users', [])}
-                        imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
-
-                        for idx, ph in enumerate(chunk):
-                            if idx in imported_map:
-                                uid = imported_map[idx]
-                                u_obj = users_map.get(uid)
-                                if u_obj and getattr(u_obj, 'username', None):
-                                    results.append(f"{ph}   @{u_obj.username}")
-                                    found_with_username += 1
-                                else:
-                                    results.append(ph)
-                                    found_without_username += 1
+                    for idx, ph in enumerate(chunk):
+                        if idx in imported_map:
+                            uid = imported_map[idx]
+                            u_obj = users_map.get(uid)
+                            if u_obj and getattr(u_obj, 'username', None):
+                                results.append(f"{ph}   @{u_obj.username}")
+                                found_with_username += 1
                             else:
                                 results.append(ph)
                                 found_without_username += 1
-
-                        if res.users:
-                            try:
-                                await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
-                            except Exception:
-                                pass
-                    except Exception:
-                        for ph in chunk:
+                        else:
                             results.append(ph)
-                else:
-                    for ph in chunk:
-                        results.append(ph)
+                            found_without_username += 1
 
-            await asyncio.sleep(1.5)
+                    # Очистка контактов из записной книжки аккаунта
+                    if res.users:
+                        try:
+                            await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
+                        except Exception:
+                            pass
 
-        # ФОРМИРОВАНИЕ ЧИСТОГО TXT (без любых заголовков)
+                    imported_chunk = True
+
+                except FloodWaitError as e:
+                    # В случае таймаута ротируем аккаунт
+                    try:
+                        await current_client.disconnect()
+                    except Exception:
+                        pass
+                    current_client = await get_next_working_client(session_idx + 1)
+                    current_account_import_count = 0
+                    if not current_client:
+                        break
+
+                except Exception:
+                    # При ошибке переключаемся на следующий аккаунт из базы
+                    try:
+                        await current_client.disconnect()
+                    except Exception:
+                        pass
+                    current_client = await get_next_working_client(session_idx + 1)
+                    current_account_import_count = 0
+                    if not current_client:
+                        break
+
+            if not imported_chunk:
+                for ph in chunk:
+                    results.append(ph)
+
+            await asyncio.sleep(2.0)
+
+        # ФОРМИРОВАНИЕ ЧИСТОГО TXT ДЛЯ СКАЧИВАНИЯ
         file_content = "\n".join(results)
         doc = BufferedInputFile(
             file_content.encode("utf-8"),
@@ -1754,7 +1745,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             f"✅ <b>Поиск по номерам завершен!</b>\n\n"
             f"📱 Всего номеров: <b>{len(cleaned_phones)}</b>\n"
             f"👤 С юзернеймом: <b>{found_with_username}</b>\n"
-            f"❌ Без юзернейма / не найдены: <b>{found_without_username}</b>\n"
+            f"❌ Без юзернейма / скрыты приватностью: <b>{found_without_username}</b>\n"
             f"🔄 Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
             f"📁 <i>Готовый чистый результат отправлен в файле ниже.</i>"
         )
