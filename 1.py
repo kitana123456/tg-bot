@@ -21,8 +21,9 @@ from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
-from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest
-from telethon.tl.types import InputPhoneContact, User
+from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest
+from telethon.tl.functions.folders import EditPeerFoldersRequest
+from telethon.tl.types import InputPhoneContact, InputFolderPeer, User
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -30,6 +31,7 @@ from telethon.errors import (
     InviteHashExpiredError,
     SessionPasswordNeededError,
     FloodWaitError,
+    UserSpamBannedError,
 )
 from telethon.sessions import StringSession
 
@@ -68,8 +70,16 @@ media_lock = asyncio.Lock()
 
 
 # =========================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПРОКСИ И БОТА
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПРОКСИ И ТЕКСТА
 # =========================================================
+
+def apply_spintax(text: str) -> str:
+    """Преобразует конструкции {вариант1|вариант2} в случайный текст."""
+    pattern = r'\{([^{}]+)\}'
+    while re.search(pattern, text):
+        text = re.sub(pattern, lambda m: random.choice(m.group(1).split('|')), text)
+    return text
+
 
 def get_bot_handle() -> str:
     """Возвращает юзернейм бота с собачкой @."""
@@ -1688,7 +1698,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (ОБЛАЧНЫЕ АЛЬБОМЫ БЕЗ СКАЧИВАНИЯ НА ДИСК)
+# РАССЫЛКА (С ДОБАВЛЕНИЕМ В КОНТАКТЫ, АВТО-АРХИВОМ И SPINTAX)
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1781,7 +1791,12 @@ async def media_done_callback(callback: types.CallbackQuery, state: FSMContext):
         await state.update_data(media_msg_ids=[])
 
     await state.set_state(MailingSG.waiting_for_text)
-    await callback.message.edit_text("✍️ <b>Введите текст сообщения (он прикрепится к альбому):</b>", parse_mode="HTML")
+    await callback.message.edit_text(
+        "✍️ <b>Введите текст сообщения:</b>\n\n"
+        "💡 <i>Поддерживается рандомизация (Spintax):</i>\n"
+        "<code>{Привет|Здравствуйте|Добрый день}</code>",
+        parse_mode="HTML"
+    )
 
 
 @dp.message(MailingSG.waiting_for_text, F.text)
@@ -1817,7 +1832,8 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
         f"📋 <b>Подтверждение рассылки:</b>\n"
         f"👥 Получателей: <b>{len(targets)}</b>\n"
         f"🖼🎥 Медиафайлов: <b>{len(media_msg_ids)}</b> (в 1 альбоме)\n"
-        f"✍️ Длина текста: <b>{len(mail_text)}</b> символов",
+        f"✍️ Длина текста: <b>{len(mail_text)}</b> символов\n"
+        f"🛡 Режим: <b>Контакты + Авто-Архивирование чата</b>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1837,7 +1853,10 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     disp_name = format_account_display_name(phone, first_name, last_name, username)
 
     active_mailing_tasks[mailing_id] = True
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+    
+    # Фиксируем один прокси на весь сеанс рассылки (защита от смены IP)
+    current_proxy = get_random_proxy()
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=current_proxy, timeout=10, connection_retries=2)
 
     try:
         await client.connect()
@@ -1864,7 +1883,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 try:
                     bot_peer = await client.get_entity(bot_handle)
                     await client.send_message(bot_peer, '/start')
-                    await asyncio.sleep(1.0)
+                    await asyncio.sleep(1.5)
                 except Exception as e:
                     print(f"⚠️ Ошибка обращения к боту: {e}")
 
@@ -1875,7 +1894,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                         from_chat_id=user_id,
                         message_id=msg_id
                     )
-                    await asyncio.sleep(0.3)
+                    await asyncio.sleep(0.4)
                 except Exception as e:
                     print(f"❌ Ошибка копирования сообщения {msg_id}: {e}")
 
@@ -1891,17 +1910,14 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception as e:
                     print(f"❌ Ошибка получения сообщений в Telethon: {e}")
 
-            print(f"📊 Получено медиафайлов в Telethon: {len(forwarded_telethon_msgs)} из {len(media_msg_ids)}")
-
             if forwarded_telethon_msgs:
                 try:
                     if len(forwarded_telethon_msgs) == 1:
-                        uploaded = await client.send_file('me', file=forwarded_telethon_msgs[0], caption=mail_text)
+                        uploaded = await client.send_file('me', file=forwarded_telethon_msgs[0])
                         saved_media_file = uploaded
                     else:
-                        uploaded_album = await client.send_file('me', file=forwarded_telethon_msgs, caption=mail_text)
+                        uploaded_album = await client.send_file('me', file=forwarded_telethon_msgs)
                         saved_media_file = uploaded_album
-                    print("✅ Альбом с медиа успешно создан в Избранном!")
                 except Exception as e:
                     print(f"❌ Ошибка компоновки альбома: {e}")
 
@@ -1910,20 +1926,75 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 was_cancelled = True
                 break
 
+            # Уникализация текста для каждого юзера (Spintax)
+            personalized_text = apply_spintax(mail_text)
+            target_entity = None
+            contact_added = False
+
             try:
+                # 1. Поиск профиля
+                target_entity = await client.get_entity(target)
+
+                # 2. Добавление в контакты (обходит баннеры и легкий спамблок)
+                try:
+                    await client(AddContactRequest(
+                        id=target_entity,
+                        first_name="Contact",
+                        last_name="",
+                        phone=getattr(target_entity, 'phone', '') or '',
+                        add_phone_privacy_exception=False
+                    ))
+                    contact_added = True
+                except Exception as e:
+                    print(f"⚠️ Добавление в контакты {target}: {e}")
+
+                # 3. Отправка сообщения / альбома
                 if saved_media_file:
-                    await client.send_file(target, file=saved_media_file, caption=mail_text)
+                    await client.send_file(target_entity, file=saved_media_file, caption=personalized_text)
                 else:
-                    await client.send_message(target, mail_text)
+                    await client.send_message(target_entity, personalized_text)
+
+                # 4. АВТО-УВОД ЧАТА В АРХИВ (чтобы аккаунт оставался чистым)
+                try:
+                    await client(EditPeerFoldersRequest(
+                        folder_peers=[InputFolderPeer(peer=target_entity, folder_id=1)]
+                    ))
+                except Exception:
+                    pass
+
+                # 5. Очистка из контактов
+                if contact_added:
+                    try:
+                        await client(DeleteContactsRequest(id=[target_entity.id]))
+                    except Exception:
+                        pass
+
                 success += 1
-            except PeerFloodError:
+
+            except FloodWaitError as e:
+                wait_time = e.seconds + 5
+                print(f"⏳ FloodWait на {wait_time} сек. Аккаунт сохранен, ожидаем...")
+                await asyncio.sleep(wait_time)
+                continue
+
+            except (PeerFloodError, UserSpamBannedError):
+                print(f"🛑 На аккаунте {phone} сработал спамблок. Остановка без бана сессии.")
+                failed += 1
                 break
+
             except Exception as e:
                 print(f"❌ Ошибка отправки пользователю {target}: {e}")
                 failed += 1
+                if contact_added and target_entity:
+                    try:
+                        await client(DeleteContactsRequest(id=[target_entity.id]))
+                    except Exception:
+                        pass
 
             update_mailing_progress(mailing_id, success, failed, 'running')
-            await asyncio.sleep(4)
+            
+            # Безопасная рандомная задержка (15-30 сек)
+            await asyncio.sleep(random.uniform(15.0, 30.0))
 
     finally:
         await client.disconnect()
@@ -1975,7 +2046,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (С АВТО-ОЧИСТКОЙ И ДВУХУРОВНЕВЫМ ПОИСКОМ)
+# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
