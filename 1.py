@@ -1531,29 +1531,31 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
             me = await client.get_me()
             bot_handle = get_bot_handle()
             
-            # 1. Точная инициализация диалога с ботом
+            # 1. Гарантированный диалог с ботом
             bot_peer = None
             if bot_handle:
                 try:
                     bot_peer = await client.get_entity(bot_handle)
                     await client.send_message(bot_peer, '/start')
+                    await asyncio.sleep(1.0)
                 except Exception as e:
                     print(f"⚠️ Ошибка обращения к боту: {e}")
 
-            # 2. Пересылаем все медиафайлы через облако
+            # 2. Копируем сообщения напрямую без проверки приватности пересылки
             for msg_id in media_msg_ids:
                 try:
-                    await bot.forward_message(
+                    await bot.copy_message(
                         chat_id=me.id,
                         from_chat_id=user_id,
                         message_id=msg_id
                     )
+                    await asyncio.sleep(0.3)
                 except Exception as e:
-                    print(f"❌ Ошибка пересылки сообщения {msg_id}: {e}")
+                    print(f"❌ Ошибка копирования сообщения {msg_id}: {e}")
 
-            await asyncio.sleep(1.5)  # Задержка для синхронизации в Telegram
+            await asyncio.sleep(1.5)
 
-            # 3. Извлекаем пересланные сообщения напрямую
+            # 3. Извлекаем скопированные сообщения
             forwarded_telethon_msgs = []
             if bot_peer:
                 try:
@@ -1587,7 +1589,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             try:
                 if saved_media_file:
-                    # Пересылка альбома с прикрепленным текстом напрямую из облака
+                    # Пересылка 1 полноценного альбома с текстом
                     await client.send_file(target, file=saved_media_file, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
