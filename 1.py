@@ -385,20 +385,31 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# МТПРОТО КЛИЕНТ ДЛЯ ПАРСИНГА
+# МТПРОТО КЛИЕНТ С НАДЕЖНЫМ ПРОКСИ-ФОЛБЭКОМ
 # =========================================================
 
 async def get_parser_client(owner_id: int):
+    # 1. Проверка системной сессии
     if SYSTEM_SESSION_ENV:
-        client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy())
+        client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
             await client.connect()
-            if await client.is_user_authorized():
-                return client, True
-            await client.disconnect()
         except Exception:
-            pass
+            client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+            try:
+                await client.connect()
+            except Exception:
+                client = None
 
+        if client:
+            try:
+                if await client.is_user_authorized():
+                    return client, True
+                await client.disconnect()
+            except Exception:
+                pass
+
+    # 2. Проверка сессий аккаунтов из базы
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT session_string FROM user_accounts ORDER BY id DESC")
@@ -406,9 +417,17 @@ async def get_parser_client(owner_id: int):
 
     for row in rows:
         session_str = row[0]
-        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy())
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
             await client.connect()
+        except Exception:
+            client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+            try:
+                await client.connect()
+            except Exception:
+                continue
+
+        try:
             if await client.is_user_authorized():
                 me = await client.get_me()
                 if me and not getattr(me, 'bot', False):
@@ -540,6 +559,18 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
     )
     try:
         await client.connect()
+    except Exception:
+        client = TelegramClient(
+            StringSession(session_str), API_ID, API_HASH,
+            proxy=None,
+            timeout=10, connection_retries=2
+        )
+        try:
+            await client.connect()
+        except Exception:
+            return "🔴", "Ошибка подключения"
+
+    try:
         if not await client.is_user_authorized():
             return "🔴", "Недействительна"
 
@@ -696,6 +727,18 @@ async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optiona
     )
     try:
         await client.connect()
+    except Exception:
+        client = TelegramClient(
+            StringSession(session_str), API_ID, API_HASH,
+            proxy=None,
+            timeout=10, connection_retries=2
+        )
+        try:
+            await client.connect()
+        except Exception as e:
+            return 'error', f"❌ Ошибка подключения: {html.escape(str(e))}", None
+
+    try:
         if not await client.is_user_authorized():
             return 'error', "❌ Сессия недействительна.", None
 
@@ -716,6 +759,18 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
     )
     try:
         await client.connect()
+    except Exception:
+        client = TelegramClient(
+            StringSession(session_str), API_ID, API_HASH,
+            proxy=None,
+            timeout=10, connection_retries=2
+        )
+        try:
+            await client.connect()
+        except Exception as e:
+            return False, f"❌ Ошибка подключения: {html.escape(str(e))}"
+
+    try:
         if not await client.is_user_authorized():
             return False, "❌ Сессия недействительна."
 
@@ -928,27 +983,31 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
         await message.answer("❌ Пожалуйста, отправьте файл формата <b>.zip</b>", parse_mode="HTML")
         return
 
-    status_msg = await message.answer("⏳ Загрузка и подготовка архива...")
+    status_msg = await message.answer("⏳ Подключение аккаунта для загрузки...")
 
     archive_path = os.path.join(TEMP_PHOTOS_DIR, f"unpack_{message.from_user.id}_{message.message_id}.zip")
     extract_dir = os.path.join(TEMP_PHOTOS_DIR, f"ext_{message.from_user.id}_{message.message_id}")
 
+    # Надежное получение клиенского соединения через MTProto с фолбэком без прокси
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
     try:
         downloaded = False
 
-        # 1. Попытка скачивания крупного файла (до 2 ГБ) через Telethon MTProto
+        # 1. Загрузка файла до 2 ГБ через MTProto Telethon
         if parser_client:
             try:
                 me = await parser_client.get_me()
                 bot_handle = get_bot_handle()
-                bot_peer = await parser_client.get_entity(bot_handle)
                 
-                try:
-                    await parser_client.send_message(bot_peer, '/start')
-                except Exception:
-                    pass
+                bot_peer = None
+                if bot_handle:
+                    try:
+                        bot_peer = await parser_client.get_entity(bot_handle)
+                        await parser_client.send_message(bot_peer, '/start')
+                        await asyncio.sleep(0.5)
+                    except Exception as e:
+                        print(f"⚠️ Ошибка /start боту: {e}")
 
                 fw = await bot.copy_message(
                     chat_id=me.id,
@@ -957,7 +1016,10 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
                 )
                 await asyncio.sleep(1.0)
 
-                t_msg = await parser_client.get_messages(bot_peer, ids=fw.message_id)
+                t_msg = None
+                if bot_peer:
+                    t_msg = await parser_client.get_messages(bot_peer, ids=fw.message_id)
+
                 if t_msg and t_msg.media:
                     await status_msg.edit_text("⏳ Скачивание крупного архива (до 2 ГБ) через MTProto...")
                     await parser_client.download_media(t_msg, file=archive_path)
@@ -983,7 +1045,7 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
             await status_msg.edit_text("❌ Не удалось скачать архив.")
             return
 
-        # 3. Распаковка архива
+        # 3. Распаковка
         await status_msg.edit_text("⏳ Распаковка файлов из архива...")
         os.makedirs(extract_dir, exist_ok=True)
 
@@ -1010,7 +1072,7 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
 
         await status_msg.edit_text(f"📦 Распаковано <b>{len(extracted_files)}</b> файлов. Отправка в чат...", parse_mode="HTML")
 
-        # 4. Отправка извлеченных файлов пользователю (поддержка крупногабаритных файлов через MTProto)
+        # 4. Отправка файлов пользователю обратно
         for file_path in extracted_files:
             file_name = os.path.basename(file_path)
             file_size = os.path.getsize(file_path)
@@ -1019,7 +1081,6 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
                 await message.answer(f"⚠️ Файл <code>{html.escape(file_name)}</code> превышает 2 ГБ (лимит Telegram).", parse_mode="HTML")
                 continue
 
-            # Если файл больше 50 МБ — отправляем через Telethon
             if file_size > 50 * 1024 * 1024 and parser_client:
                 try:
                     await parser_client.send_file(message.chat.id, file=file_path, caption=file_name)
