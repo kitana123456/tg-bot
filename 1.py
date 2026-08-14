@@ -904,7 +904,7 @@ async def process_adm_back_list(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАСПАКОВКА АРХИВОВ (ZIP)
+# РАСПАКОВКА АРХИВОВ (ZIP ДО 2 ГБ ЧЕРЕЗ MTPROTO)
 # =========================================================
 
 @dp.message(F.text == "📦 Распаковать архив")
@@ -913,7 +913,7 @@ async def unpack_archive_start(message: types.Message, state: FSMContext):
         return
     await state.set_state(UnpackSG.waiting_for_archive)
     await message.answer(
-        "📦 <b>Отправьте ZIP-архив с файлами:</b>\n"
+        "📦 <b>Отправьте ZIP-архив с файлами (до 2 ГБ):</b>\n"
         "Бот автоматически извлечет все файлы и пришлет их вам обратно в чат.",
         parse_mode="HTML"
     )
@@ -928,21 +928,70 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
         await message.answer("❌ Пожалуйста, отправьте файл формата <b>.zip</b>", parse_mode="HTML")
         return
 
-    status_msg = await message.answer("⏳ Скачивание и распаковка архива...")
+    status_msg = await message.answer("⏳ Загрузка и подготовка архива...")
 
     archive_path = os.path.join(TEMP_PHOTOS_DIR, f"unpack_{message.from_user.id}_{message.message_id}.zip")
     extract_dir = os.path.join(TEMP_PHOTOS_DIR, f"ext_{message.from_user.id}_{message.message_id}")
 
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
     try:
-        await bot.download(doc, destination=archive_path)
+        downloaded = False
+
+        # 1. Попытка скачивания крупного файла (до 2 ГБ) через Telethon MTProto
+        if parser_client:
+            try:
+                me = await parser_client.get_me()
+                bot_handle = get_bot_handle()
+                bot_peer = await parser_client.get_entity(bot_handle)
+                
+                try:
+                    await parser_client.send_message(bot_peer, '/start')
+                except Exception:
+                    pass
+
+                fw = await bot.copy_message(
+                    chat_id=me.id,
+                    from_chat_id=message.chat.id,
+                    message_id=message.message_id
+                )
+                await asyncio.sleep(1.0)
+
+                t_msg = await parser_client.get_messages(bot_peer, ids=fw.message_id)
+                if t_msg and t_msg.media:
+                    await status_msg.edit_text("⏳ Скачивание крупного архива (до 2 ГБ) через MTProto...")
+                    await parser_client.download_media(t_msg, file=archive_path)
+                    downloaded = True
+            except Exception as e:
+                print(f"⚠️ Ошибка скачивания через MTProto: {e}")
+
+        # 2. Фолбэк на Bot API (для файлов до 20 МБ)
+        if not downloaded:
+            try:
+                await status_msg.edit_text("⏳ Скачивание архива через Bot API...")
+                await bot.download(doc, destination=archive_path)
+                downloaded = True
+            except Exception as e:
+                await status_msg.edit_text(
+                    "❌ <b>Файл слишком большой (>20 МБ).</b>\n"
+                    "Для скачивания архивов до 2 ГБ добавьте хотя бы 1 аккаунт через «➕ Добавить аккаунт».",
+                    parse_mode="HTML"
+                )
+                return
+
+        if not os.path.exists(archive_path):
+            await status_msg.edit_text("❌ Не удалось скачать архив.")
+            return
+
+        # 3. Распаковка архива
+        await status_msg.edit_text("⏳ Распаковка файлов из архива...")
         os.makedirs(extract_dir, exist_ok=True)
 
         with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-            # Безопасность: фильтрация системных папок и мак-файлов
-            file_list = [f for f in zip_ref.namelist() if not f.endswith('/') and not '__MACOSX' in f]
+            file_list = [f for f in zip_ref.namelist() if not f.endswith('/') and '__MACOSX' not in f]
             
-            if len(file_list) > 30:
-                await status_msg.edit_text("❌ В архиве слишком много файлов (максимум 30 за раз).")
+            if len(file_list) > 50:
+                await status_msg.edit_text("❌ В архиве слишком много файлов (максимум 50 за раз).")
                 return
             
             zip_ref.extractall(extract_dir)
@@ -961,16 +1010,29 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
 
         await status_msg.edit_text(f"📦 Распаковано <b>{len(extracted_files)}</b> файлов. Отправка в чат...", parse_mode="HTML")
 
+        # 4. Отправка извлеченных файлов пользователю (поддержка крупногабаритных файлов через MTProto)
         for file_path in extracted_files:
             file_name = os.path.basename(file_path)
             file_size = os.path.getsize(file_path)
 
-            if file_size > 50 * 1024 * 1024:
-                await message.answer(f"⚠️ Файл <code>{html.escape(file_name)}</code> превышает 50 МБ (лимит Telegram).", parse_mode="HTML")
+            if file_size > 2 * 1024 * 1024 * 1024:
+                await message.answer(f"⚠️ Файл <code>{html.escape(file_name)}</code> превышает 2 ГБ (лимит Telegram).", parse_mode="HTML")
                 continue
 
-            inp_file = FSInputFile(file_path, filename=file_name)
-            await message.answer_document(inp_file)
+            # Если файл больше 50 МБ — отправляем через Telethon
+            if file_size > 50 * 1024 * 1024 and parser_client:
+                try:
+                    await parser_client.send_file(message.chat.id, file=file_path, caption=file_name)
+                except Exception as e:
+                    await message.answer(f"❌ Ошибка отправки крупного файла {file_name}: {e}")
+            else:
+                try:
+                    inp_file = FSInputFile(file_path, filename=file_name)
+                    await message.answer_document(inp_file)
+                except Exception:
+                    if parser_client:
+                        await parser_client.send_file(message.chat.id, file=file_path, caption=file_name)
+
             await asyncio.sleep(0.5)
 
         await status_msg.delete()
@@ -978,6 +1040,9 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
     except Exception as e:
         await status_msg.edit_text(f"❌ Ошибка при распаковке архива:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
+        if parser_client and should_disconnect:
+            try: await parser_client.disconnect()
+            except Exception: pass
         if os.path.exists(archive_path):
             try: os.remove(archive_path)
             except Exception: pass
