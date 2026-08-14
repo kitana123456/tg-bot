@@ -1,5 +1,3 @@
---- START OF FILE text/plain ---
-
 import asyncio
 import html
 import os
@@ -209,7 +207,7 @@ def finish_mailing_record(mailing_id: int, success: int, failed: int, status: st
             UPDATE mailings
             SET success_count = ?, failed_count = ?, status = ?, ended_at = CURRENT_TIMESTAMP
             WHERE id = ?
-        """, (status, success, failed, mailing_id))
+        """, (success, failed, status, mailing_id))
         conn.commit()
 
 
