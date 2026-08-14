@@ -1526,12 +1526,12 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
     was_cancelled = False
 
     try:
-        saved_media = None
+        saved_media_file = None
         if media_msg_ids:
             me = await client.get_me()
             bot_handle = get_bot_handle()
             
-            # 1. Гарантированная инициализация диалога с ботом
+            # 1. Точная инициализация диалога с ботом
             bot_peer = None
             if bot_handle:
                 try:
@@ -1551,33 +1551,30 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception as e:
                     print(f"❌ Ошибка пересылки сообщения {msg_id}: {e}")
 
-            await asyncio.sleep(1.5)  # Задержка для гарантированной синхронизации в Telegram
+            await asyncio.sleep(1.5)  # Задержка для синхронизации в Telegram
 
-            # 3. Извлекаем последние пересланные медиа
-            telethon_media_list = []
+            # 3. Извлекаем пересланные сообщения напрямую
+            forwarded_telethon_msgs = []
             if bot_peer:
                 try:
                     recent_msgs = await client.get_messages(bot_peer, limit=len(media_msg_ids))
                     for m in reversed(recent_msgs):
                         if m and m.media:
-                            telethon_media_list.append(m.media)
+                            forwarded_telethon_msgs.append(m)
                 except Exception as e:
                     print(f"❌ Ошибка получения сообщений в Telethon: {e}")
 
-            print(f"📊 Получено медиафайлов в Telethon: {len(telethon_media_list)} из {len(media_msg_ids)}")
+            print(f"📊 Получено медиафайлов в Telethon: {len(forwarded_telethon_msgs)} из {len(media_msg_ids)}")
 
-            # 4. Прекаширование всех файлов в 1 ЕДИНЫЙ АЛЬБОМ
-            if telethon_media_list:
+            # 4. Прекашируем сообщения как полноценный Альбом в Избранное 'me'
+            if forwarded_telethon_msgs:
                 try:
-                    if len(telethon_media_list) == 1:
-                        uploaded = await client.send_file('me', file=telethon_media_list[0], caption=mail_text)
-                        saved_media = uploaded.media
+                    if len(forwarded_telethon_msgs) == 1:
+                        uploaded = await client.send_file('me', file=forwarded_telethon_msgs[0], caption=mail_text)
+                        saved_media_file = uploaded
                     else:
-                        uploaded_album = await client.send_file('me', file=telethon_media_list, caption=mail_text)
-                        if isinstance(uploaded_album, list):
-                            saved_media = [item.media for item in uploaded_album]
-                        else:
-                            saved_media = uploaded_album.media
+                        uploaded_album = await client.send_file('me', file=forwarded_telethon_msgs, caption=mail_text)
+                        saved_media_file = uploaded_album
                     print("✅ Альбом с медиа успешно создан в Избранном!")
                 except Exception as e:
                     print(f"❌ Ошибка компоновки альбома: {e}")
@@ -1589,15 +1586,16 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 break
 
             try:
-                if saved_media:
-                    # Рассылка 1 готовым альбомом с текстом
-                    await client.send_file(target, file=saved_media, caption=mail_text)
+                if saved_media_file:
+                    # Пересылка альбома с прикрепленным текстом напрямую из облака
+                    await client.send_file(target, file=saved_media_file, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
                 success += 1
             except PeerFloodError:
                 break
-            except Exception:
+            except Exception as e:
+                print(f"❌ Ошибка отправки пользователю {target}: {e}")
                 failed += 1
 
             update_mailing_progress(mailing_id, success, failed, 'running')
