@@ -396,7 +396,7 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# МТПРОТО КЛИЕНТ С НАДЕЖНЫМ ПРОКСИ-ФОЛБЭКОМ
+# МТПРОТО КЛИЕНТ
 # =========================================================
 
 async def get_parser_client(owner_id: int):
@@ -1692,7 +1692,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# РАССЫЛКА (С ДОБАВЛЕНИЕМ В КОНТАКТЫ, АВТО-АРХИВОМ И SPINTAX)
+# РАССЫЛКА (С РЕАЛЬНЫМ ОТОБРАЖЕНИЕМ ПРОГРЕССА И УСКОРЕНИЕМ)
 # =========================================================
 
 @dp.message(F.text == "📢 Рассылка")
@@ -1834,7 +1834,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
 
 
 async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_msg_ids: List[int], mail_text: str,
-                                 targets: List[str]):
+                                 targets: List[str], progress_msg_id: int):
     acc_data = get_account_by_id(acc_id, user_id)
     if not acc_data:
         acc_data = get_account_by_id(acc_id, ADMIN_ID)
@@ -1864,6 +1864,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
     success, failed = 0, 0
     was_cancelled = False
+    total_count = len(targets)
 
     try:
         saved_media_file = None
@@ -1876,7 +1877,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 try:
                     bot_peer = await client.get_entity(bot_handle)
                     await client.send_message(bot_peer, '/start')
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(1.0)
                 except Exception as e:
                     print(f"⚠️ Ошибка обращения к боту: {e}")
 
@@ -1887,7 +1888,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                         from_chat_id=user_id,
                         message_id=msg_id
                     )
-                    await asyncio.sleep(0.4)
+                    await asyncio.sleep(0.3)
                 except Exception as e:
                     print(f"❌ Ошибка копирования сообщения {msg_id}: {e}")
 
@@ -1914,7 +1915,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                 except Exception as e:
                     print(f"❌ Ошибка компоновки альбома: {e}")
 
-        for target in targets:
+        for idx, target in enumerate(targets, 1):
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
                 break
@@ -1983,7 +1984,26 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                         pass
 
             update_mailing_progress(mailing_id, success, failed, 'running')
-            await asyncio.sleep(random.uniform(15.0, 30.0))
+
+            # Обновление прогресса рассылки в реальном времени
+            percent = int((idx / total_count) * 100)
+            try:
+                await bot.edit_message_text(
+                    chat_id=user_id,
+                    message_id=progress_msg_id,
+                    text=(
+                        f"📊 <b>Рассылка #{mailing_id} в процессе...</b>\n\n"
+                        f"📱 Аккаунт: <code>{html.escape(disp_name)}</code>\n"
+                        f"🎯 Обработано: <b>{idx} из {total_count}</b> ({percent}%)\n"
+                        f"✅ Успешно: <b>{success}</b>\n"
+                        f"❌ Ошибок: <b>{failed}</b>"
+                    ),
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+
+            await asyncio.sleep(random.uniform(5.0, 10.0))
 
     finally:
         await client.disconnect()
@@ -1995,9 +2015,15 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         update_account_last_mailed(acc_id)
 
     try:
-        await bot.send_message(
-            user_id,
-            f"🏁 <b>Рассылка #{mailing_id} завершена!</b>\n📱 <code>{html.escape(disp_name)}</code>\n✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b>",
+        await bot.edit_message_text(
+            chat_id=user_id,
+            message_id=progress_msg_id,
+            text=(
+                f"🏁 <b>Рассылка #{mailing_id} завершена!</b>\n\n"
+                f"📱 Аккаунт: <code>{html.escape(disp_name)}</code>\n"
+                f"📊 Статус: <b>{final_status}</b>\n"
+                f"✅ Успешно: <b>{success}</b> | ❌ Ошибки: <b>{failed}</b> из <b>{total_count}</b>"
+            ),
             parse_mode="HTML"
         )
     except Exception:
@@ -2010,6 +2036,11 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
     user_id = callback.from_user.id
     mailing_id = create_mailing_record(user_id, str(data["acc_id"]), len(data["targets"]), data["mail_text"])
 
+    progress_msg = await callback.message.edit_text(
+        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nИнициализация соединения...",
+        parse_mode="HTML"
+    )
+
     asyncio.create_task(
         run_background_mailing(
             mailing_id=mailing_id,
@@ -2017,15 +2048,12 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
             acc_id=data["acc_id"],
             media_msg_ids=data.get("media_msg_ids", []),
             mail_text=data["mail_text"],
-            targets=data["targets"]
+            targets=data["targets"],
+            progress_msg_id=progress_msg.message_id
         )
     )
 
     await state.clear()
-    await callback.message.edit_text(
-        f"🚀 <b>Рассылка #{mailing_id} запущена!</b>\nВсе медиа скомпонованы в 1 альбом и рассылаются через облачную сеть Telegram.",
-        parse_mode="HTML"
-    )
 
 
 @dp.callback_query(F.data == "cancel_mailing")
@@ -2035,7 +2063,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# ШТУЧНЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (МАКСИМАЛЬНЫЙ ПРОБИВ)
+# ШТУЧНЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -2126,7 +2154,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 10  # Уменьшили порог для стабильности каждого юзербота
+    MAX_PER_ACCOUNT = 10
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
@@ -2157,7 +2185,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         return
 
     try:
-        # ОБРАБОТКА ПО 1 НОМЕРУ (чтобы Telegram не резал результаты в пачках)
         for ph in cleaned_phones:
             if current_account_import_count >= MAX_PER_ACCOUNT:
                 try:
@@ -2197,7 +2224,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         u_obj = users[0]
                         username = getattr(u_obj, 'username', None)
 
-                        # Принудительный глубокий запрос профиля для вытягивания юзернейма
                         try:
                             full_user = await current_client(GetFullUserRequest(u_obj.id))
                             if hasattr(full_user, 'users') and full_user.users:
@@ -2212,7 +2238,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                             results.append(f"{ph}")
                             found_without_username += 1
 
-                        # Удаляем созданный контакт из записной книжки
                         try:
                             await current_client(DeleteContactsRequest(id=[u_obj.id]))
                         except Exception:
@@ -2247,7 +2272,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 results.append(f"{ph}")
                 found_without_username += 1
 
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.2)
 
         file_content = "\n".join(results)
         doc = BufferedInputFile(
