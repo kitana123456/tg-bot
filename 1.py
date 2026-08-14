@@ -1125,7 +1125,6 @@ async def process_code(message: types.Message, state: FSMContext):
         final_session = client.session.save()
         me = await client.get_me()
 
-        # АВТО-ОТПРАВКА /START БОТУ ДЛЯ ГАРАНТИИ ДИАЛОГА
         bot_handle = get_bot_handle()
         if bot_handle:
             try:
@@ -1187,7 +1186,6 @@ async def process_2fa(message: types.Message, state: FSMContext):
         final_session = client.session.save()
         me = await client.get_me()
 
-        # АВТО-ОТПРАВКА /START БОТУ
         bot_handle = get_bot_handle()
         if bot_handle:
             try:
@@ -1431,7 +1429,6 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
         if len(media_msg_ids) >= 20:
             return
 
-        # Защита от дублей и фикс сохранения всех 10 файлов пачки
         if message.message_id not in media_msg_ids:
             media_msg_ids.append(message.message_id)
             await state.update_data(media_msg_ids=media_msg_ids)
@@ -1534,36 +1531,42 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
             me = await client.get_me()
             bot_handle = get_bot_handle()
             
-            # 1. Точная инициализация диалога с ботом
+            # 1. Гарантированная инициализация диалога с ботом
             bot_peer = None
             if bot_handle:
                 try:
                     bot_peer = await client.get_entity(bot_handle)
                     await client.send_message(bot_peer, '/start')
                 except Exception as e:
-                    print(f"⚠️ Ошибка вызова /start боту: {e}")
+                    print(f"⚠️ Ошибка обращения к боту: {e}")
 
             # 2. Пересылаем все медиафайлы через облако
-            telethon_media_list = []
             for msg_id in media_msg_ids:
                 try:
-                    fw = await bot.forward_message(
+                    await bot.forward_message(
                         chat_id=me.id,
                         from_chat_id=user_id,
                         message_id=msg_id
                     )
-                    # Получение пересланного сообщения
-                    if bot_peer:
-                        t_msg = await client.get_messages(bot_peer, ids=fw.message_id)
-                    else:
-                        t_msg = await client.get_messages(user_id, ids=fw.message_id)
-
-                    if t_msg and t_msg.media:
-                        telethon_media_list.append(t_msg.media)
                 except Exception as e:
-                    print(f"❌ Ошибка получения медиа {msg_id}: {e}")
+                    print(f"❌ Ошибка пересылки сообщения {msg_id}: {e}")
 
-            # 3. Упаковка всех файлов в 1 ЕДИНЫЙ АЛЬБОМ
+            await asyncio.sleep(1.5)  # Задержка для гарантированной синхронизации в Telegram
+
+            # 3. Извлекаем последние пересланные медиа
+            telethon_media_list = []
+            if bot_peer:
+                try:
+                    recent_msgs = await client.get_messages(bot_peer, limit=len(media_msg_ids))
+                    for m in reversed(recent_msgs):
+                        if m and m.media:
+                            telethon_media_list.append(m.media)
+                except Exception as e:
+                    print(f"❌ Ошибка получения сообщений в Telethon: {e}")
+
+            print(f"📊 Получено медиафайлов в Telethon: {len(telethon_media_list)} из {len(media_msg_ids)}")
+
+            # 4. Прекаширование всех файлов в 1 ЕДИНЫЙ АЛЬБОМ
             if telethon_media_list:
                 try:
                     if len(telethon_media_list) == 1:
@@ -1575,11 +1578,11 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                             saved_media = [item.media for item in uploaded_album]
                         else:
                             saved_media = uploaded_album.media
-                    print(f"✅ Альбом из {len(telethon_media_list)} медиа успешно скомпонован.")
+                    print("✅ Альбом с медиа успешно создан в Избранном!")
                 except Exception as e:
                     print(f"❌ Ошибка компоновки альбома: {e}")
 
-        # 4. Процесс рассылки пользователям
+        # 5. Процесс рассылки пользователям
         for target in targets:
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
@@ -1587,7 +1590,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 
             try:
                 if saved_media:
-                    # Рассылка единым альбомом с прикрепленным текстом
+                    # Рассылка 1 готовым альбомом с текстом
                     await client.send_file(target, file=saved_media, caption=mail_text)
                 else:
                     await client.send_message(target, mail_text)
