@@ -2034,7 +2034,7 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 
 
 # =========================================================
-# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (СТРОГИЙ ФОРМАТВЫВОДА)
+# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
 # =========================================================
 
 @dp.message(F.text == "📱 Поиск по номерам")
@@ -2208,7 +2208,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                             
                             username = getattr(u_obj, 'username', None) if u_obj else None
 
-                            # Глубокий запрос сущности профиля, если юзернейм изначально не закэшировался
                             if u_obj and not username:
                                 try:
                                     full_ent = await current_client.get_entity(u_obj.id)
