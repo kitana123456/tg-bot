@@ -389,6 +389,7 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 # =========================================================
 
 async def get_parser_client(owner_id: int):
+    # 1. Проверка системной сессии
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
@@ -408,6 +409,7 @@ async def get_parser_client(owner_id: int):
             except Exception:
                 pass
 
+    # 2. Проверка сессий аккаунтов из базы
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT session_string FROM user_accounts ORDER BY id DESC")
@@ -1071,6 +1073,10 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
         if is_rar:
             try:
                 import rarfile
+                if shutil.which("unar"):
+                    rarfile.UNRAR_TOOL = "unar"
+                elif shutil.which("bsdtar"):
+                    rarfile.UNRAR_TOOL = "bsdtar"
             except ImportError:
                 await status_msg.edit_text("❌ На сервере не установлен модуль `rarfile`. Добавьте `rarfile` в requirements.txt на GitHub.")
                 return
@@ -1083,7 +1089,11 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
                         return
                     rar_ref.extractall(extract_dir)
             except Exception as e:
-                await status_msg.edit_text(f"❌ Ошибка чтения .rar архива:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+                await status_msg.edit_text(
+                    f"❌ <b>Ошибка чтения .rar архива:</b>\n<code>{html.escape(str(e))}</code>\n\n"
+                    f"💡 <b>Если ошибки видна утилита:</b> На сайте Railway ➔ Variables добавьте переменную <code>NIXPACKS_APT_PKGS</code> со значением <code>unar</code>",
+                    parse_mode="HTML"
+                )
                 return
         else:
             with zipfile.ZipFile(archive_path, 'r') as zip_ref:
