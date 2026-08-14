@@ -4,6 +4,8 @@ import os
 import re
 import random
 import sqlite3
+import shutil
+import zipfile
 import aiohttp
 from datetime import datetime
 from typing import List, Optional, Dict, Union
@@ -14,7 +16,7 @@ from aiogram.filters import CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
@@ -440,6 +442,10 @@ class PhoneSearchSG(StatesGroup):
     waiting_for_phones = State()
 
 
+class UnpackSG(StatesGroup):
+    waiting_for_archive = State()
+
+
 # =========================================================
 # УМНЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
 # =========================================================
@@ -742,7 +748,8 @@ def main_keyboard(user_id: int = 0):
             types.KeyboardButton(text="📢 Рассылка")
         ],
         [
-            types.KeyboardButton(text="📋 Список рассылок")
+            types.KeyboardButton(text="📋 Список рассылок"),
+            types.KeyboardButton(text="📦 Распаковать архив")
         ]
     ]
     if user_id == ADMIN_ID:
@@ -894,6 +901,90 @@ async def process_adm_back_list(callback: types.CallbackQuery):
         kb.inline_keyboard.append(
             [InlineKeyboardButton(text=f"{emoji} Пользователь {uid}", callback_data=f"adm_user:{uid}")])
     await callback.message.edit_text("👑 <b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
+
+
+# =========================================================
+# РАСПАКОВКА АРХИВОВ (ZIP)
+# =========================================================
+
+@dp.message(F.text == "📦 Распаковать архив")
+async def unpack_archive_start(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        return
+    await state.set_state(UnpackSG.waiting_for_archive)
+    await message.answer(
+        "📦 <b>Отправьте ZIP-архив с файлами:</b>\n"
+        "Бот автоматически извлечет все файлы и пришлет их вам обратно в чат.",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(UnpackSG.waiting_for_archive, F.document)
+async def process_unpack_archive(message: types.Message, state: FSMContext):
+    doc = message.document
+    filename_lower = doc.file_name.lower() if doc.file_name else ""
+
+    if not (filename_lower.endswith('.zip') or doc.mime_type in ['application/zip', 'application/x-zip-compressed']):
+        await message.answer("❌ Пожалуйста, отправьте файл формата <b>.zip</b>", parse_mode="HTML")
+        return
+
+    status_msg = await message.answer("⏳ Скачивание и распаковка архива...")
+
+    archive_path = os.path.join(TEMP_PHOTOS_DIR, f"unpack_{message.from_user.id}_{message.message_id}.zip")
+    extract_dir = os.path.join(TEMP_PHOTOS_DIR, f"ext_{message.from_user.id}_{message.message_id}")
+
+    try:
+        await bot.download(doc, destination=archive_path)
+        os.makedirs(extract_dir, exist_ok=True)
+
+        with zipfile.ZipFile(archive_path, 'r') as zip_ref:
+            # Безопасность: фильтрация системных папок и мак-файлов
+            file_list = [f for f in zip_ref.namelist() if not f.endswith('/') and not '__MACOSX' in f]
+            
+            if len(file_list) > 30:
+                await status_msg.edit_text("❌ В архиве слишком много файлов (максимум 30 за раз).")
+                return
+            
+            zip_ref.extractall(extract_dir)
+
+        extracted_files = []
+        for root, _, files in os.walk(extract_dir):
+            if '__MACOSX' in root:
+                continue
+            for file in files:
+                if not file.startswith('.'):
+                    extracted_files.append(os.path.join(root, file))
+
+        if not extracted_files:
+            await status_msg.edit_text("❌ В архиве не найдено подходящих файлов.")
+            return
+
+        await status_msg.edit_text(f"📦 Распаковано <b>{len(extracted_files)}</b> файлов. Отправка в чат...", parse_mode="HTML")
+
+        for file_path in extracted_files:
+            file_name = os.path.basename(file_path)
+            file_size = os.path.getsize(file_path)
+
+            if file_size > 50 * 1024 * 1024:
+                await message.answer(f"⚠️ Файл <code>{html.escape(file_name)}</code> превышает 50 МБ (лимит Telegram).", parse_mode="HTML")
+                continue
+
+            inp_file = FSInputFile(file_path, filename=file_name)
+            await message.answer_document(inp_file)
+            await asyncio.sleep(0.5)
+
+        await status_msg.delete()
+
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Ошибка при распаковке архива:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+    finally:
+        if os.path.exists(archive_path):
+            try: os.remove(archive_path)
+            except Exception: pass
+        if os.path.exists(extract_dir):
+            try: shutil.rmtree(extract_dir)
+            except Exception: pass
+        await state.clear()
 
 
 # =========================================================
@@ -1434,7 +1525,6 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
 
     await state.clear()
     
-    # Для пользователя подтягиваются доступные аккаунты
     accounts = get_user_accounts(message.from_user.id)
     if not accounts and message.from_user.id != ADMIN_ID:
         accounts = get_user_accounts(ADMIN_ID)
@@ -1491,7 +1581,6 @@ async def process_mailing_media(message: types.Message, state: FSMContext):
             media_msg_ids.append(message.message_id)
             await state.update_data(media_msg_ids=media_msg_ids)
 
-    # Дебаунс 0.6с: дает всем параллельным сообщениям из пачки успеть сохраниться
     await asyncio.sleep(0.6)
 
     data = await state.get_data()
@@ -1816,7 +1905,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                 await c.connect()
                 if await c.is_user_authorized():
                     session_idx = idx
-                    # Принудительная очистка зависших контактов
                     try:
                         saved_contacts = await c(GetContactsRequest(hash=0))
                         if hasattr(saved_contacts, 'users') and saved_contacts.users:
