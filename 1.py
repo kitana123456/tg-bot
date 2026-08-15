@@ -59,8 +59,8 @@ PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
-if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
-    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в .env!")
+if not BOT_TOKEN or not API_ID or not API_HASH:
+    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH в .env!")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -326,7 +326,7 @@ async def auto_clean_temp_files():
 
 
 def get_user_access_status(user_id: int) -> str:
-    if user_id == ADMIN_ID:
+    if ADMIN_ID and user_id == ADMIN_ID:
         return "approved"
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -848,7 +848,7 @@ def main_keyboard(user_id: int = 0):
             KeyboardButton(text="Инструменты")
         ]
     ]
-    if user_id == ADMIN_ID:
+    if ADMIN_ID and user_id == ADMIN_ID:
         kb.append([KeyboardButton(text="Админ-панель")])
 
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
@@ -856,6 +856,12 @@ def main_keyboard(user_id: int = 0):
 
 async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
     user_id = event.from_user.id
+
+    # Авто-доступ для Главного Администратора
+    if ADMIN_ID and user_id == ADMIN_ID:
+        set_user_access_status(user_id, "approved")
+        return True
+
     status = get_user_access_status(user_id)
 
     if status == "approved":
@@ -918,7 +924,7 @@ async def menu_tools(message: types.Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Распаковать архив", callback_data="sub_unpack_archive")]
     ])
-    if message.from_user.id == ADMIN_ID:
+    if ADMIN_ID and message.from_user.id == ADMIN_ID:
         kb.inline_keyboard.append([InlineKeyboardButton(text="Админ-панель", callback_data="sub_admin_panel")])
     await message.answer("Раздел: Инструменты", reply_markup=kb)
 
@@ -979,6 +985,17 @@ async def sub_admin_cb(cb: types.CallbackQuery):
 async def start_cmd(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
+
+    # Авто-выдача доступа Главным администраторам
+    if ADMIN_ID and user_id == ADMIN_ID:
+        set_user_access_status(user_id, "approved")
+        await message.answer(
+            "Панель управления открыта.\nВыберите нужный раздел в меню ниже:",
+            reply_markup=main_keyboard(user_id),
+            parse_mode="HTML"
+        )
+        return
+
     status = get_user_access_status(user_id)
 
     if status == "approved":
@@ -1001,13 +1018,18 @@ async def start_cmd(message: types.Message, state: FSMContext):
         InlineKeyboardButton(text="Запретить", callback_data=f"adm_den:{user_id}")
     ]])
 
-    await bot.send_message(ADMIN_ID, f"Заявка на доступ:\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
+    try:
+        if ADMIN_ID:
+            await bot.send_message(ADMIN_ID, f"Заявка на доступ:\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        print(f"Ошибка отправки сообщения админу {ADMIN_ID}: {e}")
+
     await message.answer("Заявка отправлена администратору.", parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_app:"))
 async def approve_user_callback(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "approved")
@@ -1021,7 +1043,7 @@ async def approve_user_callback(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_den:"))
 async def deny_user_callback(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
@@ -1030,7 +1052,7 @@ async def deny_user_callback(callback: types.CallbackQuery):
 
 @dp.message(F.text == "Админ-панель")
 async def admin_panel_cmd(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
+    if ADMIN_ID and message.from_user.id != ADMIN_ID:
         return
     users = get_all_managed_users()
     if not users:
@@ -1047,7 +1069,7 @@ async def admin_panel_cmd(message: types.Message):
 
 @dp.callback_query(F.data.startswith("adm_user:"))
 async def process_adm_user_manage(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     status = get_user_access_status(target_user_id)
@@ -1065,7 +1087,7 @@ async def process_adm_user_manage(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_revoke:"))
 async def process_adm_revoke(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
@@ -1075,7 +1097,7 @@ async def process_adm_revoke(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_grant:"))
 async def process_adm_grant(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "approved")
@@ -1085,7 +1107,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_back_list")
 async def process_adm_back_list(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
         return
     users = get_all_managed_users()
     kb = InlineKeyboardMarkup(inline_keyboard=[])
@@ -3067,33 +3089,8 @@ async def process_channel(message: types.Message):
 # ПОИСК СООБЩЕНИЙ ЮЗЕРА С ПАГИНАЦИЕЙ
 # =========================================================
 
-def get_media_type_label(msg) -> str:
-    """Определяет тип медиафайла в сообщении без смайликов."""
-    if msg.photo:
-        return "Фотография"
-    elif msg.video:
-        return "Видеозапись"
-    elif getattr(msg, 'animation', None) or getattr(msg, 'gif', None):
-        return "GIF / Анимация"
-    elif msg.voice:
-        return "Голосовое сообщение"
-    elif msg.audio:
-        return "Аудиозапись"
-    elif msg.sticker:
-        return "Стикер"
-    elif msg.document:
-        return "Документ / Файл"
-    elif msg.contact:
-        return "Контакт"
-    elif msg.location or msg.geo:
-        return "Геолокация"
-    elif msg.poll:
-        return "Опрос"
-    return "Текстовое сообщение"
-
-
 def build_msg_pagination_keyboard(current_page: int, total_pages: int) -> InlineKeyboardMarkup:
-    """Создает клавиатуру переключения страниц сообщений."""
+    """Создает клавиатуру переключения страниц сообщений без смайликов."""
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     nav_row = []
 
