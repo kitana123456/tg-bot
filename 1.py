@@ -17,9 +17,9 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 
-from telethon import TelegramClient
-from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon import TelegramClient, events
+from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest, InviteToChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, AddChatUserRequest
 from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
@@ -35,6 +35,9 @@ from telethon.errors import (
     RPCError,
     UsernameOccupiedError,
     UsernameInvalidError,
+    UserPrivacyRestrictedError,
+    UserNotMutualContactError,
+    UserChannelsTooMuchError,
 )
 from telethon.sessions import StringSession
 
@@ -69,6 +72,8 @@ if os.path.dirname(DB_PATH):
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
+active_inviting_tasks: Dict[int, bool] = {}
+secret_listeners_clients: List[TelegramClient] = []
 media_lock = asyncio.Lock()
 
 
@@ -77,7 +82,6 @@ media_lock = asyncio.Lock()
 # =========================================================
 
 def apply_spintax(text: str) -> str:
-    """Преобразует конструкции {вариант1|вариант2} в случайный текст."""
     pattern = r'\{([^{}]+)\}'
     while re.search(pattern, text):
         text = re.sub(pattern, lambda m: random.choice(m.group(1).split('|')), text)
@@ -85,14 +89,12 @@ def apply_spintax(text: str) -> str:
 
 
 def get_bot_handle() -> str:
-    """Возвращает юзернейм бота с собачкой @."""
     if not BOT_USERNAME:
         return ""
     return f"@{BOT_USERNAME.lstrip('@')}"
 
 
 def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
-    """Преобразует строку прокси в формат для Telethon."""
     if not proxy_str or not proxy_str.strip():
         return None
 
@@ -115,7 +117,6 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
 
 
 def get_random_proxy() -> Optional[tuple]:
-    """Автоматически находит и выбирает случайный прокси (для ротации стран/IP)."""
     if PROXIES_RAW_ENV:
         lines = [line.strip() for line in PROXIES_RAW_ENV.splitlines() if line.strip() and not line.startswith("#")]
         if lines:
@@ -138,7 +139,6 @@ def get_random_proxy() -> Optional[tuple]:
 
 
 async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
-    """Ищет свежий код входа от официального сервиса Telegram (777000)."""
     try:
         msgs = await client.get_messages(777000, limit=3)
         for m in msgs:
@@ -185,6 +185,12 @@ def init_db():
             )
         """)
         cursor.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        cursor.execute("""
             CREATE TABLE IF NOT EXISTS mailings (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -204,25 +210,26 @@ def init_db():
             )
         """)
         
-        # Миграции
         cursor.execute("PRAGMA table_info(user_accounts)")
         acc_cols = [c[1] for c in cursor.fetchall()]
         if 'status_emoji' not in acc_cols:
             cursor.execute("ALTER TABLE user_accounts ADD COLUMN status_emoji TEXT DEFAULT '🟢'")
 
-        cursor.execute("PRAGMA table_info(mailings)")
-        m_cols = [c[1] for c in cursor.fetchall()]
-        if 'targets_json' not in m_cols:
-            cursor.execute("ALTER TABLE mailings ADD COLUMN targets_json TEXT")
-        if 'current_index' not in m_cols:
-            cursor.execute("ALTER TABLE mailings ADD COLUMN current_index INTEGER DEFAULT 0")
-        if 'media_ids_json' not in m_cols:
-            cursor.execute("ALTER TABLE mailings ADD COLUMN media_ids_json TEXT")
-        if 'mail_text' not in m_cols:
-            cursor.execute("ALTER TABLE mailings ADD COLUMN mail_text TEXT")
-        if 'auto_rotate' not in m_cols:
-            cursor.execute("ALTER TABLE mailings ADD COLUMN auto_rotate INTEGER DEFAULT 0")
+        conn.commit()
 
+
+def get_setting(key: str, default: str = "") -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        return row[0] if row else default
+
+
+def set_setting(key: str, value: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
         conn.commit()
 
 
@@ -259,7 +266,6 @@ def format_account_display_name(
 
 
 def update_account_status_in_db(acc_id: int, emoji: str):
-    """Обновляет статус бана/активности аккаунта в БД."""
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("UPDATE user_accounts SET status_emoji = ? WHERE id = ?", (emoji, acc_id))
@@ -542,6 +548,12 @@ class MailingSG(StatesGroup):
     confirm = State()
 
 
+class InvitingSG(StatesGroup):
+    waiting_for_target_chat = State()
+    waiting_for_users_list = State()
+    confirm = State()
+
+
 class PhoneSearchSG(StatesGroup):
     waiting_for_phones = State()
 
@@ -564,21 +576,17 @@ class DirectDialogueSG(StatesGroup):
 # =========================================================
 
 def extract_captcha_url(resp) -> Optional[str]:
-    """Точно извлекает ссылку на прохождение капчи/верификации из сообщения или кнопок SpamBot."""
     if not resp:
         return None
 
     urls = []
 
-    # 1. Извлечение из Inline и WebApp кнопок
     if hasattr(resp, 'buttons') and resp.buttons:
         for row in resp.buttons:
             for button in row:
-                # Прямая URL-кнопка
                 if hasattr(button, 'url') and button.url:
                     urls.append(button.url)
                 
-                # Поля структуры кнопки Telethon
                 btn_obj = getattr(button, 'button', None)
                 if btn_obj:
                     if getattr(btn_obj, 'url', None):
@@ -587,21 +595,17 @@ def extract_captcha_url(resp) -> Optional[str]:
                     if web_app and getattr(web_app, 'url', None):
                         urls.append(web_app.url)
 
-    # 2. Извлечение из текста сообщения
     if hasattr(resp, 'text') and resp.text:
         found_urls = re.findall(r'https?://[^\s<>"]+', resp.text)
         urls.extend(found_urls)
 
-    # Очистка и фильтрация служебных ссылок
     for u in set(urls):
         u_clean = u.strip().rstrip(".,);")
         u_lower = u_clean.lower()
 
-        # Игнорируем стандартные внутренние ссылки, не относящиеся к капче
         if any(ignore in u_lower for ignore in ["telegram.org/faq", "t.me/share", "t.me/spambot?start="]):
             continue
         
-        # Если ссылка ведет на верификацию spambot/captcha/telegram
         if any(target in u_lower for target in ["spambot", "verify", "captcha", "telegram.org", "t.me"]):
             return u_clean
 
@@ -665,7 +669,6 @@ def generate_human_appeal_text() -> str:
 
 
 async def check_account_full_status(session_str: str, acc_id: Optional[int] = None) -> tuple[str, str]:
-    """Проверяет статус аккаунта и МГНОВЕННО обновляет статус в БД."""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         proxy=get_random_proxy(),
@@ -737,7 +740,6 @@ async def get_account_status_emoji(session_str: str, acc_id: Optional[int] = Non
 
 
 async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, str, Optional[str]]:
-    """Пошаговый логический обработчик общения с SpamBot."""
     clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "ограничений нет", "не ограничен"]
     completion_phrases = [
         "заявка уже", "на рассмотрении", "уже отправлена", "reviewing", "pending", 
@@ -754,49 +756,41 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
 
         text_lower = resp.text.lower()
 
-        # 1. Проверка на отсутствие ограничений
         if any(p in text_lower for p in clean_phrases):
             return 'clean', "🟢 <b>Ограничений нет! Аккаунт полностью свободен.</b>", None
 
-        # 2. Проверка, находится ли заявка уже на рассмотрении
         if any(p in text_lower for p in completion_phrases):
             final_text = resp.text[:350] if resp.text else "Заявка передана поддержке."
             return 'completed', f"<b>Заявка принята и находится на рассмотрении!</b>\n\nОтвет SpamBot:\n<i>{html.escape(final_text)}</i>", None
 
-        # 3. Извлечение ссылки на капчу
         captcha_url = extract_captcha_url(resp)
         if captcha_url and not is_phase2:
             return 'needs_verification', resp.text, captcha_url
 
-        # 4. Нажатие интерактивных кнопок по цепочке диалога SpamBot
         clicked = False
         if resp.buttons:
             for r_idx, row in enumerate(resp.buttons):
                 for c_idx, button in enumerate(row):
                     btn_txt = (button.text or "").lower()
 
-                    # Нажатие "Done/Готово" во 2-й фазе после прохождения веб-капчи
                     if is_phase2 and any(kw in btn_txt for kw in ["done", "готово", "прошел", "подтвердил", "далее", "completed"]):
                         await resp.click(r_idx, c_idx)
                         resp = await conv.get_response()
                         clicked = True
                         break
 
-                    # Нажатие "Это ошибка" / "This is a mistake"
                     elif any(kw in btn_txt for kw in ["ошибка", "mistake", "жалоба", "appeal", "это ошибка", "this is a mistake"]):
                         await resp.click(r_idx, c_idx)
                         resp = await conv.get_response()
                         clicked = True
                         break
 
-                    # Нажатие "Нет, ничего подобного" / "No, never done that"
                     elif any(kw in btn_txt for kw in ["нет", "no", "не делал", "never", "не писал"]):
                         await resp.click(r_idx, c_idx)
                         resp = await conv.get_response()
                         clicked = True
                         break
 
-                    # Нажатие "Да" / "Confirm"
                     elif any(kw in btn_txt for kw in ["да", "yes", "уверен", "confirm", "согласен", "подтверждаю"]):
                         await resp.click(r_idx, c_idx)
                         resp = await conv.get_response()
@@ -810,7 +804,6 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
                 await asyncio.sleep(1.2)
                 continue
 
-        # 5. Если SpamBot просит написать причину вручную
         text_request_kw = ["напишите", "опишите", "почему", "reason", "details", "explain", "расскажите", "сообщение"]
         if any(kw in text_lower for kw in text_request_kw) or "ошибк" in text_lower or "проблем" in text_lower:
             appeal_msg = generate_human_appeal_text()
@@ -895,10 +888,83 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
 
 
 # =========================================================
+# МОДУЛЬ 2: ПЕРЕХВАТ СГОРАЮЩИХ / ОДНОРАЗОВЫХ МЕДИА (SECRET SAVER)
+# =========================================================
+
+async def setup_secret_media_listeners(owner_id: int):
+    """Запускает прослушивание личных сообщений на аккаунтах для сохранения сгорающих фото/видео."""
+    global secret_listeners_clients
+
+    # Отключаем старые сессии
+    for old_c in secret_listeners_clients:
+        try: await old_c.disconnect()
+        except Exception: pass
+    secret_listeners_clients.clear()
+
+    if get_setting("secret_saver_enabled", "0") != "1":
+        return
+
+    accounts = get_user_accounts(owner_id)
+    for acc in accounts:
+        acc_id, phone, session_str, _, _, _, _, _ = acc
+        c = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=2)
+        
+        try:
+            await c.connect()
+            if not await c.is_user_authorized():
+                await c.disconnect()
+                continue
+
+            @c.on(events.NewMessage(incoming=True))
+            async def secret_media_handler(event, client_instance=c, account_phone=phone):
+                if not event.is_private:
+                    return
+
+                msg = event.message
+                if not msg or not msg.media:
+                    return
+
+                ttl = getattr(msg, 'ttl_seconds', None) or getattr(getattr(msg, 'media', None), 'ttl_seconds', None)
+                
+                # Сохраняем медиа если есть таймер сгорания (или обычные фото/видео)
+                if ttl is not None or getattr(msg.media, 'photo', None) or getattr(msg.media, 'document', None):
+                    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"secret_{msg.id}_{int(datetime.now().timestamp())}.dat")
+                    try:
+                        downloaded = await event.download_media(file=temp_file)
+                        if downloaded and os.path.exists(downloaded):
+                            sender = await event.get_sender()
+                            sender_str = f"@{sender.username}" if getattr(sender, 'username', None) else f"ID: {sender.id}"
+                            
+                            ttl_str = f"<b>{ttl} сек</b>" if ttl else "Обычное медиа"
+                            caption = (
+                                f"🔥 <b>ПЕРЕХВАЧЕНО СГОРАЮЩЕЕ МЕДИА!</b>\n\n"
+                                f"👤 Отправитель: {html.escape(sender_str)}\n"
+                                f"⏱️ Таймер сгорания: {ttl_str}\n"
+                                f"📱 Перехвачено аккаунтом: <code>{html.escape(account_phone)}</code>"
+                            )
+                            
+                            doc = FSInputFile(downloaded)
+                            await bot.send_document(chat_id=owner_id, document=doc, caption=caption, parse_mode="HTML")
+                    except Exception as e:
+                        print(f"Ошибка сохранения сгорающего медиа: {e}")
+                    finally:
+                        if temp_file and os.path.exists(temp_file):
+                            try: os.remove(temp_file)
+                            except Exception: pass
+
+            secret_listeners_clients.append(c)
+
+        except Exception as e:
+            print(f"Ошибка запуска перехватчика для {phone}: {e}")
+
+
+# =========================================================
 # ГЛАВНАЯ ИНЛАЙН-ПАНЕЛЬ
 # =========================================================
 
 def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
+    secret_status = "🟢 ВКЛ" if get_setting("secret_saver_enabled", "0") == "1" else "🔴 ВЫКЛ"
+
     kb = [
         [
             InlineKeyboardButton(text="Собрать комментарии", callback_data="menu:comments"),
@@ -906,7 +972,7 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing"),
-            InlineKeyboardButton(text="Список рассылок", callback_data="menu:mailings_list")
+            InlineKeyboardButton(text="Инвайтинг в группу", callback_data="menu:inviting")
         ],
         [
             InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts"),
@@ -917,7 +983,11 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
         ],
         [
-            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id")
+            InlineKeyboardButton(text=f"🔥 Перехват сгорающих медиа [{secret_status}]", callback_data="toggle_secret_saver")
+        ],
+        [
+            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id"),
+            InlineKeyboardButton(text="Список рассылок", callback_data="menu:mailings_list")
         ]
     ]
     if user_id == ADMIN_ID:
@@ -941,6 +1011,26 @@ async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool
 
     await msg.answer("<b>Ожидайте подтверждения доступа администратором.</b>", parse_mode="HTML")
     return False
+
+
+@dp.callback_query(F.data == "toggle_secret_saver")
+async def toggle_secret_saver_callback(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+
+    current = get_setting("secret_saver_enabled", "0")
+    new_val = "1" if current != "1" else "0"
+    set_setting("secret_saver_enabled", new_val)
+
+    st_str = "ВКЛЮЧЕН (Бот скачивает сгорающие фото/видео)" if new_val == "1" else "ВЫКЛЮЧЕН"
+    await callback.answer(f"Перехватчик медиа {st_str}", show_alert=True)
+
+    asyncio.create_task(setup_secret_media_listeners(callback.from_user.id))
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=main_inline_keyboard(callback.from_user.id))
+    except Exception:
+        pass
 
 
 # =========================================================
@@ -2201,7 +2291,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# РАССЫЛКА (С РОТАЦИЕЙ СТРАН/ПРОКСИ И АВТО-УПРАВЛЕНИЕМ СПАМ-БЛОКАМИ)
+# РАССЫЛКА
 # =========================================================
 
 @dp.callback_query(F.data == "menu:mailing")
@@ -2399,7 +2489,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
     active_mailing_tasks[mailing_id] = True
     update_mailing_progress(mailing_id, success, failed, current_index, 'running', account_phone=phone)
 
-    # Инициализация клиента
     current_proxy = get_random_proxy()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=current_proxy, timeout=10, connection_retries=2)
 
@@ -2466,7 +2555,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 was_cancelled = True
                 break
 
-            # --- РОТАЦИЯ СТРАН / ПРОКСИ КАЖДЫЕ 5 ОТПРАВЛЕННЫХ СООБЩЕНИЙ ---
             if sent_in_current_proxy_session >= 5:
                 print(f"🔄 Выполнена ротация страны/прокси для {phone} (5 сообщений отправлено).")
                 try:
@@ -2561,10 +2649,8 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
         update_mailing_progress(mailing_id, success, failed, current_index, 'paused_block')
         update_account_status_in_db(acc_id, "🟡")
 
-        # Мгновенный запуск ИИ-диалога со SpamBot
         spambot_status, spambot_text, captcha_url = await run_spambot_dialog_phase1(session_str)
 
-        # Если включен режим авто-смены
         if auto_rotate:
             all_user_accs = get_user_accounts(user_id)
             next_acc = None
@@ -2666,8 +2752,6 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
     )
 
 
-# --- ВОЗОБНОВЛЕНИЕ И СМЕНА АККАУНТА В РАССЫЛКЕ ---
-
 @dp.callback_query(F.data.startswith("resume_mail:"))
 async def process_resume_mailing(callback: types.CallbackQuery):
     parts = callback.data.split(":")
@@ -2714,6 +2798,259 @@ async def process_resume_mailing(callback: types.CallbackQuery):
         new_acc_id = int(parts[3])
         asyncio.create_task(run_background_mailing(m_id, user_id, new_acc_id))
         await callback.message.edit_text(f"<b>Рассылка #{m_id} продолжена с нового аккаунта!</b>", parse_mode="HTML")
+
+
+# =========================================================
+# МОДУЛЬ 1: ИНВАЙТИНГ УЧАСТНИКОВ В ГРУППУ/КАНАЛ
+# =========================================================
+
+@dp.callback_query(F.data == "menu:inviting")
+async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+
+    accounts = get_user_accounts(callback.from_user.id)
+    if not accounts:
+        await callback.message.answer(
+            "В системе нет доступных аккаунтов для инвайтинга.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+        )
+        return
+
+    await state.set_state(InvitingSG.waiting_for_target_chat)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Модуль Инвайтинга в Группу/Канал</b>\n\n"
+        "Отправьте ссылку или юзернейм группы/канала, куда нужно инвайтить пользователей:\n"
+        "Пример: <code>@my_group</code> или <code>https://t.me/joinchat/...</code>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(InvitingSG.waiting_for_target_chat, F.text)
+async def process_inviting_target_chat(message: types.Message, state: FSMContext):
+    target_chat = message.text.strip()
+    await state.update_data(target_chat=target_chat)
+    await state.set_state(InvitingSG.waiting_for_users_list)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await message.answer(
+        "<b>Отправьте список юзеров для инвайтинга:</b>\n\n"
+        "Вы можете отправить юзернеймы столбиком (<code>@username</code>) "
+        "или загрузить <b>.txt файл</b> со списком.",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(InvitingSG.waiting_for_users_list, F.text | F.document)
+async def process_inviting_users_input(message: types.Message, state: FSMContext):
+    users_raw = []
+
+    if message.document:
+        if not message.document.file_name.endswith(('.txt', '.csv')):
+            await message.answer("Пожалуйста, отправьте файл в формате .txt")
+            return
+
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"invite_users_{message.from_user.id}.txt")
+        await bot.download(message.document, destination=file_path)
+
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                users_raw = f.readlines()
+        except Exception as e:
+            await message.answer(f"Ошибка чтения файла: {html.escape(str(e))}")
+            await state.clear()
+            return
+        finally:
+            if os.path.exists(file_path):
+                os.remove(file_path)
+    elif message.text:
+        users_raw = message.text.strip().split("\n")
+
+    cleaned_users = []
+    for line in users_raw:
+        u = line.strip()
+        if u:
+            if not u.startswith("@"):
+                u = f"@{u}"
+            cleaned_users.append(u)
+
+    cleaned_users = list(dict.fromkeys(cleaned_users))
+
+    if not cleaned_users:
+        await message.answer("Юзернеймы не найдены. Попробуйте снова:")
+        return
+
+    data = await state.get_data()
+    target_chat = data.get("target_chat")
+
+    await state.update_data(cleaned_users=cleaned_users)
+    await state.set_state(InvitingSG.confirm)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚀 Запустить Инвайтинг", callback_data="start_inviting_now")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
+    ])
+
+    await message.answer(
+        f"<b>Подтверждение Инвайтинга:</b>\n\n"
+        f"Целевой чат: <code>{html.escape(target_chat)}</code>\n"
+        f"Участников для инвайта: <b>{len(cleaned_users)}</b>\n"
+        f"Использовать аккаунтов: <b>Все доступные валидные</b>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+async def run_background_inviting(user_id: int, target_chat_raw: str, users_list: List[str]):
+    accounts = get_user_accounts(user_id)
+    if not accounts:
+        return
+
+    status_msg = await bot.send_message(user_id, "<b>Подготовка и вступление аккаунтов в группу...</b>", parse_mode="HTML")
+
+    success_count = 0
+    privacy_restricted_count = 0
+    already_participant_count = 0
+    failed_count = 0
+
+    account_idx = 0
+
+    async def get_working_client(acc_tuple):
+        acc_id, phone, session_str, _, _, _, _, _ = acc_tuple
+        c = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=2)
+        try:
+            await c.connect()
+            if await c.is_user_authorized():
+                return c, phone, acc_id
+            await c.disconnect()
+        except Exception:
+            pass
+        return None, phone, acc_id
+
+    current_acc = accounts[account_idx]
+    client, phone, acc_id = await get_working_client(current_acc)
+
+    if not client:
+        await status_msg.edit_text("<b>Ошибка: Не удалось подключить выбранные аккаунты.</b>", parse_mode="HTML")
+        return
+
+    target_entity = None
+    try:
+        if "+" in target_chat_raw or "joinchat/" in target_chat_raw:
+            invite_hash = target_chat_raw.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in target_chat_raw else target_chat_raw.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
+            res = await client(ImportChatInviteRequest(invite_hash))
+            target_entity = res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
+        else:
+            target_entity = await client.get_entity(target_chat_raw)
+            try:
+                await client(JoinChannelRequest(channel=target_entity))
+            except Exception:
+                pass
+    except Exception as e:
+        await status_msg.edit_text(f"<b>Ошибка получения целевой группы:</b>\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        if client: await client.disconnect()
+        return
+
+    invites_per_account = 0
+    MAX_INVITES_PER_ACC = 8
+
+    for u_idx, user_to_invite in enumerate(users_list):
+        if invites_per_account >= MAX_INVITES_PER_ACC:
+            try: await client.disconnect()
+            except Exception: pass
+
+            account_idx += 1
+            if account_idx >= len(accounts):
+                account_idx = 0
+
+            current_acc = accounts[account_idx]
+            client, phone, acc_id = await get_working_client(current_acc)
+            invites_per_account = 0
+
+            if not client:
+                break
+
+            try:
+                await client(JoinChannelRequest(channel=target_entity))
+            except Exception:
+                pass
+
+        try:
+            u_entity = await client.get_entity(user_to_invite)
+            
+            if getattr(target_entity, 'broadcast', False) or getattr(target_entity, 'megagroup', False):
+                await client(InviteToChannelRequest(channel=target_entity, users=[u_entity]))
+            else:
+                await client(AddChatUserRequest(chat_id=target_entity.id, user_id=u_entity, fwd_limit=10))
+
+            success_count += 1
+            invites_per_account += 1
+
+        except UserPrivacyRestrictedError:
+            privacy_restricted_count += 1
+        except UserAlreadyParticipantError:
+            already_participant_count += 1
+        except (UserNotMutualContactError, UserChannelsTooMuchError):
+            failed_count += 1
+        except (PeerFloodError, FloodWaitError) as e:
+            update_account_status_in_db(acc_id, "🟡")
+            print(f"Аккаунт {phone} получил флуд при инвайтинге. Смена аккаунта...")
+            invites_per_account = MAX_INVITES_PER_ACC
+            failed_count += 1
+        except Exception as e:
+            print(f"Ошибка инвайта {user_to_invite}: {e}")
+            failed_count += 1
+
+        if (u_idx + 1) % 3 == 0 or u_idx == len(users_list) - 1:
+            try:
+                await status_msg.edit_text(
+                    f"<b>Инвайтинг в процессе ({u_idx + 1}/{len(users_list)})...</b>\n\n"
+                    f"Успешно инвайтнуто: <b>{success_count}</b>\n"
+                    f"Закрытый профиль (Privacy): <b>{privacy_restricted_count}</b>\n"
+                    f"Уже в группе: <b>{already_participant_count}</b>\n"
+                    f"Ошибки / Скип: <b>{failed_count}</b>",
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+
+        await asyncio.sleep(random.uniform(12.0, 25.0))
+
+    if client:
+        try: await client.disconnect()
+        except Exception: pass
+
+    await status_msg.edit_text(
+        f"🎉 <b>Инвайтинг полностью завершен!</b>\n\n"
+        f"Успешно добавлено: <b>{success_count}</b>\n"
+        f"Запрещены инвайты пользователем: <b>{privacy_restricted_count}</b>\n"
+        f"Уже состоят в чате: <b>{already_participant_count}</b>\n"
+        f"Не удалось добавить: <b>{failed_count}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(InvitingSG.confirm, F.data == "start_inviting_now")
+async def process_start_inviting_now(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    user_id = callback.from_user.id
+    target_chat = data["target_chat"]
+    users_list = data["cleaned_users"]
+
+    asyncio.create_task(run_background_inviting(user_id, target_chat, users_list))
+
+    await state.clear()
+    await callback.message.edit_text(
+        f"🚀 <b>Инвайтинг запущен в фоновом режиме!</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        parse_mode="HTML"
+    )
 
 
 # =========================================================
@@ -3177,6 +3514,11 @@ async def main():
     BOT_USERNAME = bot_info.username
 
     asyncio.create_task(auto_clean_temp_files())
+    
+    # Запуск слуштеля сгорающих медиа при наличии администратора
+    if ADMIN_ID:
+        asyncio.create_task(setup_secret_media_listeners(ADMIN_ID))
+
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
 
     try:
