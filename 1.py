@@ -138,6 +138,25 @@ def get_random_proxy() -> Optional[tuple]:
     return None
 
 
+async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
+    """Ищет свежий код входа от официального сервиса Telegram (777000)."""
+    try:
+        msgs = await client.get_messages(777000, limit=3)
+        for m in msgs:
+            if not m or not m.text:
+                continue
+            match = re.search(r'\b(\d{5,6})\b', m.text)
+            if match:
+                msg_time = m.date.timestamp() if m.date else 0
+                now = datetime.now().timestamp()
+                if (now - msg_time) < 300:  # Код получен за последние 5 минут
+                    return match.group(1), m.text
+        return None
+    except Exception as e:
+        print(f"Ошибка получения кода 777000: {e}")
+        return None
+
+
 # =========================================================
 # БАЗА ДАННЫХ
 # =========================================================
@@ -478,6 +497,7 @@ class UnpackSG(StatesGroup):
 
 
 class MassEditSG(StatesGroup):
+    selecting_scope = State()
     choosing_action = State()
     waiting_for_names_bio = State()
     waiting_for_photos = State()
@@ -1640,6 +1660,7 @@ async def process_account_info(callback: types.CallbackQuery):
         )
 
         kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Получить код входа", callback_data=f"get_code:{acc_id}")],
             [InlineKeyboardButton(text="📩 Снять спамблок", callback_data=f"acc_appeal:{acc_id}")],
             [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"acc_del:{acc_id}")],
             [InlineKeyboardButton(text="🔙 К списку", callback_data="acc_list")]
@@ -1647,6 +1668,110 @@ async def process_account_info(callback: types.CallbackQuery):
         await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         await callback.message.edit_text(f"❌ Ошибка: {html.escape(str(e))}", parse_mode="HTML")
+    finally:
+        await client.disconnect()
+
+
+@dp.callback_query(F.data.startswith("get_code:"))
+async def process_get_login_code(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+
+    acc_id = int(callback.data.split(":")[1])
+    acc_data = get_account_by_id(acc_id, callback.from_user.id)
+    if not acc_data:
+        await callback.answer("Аккаунт не найден", show_alert=True)
+        return
+
+    _, phone, session_str, _, _, _, _ = acc_data
+    await callback.message.edit_text(
+        f"⏳ Подключение к <code>{html.escape(phone)}</code> и проверка сообщений от Telegram...",
+        parse_mode="HTML"
+    )
+
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+    try:
+        await client.connect()
+    except Exception:
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+        try:
+            await client.connect()
+        except Exception as e:
+            await callback.message.edit_text(f"❌ Ошибка подключения: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+            return
+
+    try:
+        if not await client.is_user_authorized():
+            await callback.message.edit_text("❌ Сессия аккаунта недействительна.", parse_mode="HTML")
+            return
+
+        res = await fetch_telegram_login_code(client)
+        if res:
+            code, full_text = res
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 К аккаунту", callback_data=f"acc_info:{acc_id}")]])
+            await callback.message.edit_text(
+                f"🔑 <b>Код входа Telegram для {html.escape(phone)}:</b>\n\n"
+                f"<code>{code}</code>\n\n"
+                f"💬 <b>Текст сообщения от Telegram:</b>\n<i>{html.escape(full_text)}</i>",
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
+            return
+
+        last_msg_id = None
+        msgs = await client.get_messages(777000, limit=1)
+        if msgs and msgs[0]:
+            last_msg_id = msgs[0].id
+
+        start_time = asyncio.get_event_loop().time()
+        timeout = 120
+        kb_cancel = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🛑 Отмена ожидания", callback_data=f"acc_info:{acc_id}")]])
+
+        while (asyncio.get_event_loop().time() - start_time) < timeout:
+            remaining = int(timeout - (asyncio.get_event_loop().time() - start_time))
+            try:
+                await callback.message.edit_text(
+                    f"⏳ <b>Ожидание кода входа для {html.escape(phone)} ({remaining} сек)...</b>\n\n"
+                    f"👉 <b>Запросите код входа на другом устройстве прямо сейчас!</b>\n"
+                    f"Как только Telegram пришлёт код, бот сразу выведет его сюда.",
+                    reply_markup=kb_cancel,
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+
+            await asyncio.sleep(4)
+
+            new_msgs = await client.get_messages(777000, limit=1)
+            if new_msgs and new_msgs[0]:
+                latest_m = new_msgs[0]
+                if latest_m.id != last_msg_id or (latest_m.date and (datetime.now().timestamp() - latest_m.date.timestamp()) < 60):
+                    match = re.search(r'\b(\d{5,6})\b', latest_m.text or '')
+                    if match:
+                        code = match.group(1)
+                        kb_done = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🔙 К аккаунту", callback_data=f"acc_info:{acc_id}")]])
+                        await callback.message.edit_text(
+                            f"🎉 <b>КОД ПОЛУЧЕН!</b>\n\n"
+                            f"🔑 Код входа для <code>{html.escape(phone)}</code>:\n"
+                            f"<code>{code}</code>\n\n"
+                            f"💬 <b>Сообщение от Telegram:</b>\n<i>{html.escape(latest_m.text)}</i>",
+                            reply_markup=kb_done,
+                            parse_mode="HTML"
+                        )
+                        return
+
+        kb_timeout = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data=f"get_code:{acc_id}")],
+            [InlineKeyboardButton(text="🔙 К аккаунту", callback_data=f"acc_info:{acc_id}")]
+        ])
+        await callback.message.edit_text(
+            f"⏱ <b>Время ожидания истекло (120 сек).</b>\nКод от Telegram не поступал. Попробуйте запросить код заново.",
+            reply_markup=kb_timeout,
+            parse_mode="HTML"
+        )
+
+    except Exception as e:
+        await callback.message.edit_text(f"❌ Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
         await client.disconnect()
 
@@ -1721,19 +1846,45 @@ async def mass_edit_start(message: types.Message, state: FSMContext):
         return
 
     await state.clear()
+    await state.set_state(MassEditSG.selecting_scope)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🌐 Для ВСЕХ аккаунтов ({len(accounts)} шт)", callback_data="mass_scope:all")]
+    ])
+
+    for acc in accounts:
+        acc_id, phone, _, _, first_name, last_name, username = acc
+        disp_name = format_account_display_name(phone, first_name, last_name, username)
+        kb.inline_keyboard.append([InlineKeyboardButton(text=f"📱 {disp_name}", callback_data=f"mass_scope:{acc_id}")])
+
+    kb.inline_keyboard.append([InlineKeyboardButton(text="❌ Отмена", callback_data="mass_action:cancel")])
+
+    await message.answer(
+        "🎭 <b>Управление профилями:</b>\n\n"
+        "Выберите, к каким аккаунтам вы хотите применить изменения:",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(MassEditSG.selecting_scope, F.data.startswith("mass_scope:"))
+async def process_mass_scope_choice(callback: types.CallbackQuery, state: FSMContext):
+    scope = callback.data.split(":")[1]
+    await state.update_data(target_scope=scope)
     await state.set_state(MassEditSG.choosing_action)
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="✏️ Изменить Имя, Фамилию и Bio", callback_data="mass_action:names_bio")],
-        [InlineKeyboardButton(text="🖼 Массовая смена аватарок", callback_data="mass_action:avatars")],
-        [InlineKeyboardButton(text="🏷 Установить Usernames", callback_data="mass_action:usernames")],
+        [InlineKeyboardButton(text="🖼 Сменить аватарку", callback_data="mass_action:avatars")],
+        [InlineKeyboardButton(text="🏷 Установить Username", callback_data="mass_action:usernames")],
         [InlineKeyboardButton(text="🔐 Установить / Сменить 2FA", callback_data="mass_action:2fa")],
         [InlineKeyboardButton(text="❌ Отмена", callback_data="mass_action:cancel")]
     ])
 
-    await message.answer(
-        f"🎭 <b>Массовое редактирование профилей ({len(accounts)} акк.):</b>\n\n"
-        "Выберите, какой параметр вы хотите массово настроить для вашей сетки аккаунтов:",
+    scope_text = "Все аккаунты" if scope == "all" else "Выбранный аккаунт"
+    await callback.message.edit_text(
+        f"🎯 <b>Цель: {scope_text}</b>\n\n"
+        "Выберите действие:",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1770,9 +1921,9 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
         ])
         await callback.message.edit_text(
             "🖼 <b>Отправьте фото для аватарок (от 1 до 20 шт):</b>\n"
-            "Бот случайно распределит загруженные фото между вашими аккаунтами.\n\n"
+            "Бот распределит фото между выбранными аккаунтами.\n\n"
             "Загружено: <b>0</b> шт.\n\n"
-            "После отправки нужных фото нажмите кнопку <b>«🚀 Запустить смену аватарок»</b>.",
+            "После отправки нажмите кнопку <b>«🚀 Запустить смену аватарок»</b>.",
             reply_markup=kb,
             parse_mode="HTML"
         )
@@ -1783,7 +1934,7 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
             "🏷 <b>Задание юзернеймов:</b>\n\n"
             "<b>Вариант 1 (Список):</b> Введите список @usernames столбиком.\n"
             "<b>Вариант 2 (Генерация):</b> Введите префикс с ключевым словом <code>{rand}</code>, например:\n"
-            "<code>crypto_lead_{rand}</code> — создаст юзернеймы вида <code>crypto_lead_x8f9a2</code>\n\n"
+            "<code>crypto_lead_{rand}</code> — создаст юзернейм вида <code>crypto_lead_x8f9a2</code>\n\n"
             "Введите данные:",
             parse_mode="HTML"
         )
@@ -1792,7 +1943,7 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
         await state.set_state(MassEditSG.waiting_for_2fa)
         await callback.message.edit_text(
             "🔐 <b>Установка 2FA Пароля:</b>\n\n"
-            "Введите новый пароль для всех аккаунтов (и через знак <code>|</code> подсказку, если нужно):\n"
+            "Введите новый пароль (и через знак <code>|</code> подсказку, если нужно):\n"
             "Пример: <code>MySecurePassword123! | Мой пароль</code>",
             parse_mode="HTML"
         )
@@ -1800,14 +1951,21 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
 
 @dp.message(MassEditSG.waiting_for_names_bio, F.text)
 async def process_names_bio_input(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    scope = data.get("target_scope", "all")
+
     parts = [p.strip() for p in message.text.split("|")]
     fn_template = parts[0] if len(parts) > 0 else ""
     ln_template = parts[1] if len(parts) > 1 else ""
     bio_template = parts[2] if len(parts) > 2 else ""
 
-    accounts = get_user_accounts(message.from_user.id)
-    status_msg = await message.answer(f"⏳ Обновление профилей для <b>{len(accounts)}</b> аккаунтов...", parse_mode="HTML")
+    if scope == "all":
+        accounts = get_user_accounts(message.from_user.id)
+    else:
+        acc = get_account_by_id(int(scope), message.from_user.id)
+        accounts = [acc] if acc else []
 
+    status_msg = await message.answer(f"⏳ Обновление профилей для <b>{len(accounts)}</b> аккаунтов...", parse_mode="HTML")
     success, failed = 0, 0
 
     for acc in accounts:
@@ -1876,14 +2034,19 @@ async def collect_mass_avatars(message: types.Message, state: FSMContext):
 async def run_mass_avatars_upload(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     photo_paths: List[str] = data.get("photo_paths", [])
+    scope = data.get("target_scope", "all")
 
     if not photo_paths:
         await callback.answer("❌ Загрузите хотя бы 1 фото!", show_alert=True)
         return
 
-    accounts = get_user_accounts(callback.from_user.id)
-    await callback.message.edit_text(f"⏳ Загрузка случайных аватарок на <b>{len(accounts)}</b> аккаунтов...", parse_mode="HTML")
+    if scope == "all":
+        accounts = get_user_accounts(callback.from_user.id)
+    else:
+        acc = get_account_by_id(int(scope), callback.from_user.id)
+        accounts = [acc] if acc else []
 
+    await callback.message.edit_text(f"⏳ Загрузка аватарок на <b>{len(accounts)}</b> аккаунтов...", parse_mode="HTML")
     success, failed = 0, 0
 
     for acc in accounts:
@@ -1923,8 +2086,15 @@ async def run_mass_avatars_upload(callback: types.CallbackQuery, state: FSMConte
 
 @dp.message(MassEditSG.waiting_for_usernames, F.text)
 async def process_usernames_input(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    scope = data.get("target_scope", "all")
     text = message.text.strip()
-    accounts = get_user_accounts(message.from_user.id)
+
+    if scope == "all":
+        accounts = get_user_accounts(message.from_user.id)
+    else:
+        acc = get_account_by_id(int(scope), message.from_user.id)
+        accounts = [acc] if acc else []
 
     status_msg = await message.answer(f"⏳ Установка юзернеймов для <b>{len(accounts)}</b> аккаунтов...", parse_mode="HTML")
     success, failed = 0, 0
@@ -1976,13 +2146,20 @@ async def process_usernames_input(message: types.Message, state: FSMContext):
 
 @dp.message(MassEditSG.waiting_for_2fa, F.text)
 async def process_2fa_input(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    scope = data.get("target_scope", "all")
+
     parts = [p.strip() for p in message.text.split("|")]
     new_password = parts[0]
     hint = parts[1] if len(parts) > 1 else ""
 
-    accounts = get_user_accounts(message.from_user.id)
-    status_msg = await message.answer(f"⏳ Установка 2FA пароля для <b>{len(accounts)}</b> аккаунтов...", parse_mode="HTML")
+    if scope == "all":
+        accounts = get_user_accounts(message.from_user.id)
+    else:
+        acc = get_account_by_id(int(scope), message.from_user.id)
+        accounts = [acc] if acc else []
 
+    status_msg = await message.answer(f"⏳ Установка 2FA пароля для <b>{len(accounts)}</b> аккаунтов...", parse_mode="HTML")
     success, failed = 0, 0
 
     for acc in accounts:
