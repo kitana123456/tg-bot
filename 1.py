@@ -29,6 +29,7 @@ from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContacts
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
+from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.types import InputPhoneContact, InputFolderPeer, User
 from telethon.errors import (
     PeerFloodError,
@@ -56,7 +57,7 @@ API_HASH = os.getenv("API_HASH")
 # Главный ID администратора
 ADMIN_ID = 8216723594
 
-# Контроль доступа: False = доступ открыт всегда (никто не блокируется)
+# Контроль доступа: False = доступ открыт всегда
 ENABLE_ACCESS_CONTROL = False
 
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
@@ -167,6 +168,33 @@ async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
         return None
 
 
+async def resolve_telethon_user(client, query: str):
+    """Надежно находит юзера в Telethon по @username или цифровому ID."""
+    if query.startswith("@"):
+        return await client.get_entity(query)
+    elif query.isdigit():
+        uid = int(query)
+        try:
+            return await client.get_entity(uid)
+        except Exception:
+            try:
+                res = await client(GetUsersRequest(id=[uid]))
+                if res and res[0] and not isinstance(res[0], types.InputUserEmpty):
+                    return res[0]
+            except Exception:
+                pass
+            dialogs = await client.get_dialogs(limit=100)
+            for d in dialogs:
+                if getattr(d, 'is_group', False) or getattr(d, 'is_channel', False):
+                    try:
+                        return await client.get_entity(uid)
+                    except Exception:
+                        pass
+    else:
+        return await client.get_entity(query)
+    return None
+
+
 # =========================================================
 # БАЗА ДАННЫХ
 # =========================================================
@@ -208,7 +236,6 @@ def init_db():
                 ended_at TIMESTAMP
             )
         """)
-        # Автоматическая разблокировка всех записей в базе данных
         cursor.execute("UPDATE allowed_users SET status = 'approved'")
         conn.commit()
 
@@ -861,7 +888,7 @@ def main_keyboard(user_id: int = 0):
             KeyboardButton(text="Инструменты")
         ]
     ]
-    if ADMIN_ID and user_id == ADMIN_ID:
+    if user_id == ADMIN_ID:
         kb.append([KeyboardButton(text="Админ-панель")])
 
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
@@ -1097,20 +1124,22 @@ async def process_direct_chat_id_input(message: types.Message, state: FSMContext
     await state.update_data(target_id=target_id)
     await state.set_state(DirectChatSG.waiting_for_direct_msg)
 
-    # Генерация глубокой ссылки для Telegram App
+    # Безопасная HTML ссылка без срабатывания BUTTON_USER_PRIVACY_RESTRICTED
     deep_link = f"tg://user?id={target_id}"
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Открыть чат в Telegram (DeepLink)", url=deep_link)],
         [InlineKeyboardButton(text="Отмена", callback_data="cancel_direct_msg")]
     ])
 
     await message.answer(
         f"Пользователь ID: <code>{target_id}</code>\n\n"
-        f"1. Вы можете открыть чат с ним напрямую в Telegram по ссылке выше.\n\n"
-        f"2. Либо <b>напишите сообщение прямо сюда</b> в ответ — и ваш привязанный аккаунт сам сразу же отправит его пользователю <code>{target_id}</code> в ЛС!",
+        f"1. Ссылка для перехода в чат с пользователем:\n"
+        f'<a href="{deep_link}">Нажмите сюда, чтобы открыть чат в Telegram</a>\n'
+        f"(Или скопируйте ссылку: <code>{deep_link}</code>)\n\n"
+        f"2. Либо <b>отправьте сообщение текстом ниже</b> — бот попытается передать его пользователю <code>{target_id}</code> с вашего аккаунта.",
         reply_markup=kb,
-        parse_mode="HTML"
+        parse_mode="HTML",
+        disable_web_page_preview=True
     )
 
 
@@ -1130,25 +1159,40 @@ async def process_send_direct_msg(message: types.Message, state: FSMContext):
         return
 
     try:
-        try:
-            target_entity = await parser_client.get_entity(target_id)
+        sent = False
+        target_entity = await resolve_telethon_user(parser_client, str(target_id))
+        
+        if target_entity:
             await parser_client.send_message(target_entity, text_to_send)
-        except Exception:
-            await parser_client.send_message(target_id, text_to_send)
+            sent = True
+        else:
+            try:
+                await parser_client.send_message(target_id, text_to_send)
+                sent = True
+            except Exception:
+                pass
 
-        await status_msg.edit_text(
-            f"Сообщение успешно доставлено пользователю <code>{target_id}</code> с вашего аккаунта!\n\n"
-            f"Текст:\n<i>{html.escape(text_to_send)}</i>",
-            parse_mode="HTML"
-        )
+        if sent:
+            await status_msg.edit_text(
+                f"Сообщение успешно отправлено пользователю <code>{target_id}</code> с вашего аккаунта!\n\n"
+                f"Текст:\n<i>{html.escape(text_to_send)}</i>",
+                parse_mode="HTML"
+            )
+        else:
+            deep_link = f"tg://user?id={target_id}"
+            await status_msg.edit_text(
+                f"Не удалось отправить сообщение с аккаунта (Telegram требует, чтобы аккаунт ранее встречал этот ID или юзер закрыл ЛС).\n\n"
+                f"Вы можете открыть чат с ним напрямую по этой ссылке:\n<a href=\"{deep_link}\">Открыть чат с пользователем</a>\n(Скопировать ссылку: <code>{deep_link}</code>)",
+                parse_mode="HTML",
+                disable_web_page_preview=True
+            )
     except Exception as e:
         deep_link = f"tg://user?id={target_id}"
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть чат вручную", url=deep_link)]])
         await status_msg.edit_text(
-            f"Не удалось отправить сообщение с аккаунта (ограничения приватности юзера).\n\n"
-            f"Вы можете написать ему вручную по ссылке:\n<code>{deep_link}</code>",
-            reply_markup=kb,
-            parse_mode="HTML"
+            f"Ошибка отправки: <code>{html.escape(str(e))}</code>\n\n"
+            f"Вы можете написать ему напрямую в Telegram:\n<a href=\"{deep_link}\">Открыть чат с пользователем</a>",
+            parse_mode="HTML",
+            disable_web_page_preview=True
         )
     finally:
         if should_disconnect and parser_client:
@@ -2363,7 +2407,7 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
     await state.clear()
     
     accounts = get_user_accounts(message.from_user.id)
-    if not accounts and message.from_user.id != ADMIN_ID:
+    if not accounts and ADMIN_ID and message.from_user.id != ADMIN_ID:
         accounts = get_user_accounts(ADMIN_ID)
 
     if not accounts:
@@ -2496,7 +2540,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
 async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_msg_ids: List[int], mail_text: str,
                                  targets: List[str]):
     acc_data = get_account_by_id(acc_id, user_id)
-    if not acc_data:
+    if not acc_data and ADMIN_ID:
         acc_data = get_account_by_id(acc_id, ADMIN_ID)
         
     if not acc_data:
