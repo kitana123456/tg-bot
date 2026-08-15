@@ -4,6 +4,7 @@ import os
 import re
 import random
 import sqlite3
+import math
 import aiohttp
 from datetime import datetime
 from typing import List, Optional, Dict, Union
@@ -513,6 +514,10 @@ class DirectDialogueSG(StatesGroup):
     waiting_for_target = State()
 
 
+class TelelogSG(StatesGroup):
+    waiting_for_target = State()
+
+
 # =========================================================
 # ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
 # =========================================================
@@ -855,7 +860,8 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
         ],
         [
-            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id")
+            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id"),
+            InlineKeyboardButton(text="Telelog", callback_data="menu:telelog")
         ]
     ]
     if user_id == ADMIN_ID:
@@ -1023,7 +1029,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (ПОДДЕРЖКА ВСЕХ КОРОТКИХ И ДЛИННЫХ ID)
+# ДИАЛОГ ПО ID
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1114,7 +1120,234 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         except Exception:
             pass
 
-    # Состояние не сбрасываем, режим бесконечен!
+
+# =========================================================
+# ТЕЛЕЛОГ (TELELOG) — ГЛОБАЛЬНЫЙ ПРОБИВ И ИСТОРИЯ СООБЩЕНИЙ
+# =========================================================
+
+def get_message_link(chat, msg_id: int) -> str:
+    username = getattr(chat, 'username', None)
+    if username:
+        return f"https://t.me/{username}/{msg_id}"
+    
+    chat_id = getattr(chat, 'id', None)
+    if chat_id:
+        str_id = str(chat_id)
+        if str_id.startswith("-100"):
+            real_id = str_id[4:]
+        elif str_id.startswith("-"):
+            real_id = str_id[1:]
+        else:
+            real_id = str_id
+        return f"https://t.me/c/{real_id}/{msg_id}"
+    
+    return "#"
+
+
+def get_msg_preview(msg, max_len: int = 30) -> str:
+    parts = []
+    if getattr(msg, 'photo', None):
+        parts.append("[Фото]")
+    elif getattr(msg, 'video', None):
+        parts.append("[Видео]")
+    elif getattr(msg, 'voice', None):
+        parts.append("[Голосовое]")
+    elif getattr(msg, 'audio', None):
+        parts.append("[Аудио]")
+    elif getattr(msg, 'document', None):
+        parts.append("[Файл]")
+    elif getattr(msg, 'sticker', None):
+        parts.append("[Стикер]")
+
+    raw_text = msg.text or msg.caption or ""
+    if raw_text:
+        clean_t = raw_text.replace("\n", " ").strip()
+        parts.append(clean_t)
+
+    full = " ".join(parts).strip() or "[Сообщение]"
+    if len(full) > max_len:
+        return full[:max_len] + "..."
+    return full
+
+
+def render_telelog_page(results: list, page: int, target_disp: str) -> tuple[str, InlineKeyboardMarkup]:
+    PER_PAGE = 10
+    total_items = len(results)
+    total_pages = max(1, math.ceil(total_items / PER_PAGE))
+    page = max(0, min(page, total_pages - 1))
+
+    start_idx = page * PER_PAGE
+    end_idx = start_idx + PER_PAGE
+    page_items = results[start_idx:end_idx]
+
+    lines = [f"<b>Telelog — История сообщений ({html.escape(target_disp)}):</b>"]
+    lines.append(f"Найдено сообщений: <b>{total_items}</b>\n")
+
+    for item in page_items:
+        title_esc = html.escape(item['title'])
+        text_esc = html.escape(item['text'])
+        date_esc = html.escape(item['date'])
+        url = item['url']
+
+        if url and url != "#":
+            link_part = f'<a href="{url}"><b>{title_esc}</b></a>'
+        else:
+            link_part = f'<b>{title_esc}</b>'
+
+        lines.append(f"{link_part} | {text_esc} | {date_esc}")
+
+    text_out = "\n".join(lines)
+
+    btn_row = []
+    if page > 0:
+        btn_row.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"tlog_p:{page-1}"))
+    
+    btn_row.append(InlineKeyboardButton(text=f"Стр {page+1}/{total_pages}", callback_data="tlog_noop"))
+
+    if page < total_pages - 1:
+        btn_row.append(InlineKeyboardButton(text="Вперед ▶️", callback_data=f"tlog_p:{page+1}"))
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        btn_row,
+        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+    ])
+
+    return text_out, kb
+
+
+@dp.callback_query(F.data == "menu:telelog")
+async def start_telelog_callback(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+
+    await state.set_state(TelelogSG.waiting_for_target)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Telelog — Глобальный пробив активности:</b>\n\n"
+        "Отправьте @username или ID пользователя для поиска сообщений во всех доступных чатах:",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(TelelogSG.waiting_for_target, F.text)
+async def process_telelog_input(message: types.Message, state: FSMContext):
+    target_raw = message.text.strip().replace(" ", "")
+    status_msg = await message.answer(f"Поиск аккаунта и сканирование чатов...")
+
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
+    if not parser_client:
+        await status_msg.edit_text(
+            "Для работы функции Telelog добавьте хотя бы 1 аккаунт через «Добавить аккаунт».",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+        )
+        return
+
+    try:
+        target_peer = int(target_raw) if target_raw.isdigit() else target_raw
+        target_entity = await parser_client.get_entity(target_peer)
+
+        target_id = target_entity.id
+        fn = getattr(target_entity, 'first_name', '') or ''
+        ln = getattr(target_entity, 'last_name', '') or ''
+        un = getattr(target_entity, 'username', '') or ''
+        target_disp = f"{fn} {ln}".strip() or (f"@{un}" if un else str(target_id))
+
+        await status_msg.edit_text(f"Сканирование истории сообщений для <b>{html.escape(target_disp)}</b>...", parse_mode="HTML")
+
+        dialogs = await parser_client.get_dialogs(limit=100)
+        groups = [d for d in dialogs if getattr(d, 'is_group', False) or getattr(d, 'is_channel', False)]
+
+        all_results = []
+        semaphore = asyncio.Semaphore(10)
+
+        async def scan_chat(dialogue):
+            chat_results = []
+            async with semaphore:
+                try:
+                    chat = dialogue.entity
+                    chat_title = getattr(dialogue, 'name', '') or getattr(chat, 'title', '') or 'Чат'
+
+                    async for msg in parser_client.iter_messages(chat, from_user=target_entity, limit=50):
+                        if not msg:
+                            continue
+                        msg_url = get_message_link(chat, msg.id)
+                        preview = get_msg_preview(msg)
+                        date_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else ""
+
+                        chat_results.append({
+                            "title": chat_title,
+                            "url": msg_url,
+                            "text": preview,
+                            "date": date_str,
+                            "ts": msg.date.timestamp() if msg.date else 0
+                        })
+                except Exception:
+                    pass
+            return chat_results
+
+        tasks = [scan_chat(d) for d in groups]
+        scan_data = await asyncio.gather(*tasks)
+
+        for res_list in scan_data:
+            all_results.extend(res_list)
+
+        all_results.sort(key=lambda x: x['ts'], reverse=True)
+
+        if not all_results:
+            await status_msg.edit_text(
+                f"Сообщений пользователя <b>{html.escape(target_disp)}</b> в доступных чатах не найдено.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+                parse_mode="HTML"
+            )
+            return
+
+        await state.update_data(telelog_results=all_results, telelog_target_disp=target_disp, telelog_page=0)
+
+        text_out, kb = render_telelog_page(all_results, 0, target_disp)
+        await status_msg.edit_text(text_out, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+
+    except Exception as e:
+        await status_msg.edit_text(
+            f"Не удалось пробить пользователя:\n<code>{html.escape(str(e))}</code>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML"
+        )
+    finally:
+        if should_disconnect and parser_client:
+            try:
+                await parser_client.disconnect()
+            except Exception:
+                pass
+
+
+@dp.callback_query(F.data.startswith("tlog_p:"))
+async def telelog_pagination_callback(callback: types.CallbackQuery, state: FSMContext):
+    page = int(callback.data.split(":")[1])
+    data = await state.get_data()
+    results = data.get("telelog_results", [])
+    target_disp = data.get("telelog_target_disp", "Пользователь")
+
+    if not results:
+        await callback.answer("Данные не найдены. Выполните поиск заново.", show_alert=True)
+        return
+
+    await state.update_data(telelog_page=page)
+    text_out, kb = render_telelog_page(results, page, target_disp)
+
+    try:
+        await callback.message.edit_text(text_out, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except Exception:
+        pass
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "tlog_noop")
+async def telelog_noop_callback(callback: types.CallbackQuery):
+    await callback.answer()
 
 
 # =========================================================
@@ -2927,3 +3160,4 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+```
