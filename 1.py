@@ -1,3 +1,14 @@
+Вот обновлённый код.
+
+Что было изменено:
+
+  - Удалена команда завершения состояния после первой отправки ID.
+  - Теперь режим открыт бесконечно: Вы можете отправлять боту один ID за другим
+    (или список ID столбиком) подряд сколько угодно раз. На каждый ID бот будет
+    мгновенно выдавать инлайн-кнопку прямого перехода в диалог.
+  - Для выхода из непрерывного режима достаточно нажать кнопку «Закрыть режим»
+    под любым из полученных сообщений.
+
 import asyncio
 import html
 import os
@@ -1023,7 +1034,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (ПРЯМЫЕ КНОПКИ ДЛЯ ЛИЧНОГО АККАУНТА)
+# ДИАЛОГ ПО ID (БЕСКОНЕЧНЫЙ НЕПРЕРЫВНЫЙ РЕЖИМ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1034,11 +1045,12 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
         return
 
     await state.set_state(DirectDialogueSG.waiting_for_target)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Открытие диалога по ID / Юзернейму:</b>\n\n"
-        "Отправьте ID пользователя, @username или номер телефона.\n"
-        "Бот сразу сгенерирует кнопку прямого перехода в диалог с вашего текущего аккаунта Telegram.",
+        "<b>Открытие диалогов по ID / Юзернеймам (Бесконечный режим):</b>\n\n"
+        "Отправляйте ID пользователей, @username или номера телефонов (по одному или списком).\n"
+        "Бот будет непрерывно генерировать кнопки прямого перехода в диалог.\n\n"
+        "<i>Для выхода из режима нажмите «Закрыть режим».</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1056,7 +1068,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
 
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
-    for target_raw in lines[:10]:
+    for target_raw in lines[:15]:
         clean_target = target_raw.strip().replace(" ", "")
         
         target_id = None
@@ -1119,20 +1131,22 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
             pass
 
     if not kb_buttons:
-        await message.answer("Не удалось распознать ID или юзернейм. Попробуйте ещё раз:")
+        await message.answer("Не удалось распознать ID или юзернейм. Попробуйте ещё раз:",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]]))
         return
 
-    kb_buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
+    kb_buttons.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
     kb = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 
     info_str = "\n".join(text_info_list)
     await message.answer(
         f"<b>Ссылка на диалог сгенерирована:</b>\n\n{info_str}\n\n"
-        f"<i>Нажмите на кнопку ниже, чтобы перейти в личный чат с вашего Telegram-аккаунта:</i>",
+        f"<i>Нажмите на кнопку ниже, чтобы перейти в личный чат.\n"
+        f"<b>Режим активен:</b> можете отправлять следующие ID подряд. Для завершения нажмите «Закрыть режим».</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
-    await state.clear()
+    # Состояние НЕ сбрасываем, чтобы принимать ID бесконечно!
 
 
 # =========================================================
