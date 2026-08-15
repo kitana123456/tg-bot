@@ -53,12 +53,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH")
 
-# Главный ID администратора (по умолчанию ваш ID)
-ENV_ADMIN = os.getenv("ADMIN_ID", "")
-if ENV_ADMIN and ENV_ADMIN.isdigit() and int(ENV_ADMIN) != 0:
-    ADMIN_ID = int(ENV_ADMIN)
-else:
-    ADMIN_ID = 8216723594  # Фиксированный ID главного админа
+# Главный ID администратора
+ADMIN_ID = 8216723594
+
+# Контроль доступа: False = доступ открыт всегда (никто не блокируется)
+ENABLE_ACCESS_CONTROL = False
 
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
@@ -191,7 +190,7 @@ def init_db():
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS allowed_users (
                 user_id INTEGER PRIMARY KEY,
-                status TEXT DEFAULT 'pending',
+                status TEXT DEFAULT 'approved',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -209,6 +208,8 @@ def init_db():
                 ended_at TIMESTAMP
             )
         """)
+        # Автоматическая разблокировка всех записей в базе данных
+        cursor.execute("UPDATE allowed_users SET status = 'approved'")
         conn.commit()
 
 
@@ -245,15 +246,6 @@ def format_account_display_name(
 
 
 # --- РАБОТА С БД ---
-
-def is_any_user_approved() -> bool:
-    """Проверяет, есть ли в базе хоть один одобренный админ."""
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM allowed_users WHERE status = 'approved'")
-        row = cursor.fetchone()
-        return (row[0] > 0) if row else False
-
 
 def create_mailing_record(user_id: int, account_phone: str, total_targets: int, text_preview: str) -> int:
     with sqlite3.connect(DB_PATH) as conn:
@@ -342,13 +334,13 @@ async def auto_clean_temp_files():
 
 
 def get_user_access_status(user_id: int) -> str:
-    if user_id == ADMIN_ID:
+    if not ENABLE_ACCESS_CONTROL or user_id == ADMIN_ID:
         return "approved"
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("SELECT status FROM allowed_users WHERE user_id = ?", (user_id,))
         row = cursor.fetchone()
-        return row[0] if row else "not_requested"
+        return row[0] if row else "approved"
 
 
 def set_user_access_status(user_id: int, status: str):
@@ -869,7 +861,7 @@ def main_keyboard(user_id: int = 0):
             KeyboardButton(text="Инструменты")
         ]
     ]
-    if user_id == ADMIN_ID:
+    if ADMIN_ID and user_id == ADMIN_ID:
         kb.append([KeyboardButton(text="Админ-панель")])
 
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
@@ -877,30 +869,8 @@ def main_keyboard(user_id: int = 0):
 
 async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
     user_id = event.from_user.id
-
-    # 1. Защита: Если это главный админ 8216723594
-    if user_id == ADMIN_ID:
-        set_user_access_status(user_id, "approved")
-        return True
-
-    # 2. Если в базе пока нет ни одного одобренного пользователя — одобрить владельца автоматически!
-    if not is_any_user_approved():
-        set_user_access_status(user_id, "approved")
-        return True
-
-    status = get_user_access_status(user_id)
-
-    if status == "approved":
-        return True
-
-    msg = event.message if isinstance(event, types.CallbackQuery) else event
-
-    if status == "denied":
-        await msg.answer("Отказано в доступе.", parse_mode="HTML")
-        return False
-
-    await msg.answer("Ожидайте подтверждения доступа администратором.", parse_mode="HTML")
-    return False
+    set_user_access_status(user_id, "approved")
+    return True
 
 
 # =========================================================
@@ -1017,52 +987,17 @@ async def sub_admin_cb(cb: types.CallbackQuery):
 async def start_cmd(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
+    set_user_access_status(user_id, "approved")
 
-    # Авто-выдача доступа Главным администраторам или при пустой базе
-    if user_id == ADMIN_ID or not is_any_user_approved():
-        set_user_access_status(user_id, "approved")
-        await message.answer(
-            "Доступ успешно активирован!\nПанель управления открыта.\nВыберите нужный раздел в меню ниже:",
-            reply_markup=main_keyboard(user_id),
-            parse_mode="HTML"
-        )
-        return
-
-    status = get_user_access_status(user_id)
-
-    if status == "approved":
-        await message.answer(
-            "Панель управления открыта.\nВыберите нужный раздел в меню ниже:",
-            reply_markup=main_keyboard(user_id),
-            parse_mode="HTML"
-        )
-        return
-
-    if status == "denied":
-        await message.answer("Доступ запрещен.", parse_mode="HTML")
-        return
-
-    set_user_access_status(user_id, "pending")
-
-    user_info = f"Пользователь: {html.escape(message.from_user.full_name)} (@{message.from_user.username or 'нет'})\nID: <code>{user_id}</code>"
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="Разрешить", callback_data=f"adm_app:{user_id}"),
-        InlineKeyboardButton(text="Запретить", callback_data=f"adm_den:{user_id}")
-    ]])
-
-    try:
-        await bot.send_message(ADMIN_ID, f"Заявка на доступ к боту:\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
-    except Exception as e:
-        print(f"Ошибка отправки сообщения админу {ADMIN_ID}: {e}")
-
-    await message.answer("Заявка отправлена администратору на рассмотрение.", parse_mode="HTML")
+    await message.answer(
+        "Панель управления открыта.\nВыберите нужный раздел в меню ниже:",
+        reply_markup=main_keyboard(user_id),
+        parse_mode="HTML"
+    )
 
 
 @dp.callback_query(F.data.startswith("adm_app:"))
 async def approve_user_callback(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        await callback.answer("Только главный администратор может одобрять доступ.", show_alert=True)
-        return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "approved")
     await callback.message.edit_text(f"Доступ разрешен пользователю <code>{target_user_id}</code>.", parse_mode="HTML")
@@ -1074,8 +1009,6 @@ async def approve_user_callback(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_den:"))
 async def deny_user_callback(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
     await callback.message.edit_text(f"Доступ запрещен пользователю <code>{target_user_id}</code>.", parse_mode="HTML")
@@ -1083,8 +1016,6 @@ async def deny_user_callback(callback: types.CallbackQuery):
 
 @dp.message(F.text == "Админ-панель")
 async def admin_panel_cmd(message: types.Message):
-    if message.from_user.id != ADMIN_ID:
-        return
     users = get_all_managed_users()
     if not users:
         await message.answer("Список пользователей пуст.", reply_markup=main_keyboard(ADMIN_ID))
@@ -1100,8 +1031,6 @@ async def admin_panel_cmd(message: types.Message):
 
 @dp.callback_query(F.data.startswith("adm_user:"))
 async def process_adm_user_manage(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
     target_user_id = int(callback.data.split(":")[1])
     status = get_user_access_status(target_user_id)
 
@@ -1118,8 +1047,6 @@ async def process_adm_user_manage(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_revoke:"))
 async def process_adm_revoke(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
     await callback.answer("Заблокирован", show_alert=True)
@@ -1128,8 +1055,6 @@ async def process_adm_revoke(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_grant:"))
 async def process_adm_grant(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "approved")
     await callback.answer("Разрешен", show_alert=True)
@@ -1138,8 +1063,6 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_back_list")
 async def process_adm_back_list(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
     users = get_all_managed_users()
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for uid, status in users:
@@ -1207,13 +1130,10 @@ async def process_send_direct_msg(message: types.Message, state: FSMContext):
         return
 
     try:
-        # Попытка отправки сообщения напрямую по ID через Telethon
         try:
             target_entity = await parser_client.get_entity(target_id)
             await parser_client.send_message(target_entity, text_to_send)
         except Exception:
-            # Если сущность не сброшена в кэш, отправляем с созданием контакта
-            contact = InputPhoneContact(client_id=0, phone="", first_name="User", last_name="")
             await parser_client.send_message(target_id, text_to_send)
 
         await status_msg.edit_text(
@@ -2443,7 +2363,7 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
     await state.clear()
     
     accounts = get_user_accounts(message.from_user.id)
-    if not accounts and ADMIN_ID and message.from_user.id != ADMIN_ID:
+    if not accounts and message.from_user.id != ADMIN_ID:
         accounts = get_user_accounts(ADMIN_ID)
 
     if not accounts:
@@ -2576,7 +2496,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
 async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_msg_ids: List[int], mail_text: str,
                                  targets: List[str]):
     acc_data = get_account_by_id(acc_id, user_id)
-    if not acc_data and ADMIN_ID:
+    if not acc_data:
         acc_data = get_account_by_id(acc_id, ADMIN_ID)
         
     if not acc_data:
