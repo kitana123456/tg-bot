@@ -1023,7 +1023,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (БЕСКОНЕЧНЫЙ НЕПРЕРЫВНЫЙ РЕЖИМ)
+# ДИАЛОГ ПО ID (БЕСКОНЕЧНЫЙ НЕПРЕРЫВНЫЙ РЕЖИМ ПЕРЕХОДОВ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1038,7 +1038,7 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
     await callback.message.answer(
         "<b>Открытие диалогов по ID / Юзернеймам (Бесконечный режим):</b>\n\n"
         "Отправляйте ID пользователей, @username или номера телефонов (по одному или списком).\n"
-        "Бот будет непрерывно генерировать кнопки прямого перехода в диалог.\n\n"
+        "Бот будет непрерывно генерировать гиперобъект ссылки прямого перехода.\n\n"
         "<i>Для выхода из режима нажмите «Закрыть режим».</i>",
         reply_markup=kb,
         parse_mode="HTML"
@@ -1052,8 +1052,8 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         await message.answer("Пожалуйста, отправьте ID или @username.")
         return
 
+    result_text_blocks = []
     kb_buttons = []
-    text_info_list = []
 
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
@@ -1063,7 +1063,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         target_id = None
         username = None
         phone = None
-        display_title = clean_target
+        display_name = clean_target
 
         if clean_target.isdigit() or (clean_target.startswith("-") and clean_target[1:].isdigit()):
             target_id = clean_target
@@ -1079,6 +1079,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
             elif re.match(r'^\d+$', clean_target):
                 target_id = clean_target
 
+        # Пробуем вытащить имя или юзернейм из базы/сессий, если известно
         if parser_client and (target_id or username or phone):
             try:
                 entity_arg = int(target_id) if target_id else (username or f"+{phone}")
@@ -1086,32 +1087,31 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
                 if ent:
                     if getattr(ent, 'id', None):
                         target_id = str(ent.id)
-                    if getattr(ent, 'username', None):
+                    if getattr(ent, 'username', None) and not username:
                         username = ent.username
                     fn = getattr(ent, 'first_name', '') or ''
                     ln = getattr(ent, 'last_name', '') or ''
                     full_n = f"{fn} {ln}".strip()
                     if full_n:
-                        display_title = f"{full_n} ({target_id or username})"
+                        display_name = full_n
             except Exception:
                 pass
 
-        if target_id:
-            link = f"tg://user?id={target_id}"
-            btn_text = f"Открыть диалог ({display_title})"
-            text_info_list.append(f"ID: <code>{target_id}</code>")
-        elif username:
+        if username:
             link = f"https://t.me/{username}"
-            btn_text = f"Открыть @{username}"
-            text_info_list.append(f"Юзернейм: @{username}")
+            text_block = f"• Пользователь <b>{html.escape(display_name)}</b> (@{username}):\n👉 <a href=\"{link}\"><b>НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА</b></a>"
+            kb_buttons.append([InlineKeyboardButton(text=f"Открыть @{username}", url=link)])
+        elif target_id:
+            link = f"tg://user?id={target_id}"
+            text_block = f"• Пользователь ID <code>{target_id}</code> ({html.escape(display_name)}):\n👉 <a href=\"{link}\"><b>НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА</b></a>"
         elif phone:
             link = f"https://t.me/+{phone}"
-            btn_text = f"Открыть +{phone}"
-            text_info_list.append(f"Телефон: +{phone}")
+            text_block = f"• Телефон +{phone}:\n👉 <a href=\"{link}\"><b>НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА</b></a>"
+            kb_buttons.append([InlineKeyboardButton(text=f"Открыть +{phone}", url=link)])
         else:
             continue
 
-        kb_buttons.append([InlineKeyboardButton(text=btn_text, url=link)])
+        result_text_blocks.append(text_block)
 
     if should_disconnect and parser_client:
         try:
@@ -1119,7 +1119,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         except Exception:
             pass
 
-    if not kb_buttons:
+    if not result_text_blocks:
         await message.answer("Не удалось распознать ID или юзернейм. Попробуйте ещё раз:",
                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]]))
         return
@@ -1127,15 +1127,15 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
     kb_buttons.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
     kb = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
 
-    info_str = "\n".join(text_info_list)
-    await message.answer(
-        f"<b>Ссылка на диалог сгенерирована:</b>\n\n{info_str}\n\n"
-        f"<i>Нажмите на кнопку ниже, чтобы перейти в личный чат.\n"
-        f"<b>Режим активен:</b> можете отправлять следующие ID подряд. Для завершения нажмите «Закрыть режим».</i>",
-        reply_markup=kb,
-        parse_mode="HTML"
+    out_msg = (
+        "<b>Ссылка для перехода в диалог готова:</b>\n\n"
+        + "\n\n".join(result_text_blocks)
+        + "\n\n<i>Нажмите на синюю ссылку «НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА» выше, чтобы перейти в диалог с вашего личного аккаунта Telegram.\n"
+        "<b>Режим активен:</b> отправляйте следующие ID подряд! Для выключения нажмите «Закрыть режим».</i>"
     )
-    # Состояние НЕ сбрасываем, чтобы принимать ID бесконечно!
+
+    await message.answer(out_msg, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    # Состояние не сбрасываем: режим активен бесконечно!
 
 
 # =========================================================
