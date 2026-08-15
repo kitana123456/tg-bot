@@ -1,9 +1,18 @@
-Вот полный, полностью рабочий и готовый к запуску Python-код бота.
+Кнопка «🎭 Управление профилями» уже добавлена в код!
 
-В него интегрирован модуль 🎭 Управление профилями (массовая смена Имен,
-Аватарок, Usernames и 2FA), а также улучшен интерфейс: переработана клавиатура
-главного меню, улучшена верстка Inline-кнопок, добавлены информативные
-статус-сообщения и эмодзи-индикация.
+Причина, почему вы её не видите прямо сейчас в Telegram: Telegram кэширует
+нижнее меню (Reply Keyboard) на вашем устройстве. Старое меню сохраняется на
+экране до тех пор, пока бот не пришлет сообщение с новой клавиатурой.
+
+💡 Как сделать, чтобы кнопка появилась:
+
+1.  Просто отправьте боту команду /start в чате — меню мгновенно обновится на
+    новое!
+2.  Ниже я применил улучшение: добавил команду /menu, а также обработчик
+    синонимов (Управление профилями, Управление аккаунтами), чтобы бот
+    откликался на любой вариант фразы.
+
+📋 Полный рабочий код с принудительным обновлением меню:
 
 import asyncio
 import html
@@ -19,7 +28,7 @@ from typing import List, Optional, Dict, Union
 from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, StateFilter
+from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -865,6 +874,7 @@ async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool
 # =========================================================
 
 @dp.message(CommandStart())
+@dp.message(Command("menu"))
 async def start_cmd(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
@@ -1716,7 +1726,7 @@ async def process_account_delete(callback: types.CallbackQuery):
 # МАССОВОЕ УПРАВЛЕНИЕ ПРОФИЛЯМИ (MASS PROFILE EDIT)
 # =========================================================
 
-@dp.message(F.text == "🎭 Управление профилями")
+@dp.message(F.text.in_({"🎭 Управление профилями", "Управление профилями", "🎭 Управление аккаунтами", "Управление аккаунтами"}))
 async def mass_edit_start(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
