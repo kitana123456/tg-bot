@@ -1,10 +1,10 @@
 import asyncio
 import html
+import json
 import os
 import re
 import random
 import sqlite3
-import math
 import aiohttp
 from datetime import datetime
 from typing import List, Optional, Dict, Union
@@ -19,12 +19,12 @@ from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, 
 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, SearchGlobalRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
 from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
-from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, InputMessagesFilterEmpty, InputPeerEmpty
+from telethon.tl.types import InputPhoneContact, InputFolderPeer, User
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -157,7 +157,7 @@ async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
 
 
 # =========================================================
-# БАЗА ДАННЫХ
+# БАЗА ДАННЫХ И МИГРАЦИИ
 # =========================================================
 
 def init_db():
@@ -194,9 +194,29 @@ def init_db():
                 failed_count INTEGER DEFAULT 0,
                 text_preview TEXT,
                 started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                ended_at TIMESTAMP
+                ended_at TIMESTAMP,
+                targets_json TEXT,
+                current_index INTEGER DEFAULT 0,
+                media_ids_json TEXT,
+                mail_text TEXT,
+                auto_rotate INTEGER DEFAULT 0
             )
         """)
+        
+        # Авто-миграция колонок если БД уже существовала
+        cursor.execute("PRAGMA table_info(mailings)")
+        columns = [column[1] for column in cursor.fetchall()]
+        if 'targets_json' not in columns:
+            cursor.execute("ALTER TABLE mailings ADD COLUMN targets_json TEXT")
+        if 'current_index' not in columns:
+            cursor.execute("ALTER TABLE mailings ADD COLUMN current_index INTEGER DEFAULT 0")
+        if 'media_ids_json' not in columns:
+            cursor.execute("ALTER TABLE mailings ADD COLUMN media_ids_json TEXT")
+        if 'mail_text' not in columns:
+            cursor.execute("ALTER TABLE mailings ADD COLUMN mail_text TEXT")
+        if 'auto_rotate' not in columns:
+            cursor.execute("ALTER TABLE mailings ADD COLUMN auto_rotate INTEGER DEFAULT 0")
+
         conn.commit()
 
 
@@ -234,25 +254,37 @@ def format_account_display_name(
 
 # --- РАБОТА С БД ---
 
-def create_mailing_record(user_id: int, account_phone: str, total_targets: int, text_preview: str) -> int:
+def create_mailing_record(user_id: int, account_phone: str, targets: List[str], mail_text: str, media_ids: List[int], auto_rotate: int = 0) -> int:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            INSERT INTO mailings (user_id, account_phone, status, total_targets, text_preview)
-            VALUES (?, ?, 'running', ?, ?)
-        """, (user_id, account_phone, total_targets, text_preview[:100]))
+            INSERT INTO mailings (
+                user_id, account_phone, status, total_targets, text_preview, 
+                targets_json, media_ids_json, mail_text, auto_rotate
+            ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
+        """, (
+            user_id, account_phone, len(targets), mail_text[:100],
+            json.dumps(targets), json.dumps(media_ids), mail_text, auto_rotate
+        ))
         conn.commit()
         return cursor.lastrowid
 
 
-def update_mailing_progress(mailing_id: int, success: int, failed: int, status: str = 'running'):
+def update_mailing_progress(mailing_id: int, success: int, failed: int, current_index: int, status: str = 'running', account_phone: Optional[str] = None):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("""
-            UPDATE mailings
-            SET success_count = ?, failed_count = ?, status = ?
-            WHERE id = ?
-        """, (success, failed, status, mailing_id))
+        if account_phone:
+            cursor.execute("""
+                UPDATE mailings
+                SET success_count = ?, failed_count = ?, current_index = ?, status = ?, account_phone = ?
+                WHERE id = ?
+            """, (success, failed, current_index, status, account_phone, mailing_id))
+        else:
+            cursor.execute("""
+                UPDATE mailings
+                SET success_count = ?, failed_count = ?, current_index = ?, status = ?
+                WHERE id = ?
+            """, (success, failed, current_index, status, mailing_id))
         conn.commit()
 
 
@@ -296,7 +328,7 @@ def get_mailing_by_id(mailing_id: int, user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT id, account_phone, status, total_targets, success_count, failed_count, text_preview, started_at, ended_at
+            SELECT id, account_phone, status, total_targets, success_count, failed_count, text_preview, started_at, ended_at, targets_json, current_index, media_ids_json, mail_text, auto_rotate
             FROM mailings WHERE id = ? AND user_id = ?
         """, (mailing_id, user_id))
         return cursor.fetchone()
@@ -491,6 +523,7 @@ class AddAccountSG(StatesGroup):
 
 class MailingSG(StatesGroup):
     selecting_account = State()
+    selecting_mode = State()
     waiting_for_media = State()
     waiting_for_text = State()
     waiting_for_targets = State()
@@ -511,10 +544,6 @@ class MassEditSG(StatesGroup):
 
 
 class DirectDialogueSG(StatesGroup):
-    waiting_for_target = State()
-
-
-class TelelogSG(StatesGroup):
     waiting_for_target = State()
 
 
@@ -860,8 +889,7 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
         ],
         [
-            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id"),
-            InlineKeyboardButton(text="Telelog", callback_data="menu:telelog")
+            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id")
         ]
     ]
     if user_id == ADMIN_ID:
@@ -898,7 +926,6 @@ async def start_cmd(message: types.Message, state: FSMContext):
     user_id = message.from_user.id
     status = get_user_access_status(user_id)
 
-    # Очищаем старую нижнюю клавиатуру
     rm_msg = await message.answer("...", reply_markup=types.ReplyKeyboardRemove())
     await rm_msg.delete()
 
@@ -1122,356 +1149,6 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
 
 
 # =========================================================
-# ТЕЛЕЛОГ (TELELOG) — МНОГОУРОВНЕВЫЙ ГЛУБОКИЙ СКАНИРОВАНИЕ
-# =========================================================
-
-def get_message_link(chat, msg_id: int) -> str:
-    username = getattr(chat, 'username', None)
-    if username:
-        return f"https://t.me/{username}/{msg_id}"
-    
-    chat_id = getattr(chat, 'id', None)
-    if chat_id:
-        str_id = str(chat_id)
-        if str_id.startswith("-100"):
-            real_id = str_id[4:]
-        elif str_id.startswith("-"):
-            real_id = str_id[1:]
-        else:
-            real_id = str_id
-        return f"https://t.me/c/{real_id}/{msg_id}"
-    
-    return "#"
-
-
-def get_msg_preview(msg, max_len: int = 30) -> str:
-    parts = []
-    if getattr(msg, 'photo', None):
-        parts.append("[Фото]")
-    elif getattr(msg, 'video', None):
-        parts.append("[Видео]")
-    elif getattr(msg, 'voice', None):
-        parts.append("[Голосовое]")
-    elif getattr(msg, 'audio', None):
-        parts.append("[Аудио]")
-    elif getattr(msg, 'document', None):
-        parts.append("[Файл]")
-    elif getattr(msg, 'sticker', None):
-        parts.append("[Стикер]")
-
-    raw_text = msg.text or msg.caption or ""
-    if raw_text:
-        clean_t = raw_text.replace("\n", " ").strip()
-        parts.append(clean_t)
-
-    full = " ".join(parts).strip() or "[Сообщение]"
-    if len(full) > max_len:
-        return full[:max_len] + "..."
-    return full
-
-
-def render_telelog_page(results: list, page: int, target_disp: str) -> tuple[str, InlineKeyboardMarkup]:
-    PER_PAGE = 10
-    total_items = len(results)
-    total_pages = max(1, math.ceil(total_items / PER_PAGE))
-    page = max(0, min(page, total_pages - 1))
-
-    start_idx = page * PER_PAGE
-    end_idx = start_idx + PER_PAGE
-    page_items = results[start_idx:end_idx]
-
-    lines = [f"<b>Telelog — История сообщений ({html.escape(target_disp)}):</b>"]
-    lines.append(f"Найдено сообщений: <b>{total_items}</b>\n")
-
-    for item in page_items:
-        title_esc = html.escape(item['title'])
-        text_esc = html.escape(item['text'])
-        date_esc = html.escape(item['date'])
-        url = item['url']
-
-        if url and url != "#":
-            link_part = f'<a href="{url}"><b>{title_esc}</b></a>'
-        else:
-            link_part = f'<b>{title_esc}</b>'
-
-        lines.append(f"{link_part} | {text_esc} | {date_esc}")
-
-    text_out = "\n".join(lines)
-
-    btn_row = []
-    if page > 0:
-        btn_row.append(InlineKeyboardButton(text="◀️ Назад", callback_data=f"tlog_p:{page-1}"))
-    
-    btn_row.append(InlineKeyboardButton(text=f"Стр {page+1}/{total_pages}", callback_data="tlog_noop"))
-
-    if page < total_pages - 1:
-        btn_row.append(InlineKeyboardButton(text="Вперед ▶️", callback_data=f"tlog_p:{page+1}"))
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        btn_row,
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
-    ])
-
-    return text_out, kb
-
-
-@dp.callback_query(F.data == "menu:telelog")
-async def start_telelog_callback(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    if not await check_access(callback):
-        return
-
-    await state.set_state(TelelogSG.waiting_for_target)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer(
-        "<b>Telelog — Глобальный пробив активности:</b>\n\n"
-        "Отправьте @username или ID пользователя для глубокого сканирования всех чатов:",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
-
-
-@dp.message(TelelogSG.waiting_for_target, F.text)
-async def process_telelog_input(message: types.Message, state: FSMContext):
-    target_raw = message.text.strip().replace(" ", "")
-    status_msg = await message.answer(f"Запуск глубокого поиска...")
-
-    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
-
-    if not parser_client:
-        await status_msg.edit_text(
-            "Для работы функции Telelog добавьте хотя бы 1 аккаунт через «Добавить аккаунт».",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-        )
-        return
-
-    try:
-        # 1. Попытка полной идентификации пользователя
-        target_entity = None
-        target_id = None
-        target_username = None
-        clean_input = target_raw.lstrip("@")
-
-        try:
-            if clean_input.isdigit():
-                target_entity = await parser_client.get_entity(int(clean_input))
-            else:
-                target_entity = await parser_client.get_entity(clean_input)
-        except Exception:
-            pass
-
-        if target_entity:
-            target_id = getattr(target_entity, 'id', None)
-            target_username = getattr(target_entity, 'username', None)
-            fn = getattr(target_entity, 'first_name', '') or ''
-            ln = getattr(target_entity, 'last_name', '') or ''
-            full_n = f"{fn} {ln}".strip()
-            target_disp = full_n or (f"@{target_username}" if target_username else str(target_id))
-        else:
-            if clean_input.isdigit():
-                target_id = int(clean_input)
-                target_disp = f"ID {target_id}"
-            else:
-                target_username = clean_input
-                target_disp = f"@{target_username}"
-
-        # 2. Извлечение ВСЕХ доступных аккаунту чатов и групп (без ограничения в 100!)
-        try:
-            dialogs = await parser_client.get_dialogs(limit=None)
-        except Exception:
-            dialogs = await parser_client.get_dialogs(limit=300)
-
-        chats_to_scan = [d for d in dialogs if getattr(d, 'is_group', False) or getattr(d, 'is_channel', False)]
-
-        if not chats_to_scan:
-            await status_msg.edit_text(
-                "Подключённый аккаунт не состоит ни в одной группе или супергруппе.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-                parse_mode="HTML"
-            )
-            return
-
-        found_messages = []
-        seen_keys = set()
-        total_chats = len(chats_to_scan)
-        scanned_count = 0
-        semaphore = asyncio.Semaphore(5)
-
-        async def scan_single_chat(dialogue):
-            nonlocal scanned_count
-            chat_results = []
-            chat = dialogue.entity
-            chat_id = getattr(chat, 'id', 0)
-            chat_title = getattr(dialogue, 'name', '') or getattr(chat, 'title', '') or 'Чат'
-
-            async with semaphore:
-                # Уровень 1: Поиск по известному Entity
-                if target_entity:
-                    try:
-                        async for msg in parser_client.iter_messages(chat, from_user=target_entity, limit=100):
-                            if not msg:
-                                continue
-                            key = (chat_id, msg.id)
-                            if key in seen_keys:
-                                continue
-                            seen_keys.add(key)
-
-                            msg_url = get_message_link(chat, msg.id)
-                            preview = get_msg_preview(msg)
-                            date_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else ""
-
-                            chat_results.append({
-                                "title": chat_title,
-                                "url": msg_url,
-                                "text": preview,
-                                "date": date_str,
-                                "ts": msg.date.timestamp() if msg.date else 0
-                            })
-                    except Exception:
-                        pass
-
-                # Уровень 2: Ручная сверка sender_id
-                if not chat_results and target_id:
-                    try:
-                        async for msg in parser_client.iter_messages(chat, limit=120):
-                            if not msg:
-                                continue
-                            s_id = getattr(msg, 'sender_id', None) or (msg.from_id.user_id if hasattr(msg, 'from_id') and hasattr(msg.from_id, 'user_id') else None)
-                            if s_id and s_id == target_id:
-                                key = (chat_id, msg.id)
-                                if key in seen_keys:
-                                    continue
-                                seen_keys.add(key)
-
-                                msg_url = get_message_link(chat, msg.id)
-                                preview = get_msg_preview(msg)
-                                date_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else ""
-
-                                chat_results.append({
-                                    "title": chat_title,
-                                    "url": msg_url,
-                                    "text": preview,
-                                    "date": date_str,
-                                    "ts": msg.date.timestamp() if msg.date else 0
-                                })
-                    except Exception:
-                        pass
-
-            scanned_count += 1
-            if scanned_count % 5 == 0 or scanned_count == total_chats:
-                try:
-                    await status_msg.edit_text(
-                        f"🔍 Идет глубокое сканирование всех чатов аккаунта...\n"
-                        f"Пользователь: <b>{html.escape(target_disp)}</b>\n"
-                        f"Проверено чатов: <b>{scanned_count}/{total_chats}</b> | Найдено сообщений: <b>{len(found_messages) + len(chat_results)}</b>",
-                        parse_mode="HTML"
-                    )
-                except Exception:
-                    pass
-
-            return chat_results
-
-        tasks = [scan_single_chat(d) for d in chats_to_scan]
-        results_nested = await asyncio.gather(*tasks)
-
-        for res_list in results_nested:
-            found_messages.extend(res_list)
-
-        # Уровень 3: Глобальный поиск по всей сети Telegram
-        if not found_messages and target_username:
-            try:
-                res = await parser_client(SearchGlobalRequest(
-                    q=target_username,
-                    filter=InputMessagesFilterEmpty(),
-                    min_date=0,
-                    max_date=0,
-                    offset_rate=0,
-                    offset_peer=InputPeerEmpty(),
-                    offset_id=0,
-                    limit=50
-                ))
-                if hasattr(res, 'messages'):
-                    for msg in res.messages:
-                        if not msg or not getattr(msg, 'id', None):
-                            continue
-                        chat_ent = None
-                        try:
-                            chat_ent = await parser_client.get_entity(msg.peer_id)
-                        except Exception:
-                            pass
-
-                        chat_title = getattr(chat_ent, 'title', 'Чат') if chat_ent else 'Чат'
-                        msg_url = get_message_link(chat_ent, msg.id) if chat_ent else '#'
-                        preview = get_msg_preview(msg)
-                        date_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else ""
-
-                        found_messages.append({
-                            "title": chat_title,
-                            "url": msg_url,
-                            "text": preview,
-                            "date": date_str,
-                            "ts": msg.date.timestamp() if msg.date else 0
-                        })
-            except Exception as e:
-                print(f"Ошибка глобального поиска: {e}")
-
-        found_messages.sort(key=lambda x: x['ts'], reverse=True)
-
-        if not found_messages:
-            await status_msg.edit_text(
-                f"Сообщений пользователя <b>{html.escape(target_disp)}</b> в доступных чатах не найдено.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-                parse_mode="HTML"
-            )
-            return
-
-        await state.update_data(telelog_results=found_messages, telelog_target_disp=target_disp, telelog_page=0)
-
-        text_out, kb = render_telelog_page(found_messages, 0, target_disp)
-        await status_msg.edit_text(text_out, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-
-    except Exception as e:
-        await status_msg.edit_text(
-            f"Произошла ошибка во время сканирования:\n<code>{html.escape(str(e))}</code>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-            parse_mode="HTML"
-        )
-    finally:
-        if should_disconnect and parser_client:
-            try:
-                await parser_client.disconnect()
-            except Exception:
-                pass
-
-
-@dp.callback_query(F.data.startswith("tlog_p:"))
-async def telelog_pagination_callback(callback: types.CallbackQuery, state: FSMContext):
-    page = int(callback.data.split(":")[1])
-    data = await state.get_data()
-    results = data.get("telelog_results", [])
-    target_disp = data.get("telelog_target_disp", "Пользователь")
-
-    if not results:
-        await callback.answer("Данные не найдены. Выполните поиск заново.", show_alert=True)
-        return
-
-    await state.update_data(telelog_page=page)
-    text_out, kb = render_telelog_page(results, page, target_disp)
-
-    try:
-        await callback.message.edit_text(text_out, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-    except Exception:
-        pass
-    await callback.answer()
-
-
-@dp.callback_query(F.data == "tlog_noop")
-async def telelog_noop_callback(callback: types.CallbackQuery):
-    await callback.answer()
-
-
-# =========================================================
 # СПИСОК И УДАЛЕНИЕ РАССЫЛОК
 # =========================================================
 
@@ -1492,7 +1169,9 @@ async def show_mailings_list_cmd(callback: types.CallbackQuery, state: FSMContex
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     for m_id, phone, status, total, success, failed, text_prev, _, _ in mailings:
         st_icon = "Работает" if status == 'running' else (
-            "Завершено" if status == 'completed' else ("Остановлено" if status == 'stopped' else "Ошибка"))
+            "Пауза / Блок" if 'paused' in status or 'block' in status else (
+                "Завершено" if status == 'completed' else ("Остановлено" if status == 'stopped' else "Ошибка")))
+        
         kb.inline_keyboard.append([
             InlineKeyboardButton(text=f"#{m_id} | {phone} | {success}/{total} [{st_icon}]",
                                  callback_data=f"mail_info:{m_id}")
@@ -1512,18 +1191,23 @@ async def show_mailing_detail_callback(callback: types.CallbackQuery):
         await callback.answer("Рассылка не найдена", show_alert=True)
         return
 
-    m_id, phone, status, total, success, failed, text_prev, start_time, ended_time = m_data
+    m_id, phone, status, total, success, failed, text_prev, start_time, ended_time, _, curr_idx, _, _, _ = m_data
     info_text = (
         f"<b>Рассылка #{m_id}</b>\n"
-        f"Аккаунт: <code>{html.escape(phone)}</code>\n"
+        f"Текущий аккаунт: <code>{html.escape(phone)}</code>\n"
         f"Статус: <b>{status}</b>\n"
-        f"Успешно: <b>{success}</b> | Ошибки: <b>{failed}</b> из <b>{total}</b>\n"
+        f"Прогресс: <b>{curr_idx} / {total}</b>\n"
+        f"Успешно: <b>{success}</b> | Ошибки: <b>{failed}</b>\n"
         f"Текст: <i>{html.escape(text_prev[:60])}...</i>"
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if status == 'running':
         kb.inline_keyboard.append([InlineKeyboardButton(text="Остановить", callback_data=f"stop_mail:{m_id}")])
+    elif 'paused' in status or 'block' in status or status == 'stopped':
+        kb.inline_keyboard.append([InlineKeyboardButton(text="🔄 Возобновить этим же аккаунтом", callback_data=f"resume_mail:same:{m_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="🔀 Возобновить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{m_id}")])
+
     kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить эту рассылку", callback_data=f"del_mail:{m_id}")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
     await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
@@ -1556,6 +1240,7 @@ async def stop_specific_mailing_callback(callback: types.CallbackQuery):
     if m_id in active_mailing_tasks:
         active_mailing_tasks[m_id] = False
         await callback.answer("Запрос на остановку отправлен", show_alert=True)
+    finish_mailing_record(m_id, 0, 0, 'stopped')
     await show_mailing_detail_callback(callback)
 
 
@@ -2469,7 +2154,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# РАССЫЛКА
+# РАССЫЛКА И АВТО-УПРАВЛЕНИЕ СПАМ-БЛОКАМИ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:mailing")
@@ -2507,6 +2192,33 @@ async def start_mailing_flow(callback: types.CallbackQuery, state: FSMContext):
 @dp.callback_query(MailingSG.selecting_account, F.data.startswith("mail_acc:"))
 async def select_account_for_mail(callback: types.CallbackQuery, state: FSMContext):
     acc_id = int(callback.data.split(":")[1])
+    acc_data = get_account_by_id(acc_id, callback.from_user.id)
+
+    if acc_data:
+        emoji, desc = await check_account_full_status(acc_data[2], acc_id=acc_id)
+        if emoji != "🟢":
+            await callback.answer(f"Внимание: Аккаунт имеет статус {desc}!", show_alert=True)
+
+    await state.update_data(acc_id=acc_id)
+    await state.set_state(MailingSG.selecting_mode)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Один аккаунт (Пауза при блоке)", callback_data="mail_mode:single")],
+        [InlineKeyboardButton(text="🛡️ Авто-Смена аккаунта при блоке", callback_data="mail_mode:rotate")]
+    ])
+    await callback.message.edit_text(
+        "<b>Выберите режим рассылки:</b>\n\n"
+        "• <b>Один аккаунт:</b> При получении спам-блока рассылка ставится на паузу, запускается ИИ-апелляция в SpamBot, и бот запрашивает дальнейшее действие.\n"
+        "• <b>🛡️ Авто-Смена:</b> При блоке аккаунт отправляется на снятие спам-блока, а рассылка автоматически продолжается с другого свободного аккаунта!",
+        reply_markup=kb, parse_mode="HTML"
+    )
+
+
+@dp.callback_query(MailingSG.selecting_mode, F.data.startswith("mail_mode:"))
+async def select_mailing_mode(callback: types.CallbackQuery, state: FSMContext):
+    mode = callback.data.split(":")[1]
+    auto_rotate = 1 if mode == "rotate" else 0
+    await state.update_data(auto_rotate=auto_rotate)
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Перейти к тексту", callback_data="mail_media_done")],
@@ -2519,7 +2231,7 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
         parse_mode="HTML"
     )
 
-    await state.update_data(acc_id=acc_id, media_msg_ids=[], prompt_msg_id=prompt_msg.message_id)
+    await state.update_data(media_msg_ids=[], prompt_msg_id=prompt_msg.message_id)
     await state.set_state(MailingSG.waiting_for_media)
 
 
@@ -2597,6 +2309,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     data = await state.get_data()
     media_msg_ids = data.get("media_msg_ids", [])
     mail_text = data.get("mail_text", "")
+    auto_rotate = data.get("auto_rotate", 0)
 
     await state.update_data(targets=targets)
     await state.set_state(MailingSG.confirm)
@@ -2606,8 +2319,10 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
         [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
     ])
 
+    mode_str = "🛡️ Авто-Смена аккаунта" if auto_rotate else "Один аккаунт"
     await message.answer(
         f"<b>Подтверждение рассылки:</b>\n"
+        f"Режим: <b>{mode_str}</b>\n"
         f"Получателей: <b>{len(targets)}</b>\n"
         f"Медиафайлов: <b>{len(media_msg_ids)}</b>\n"
         f"Длина текста: <b>{len(mail_text)}</b> символов",
@@ -2616,18 +2331,26 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     )
 
 
-async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_msg_ids: List[int], mail_text: str,
-                                 targets: List[str]):
+async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
+    m_data = get_mailing_by_id(mailing_id, user_id)
+    if not m_data:
+        return
+
+    _, _, status, total, success, failed, _, _, _, targets_json, current_index, media_ids_json, mail_text, auto_rotate = m_data
+    targets = json.loads(targets_json) if targets_json else []
+    media_msg_ids = json.loads(media_ids_json) if media_ids_json else []
+
     acc_data = get_account_by_id(acc_id, user_id)
     if not acc_data:
-        finish_mailing_record(mailing_id, 0, len(targets), 'error')
+        finish_mailing_record(mailing_id, success, failed, 'error')
         return
 
     _, phone, session_str, _, first_name, last_name, username = acc_data
     disp_name = format_account_display_name(phone, first_name, last_name, username)
 
     active_mailing_tasks[mailing_id] = True
-    
+    update_mailing_progress(mailing_id, success, failed, current_index, 'running', account_phone=phone)
+
     current_proxy = get_random_proxy()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=current_proxy, timeout=10, connection_retries=2)
 
@@ -2638,11 +2361,11 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         try:
             await client.connect()
         except Exception:
-            finish_mailing_record(mailing_id, 0, len(targets), 'error')
+            finish_mailing_record(mailing_id, success, failed, 'error')
             active_mailing_tasks.pop(mailing_id, None)
             return
 
-    success, failed = 0, 0
+    hit_spamblock = False
     was_cancelled = False
 
     try:
@@ -2650,28 +2373,23 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         if media_msg_ids:
             me = await client.get_me()
             bot_handle = get_bot_handle()
-            
             bot_peer = None
             if bot_handle:
                 try:
                     bot_peer = await client.get_entity(bot_handle)
                     await client.send_message(bot_peer, '/start')
-                    await asyncio.sleep(1.5)
-                except Exception as e:
-                    print(f"Ошибка обращения к боту: {e}")
+                    await asyncio.sleep(1.0)
+                except Exception:
+                    pass
 
             for msg_id in media_msg_ids:
                 try:
-                    await bot.copy_message(
-                        chat_id=me.id,
-                        from_chat_id=user_id,
-                        message_id=msg_id
-                    )
-                    await asyncio.sleep(0.4)
-                except Exception as e:
-                    print(f"Ошибка копирования сообщения {msg_id}: {e}")
+                    await bot.copy_message(chat_id=me.id, from_chat_id=user_id, message_id=msg_id)
+                    await asyncio.sleep(0.3)
+                except Exception:
+                    pass
 
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.0)
 
             forwarded_telethon_msgs = []
             if bot_peer:
@@ -2680,25 +2398,24 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                     for m in reversed(recent_msgs):
                         if m and m.media:
                             forwarded_telethon_msgs.append(m)
-                except Exception as e:
-                    print(f"Ошибка получения сообщений в Telethon: {e}")
+                except Exception:
+                    pass
 
             if forwarded_telethon_msgs:
                 try:
                     if len(forwarded_telethon_msgs) == 1:
-                        uploaded = await client.send_file('me', file=forwarded_telethon_msgs[0])
-                        saved_media_file = uploaded
+                        saved_media_file = await client.send_file('me', file=forwarded_telethon_msgs[0])
                     else:
-                        uploaded_album = await client.send_file('me', file=forwarded_telethon_msgs)
-                        saved_media_file = uploaded_album
-                except Exception as e:
-                    print(f"Ошибка компоновки альбома: {e}")
+                        saved_media_file = await client.send_file('me', file=forwarded_telethon_msgs)
+                except Exception:
+                    pass
 
-        for target in targets:
+        while current_index < len(targets):
             if not active_mailing_tasks.get(mailing_id, True):
                 was_cancelled = True
                 break
 
+            target = targets[current_index]
             personalized_text = apply_spintax(mail_text)
             target_entity = None
             contact_added = False
@@ -2715,8 +2432,8 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                         add_phone_privacy_exception=False
                     ))
                     contact_added = True
-                except Exception as e:
-                    print(f"Добавление в контакты {target}: {e}")
+                except Exception:
+                    pass
 
                 if saved_media_file:
                     await client.send_file(target_entity, file=saved_media_file, caption=personalized_text)
@@ -2737,47 +2454,114 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
                         pass
 
                 success += 1
+                current_index += 1
+                update_mailing_progress(mailing_id, success, failed, current_index, 'running')
 
             except FloodWaitError as e:
                 wait_time = e.seconds + 5
-                print(f"FloodWait на {wait_time} сек. Аккаунт сохранен, ожидаем...")
+                print(f"FloodWait на {wait_time} сек. Ожидание...")
                 await asyncio.sleep(wait_time)
                 continue
 
-            except PeerFloodError:
-                print(f"На аккаунте {phone} сработал спамблок. Остановка.")
-                failed += 1
-                break
-
-            except RPCError as e:
-                print(f"Ошибка Telethon RPC при отправке {target}: {e}")
-                failed += 1
+            except (PeerFloodError, RPCError) as e:
+                err_msg = str(e).upper()
+                if isinstance(e, PeerFloodError) or "PEER_FLOOD" in err_msg or "USER_BANNED_IN_CHANNEL" in err_msg:
+                    print(f"⚠️ Срабатывание СПАМ-БЛОКА на аккаунте {phone}!")
+                    hit_spamblock = True
+                    failed += 1
+                    break
+                else:
+                    failed += 1
+                    current_index += 1
 
             except Exception as e:
                 print(f"Ошибка отправки пользователю {target}: {e}")
                 failed += 1
+                current_index += 1
                 if contact_added and target_entity:
                     try:
                         await client(DeleteContactsRequest(id=[target_entity.id]))
                     except Exception:
                         pass
 
-            update_mailing_progress(mailing_id, success, failed, 'running')
-            await asyncio.sleep(random.uniform(15.0, 30.0))
+            update_mailing_progress(mailing_id, success, failed, current_index, 'running')
+            await asyncio.sleep(random.uniform(18.0, 35.0))
 
     finally:
         await client.disconnect()
         active_mailing_tasks.pop(mailing_id, None)
 
-    final_status = 'stopped' if was_cancelled else 'completed'
-    finish_mailing_record(mailing_id, success, failed, final_status)
+    if hit_spamblock:
+        update_mailing_progress(mailing_id, success, failed, current_index, 'paused_block')
+
+        # Запуск ИИ-диалога со SpamBot в фоновом режиме
+        spambot_status, spambot_text, captcha_url = await run_spambot_dialog_phase1(session_str)
+
+        # Авто-ротация аккаунтов если режим включен
+        if auto_rotate:
+            all_user_accs = get_user_accounts(user_id)
+            next_acc = None
+            for candidate in all_user_accs:
+                if candidate[0] != acc_id:
+                    cand_emoji, _ = await check_account_full_status(candidate[2], acc_id=candidate[0])
+                    if cand_emoji == "🟢":
+                        next_acc = candidate
+                        break
+
+            if next_acc:
+                try:
+                    await bot.send_message(
+                        user_id,
+                        f"⚠️ <b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b>\n"
+                        f"🤖 SpamBot запущена апелляция.\n"
+                        f"🛡️ <b>Режим Авто-Смены:</b> Переключаемся на {html.escape(next_acc[1])} и продолжаю рассылку!",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+
+                asyncio.create_task(run_background_mailing(mailing_id, user_id, next_acc[0]))
+                return
+
+        # Если авто-ротация отключена или нет свободных аккаунтов
+        kb = InlineKeyboardMarkup(inline_keyboard=[])
+        if spambot_status == 'needs_verification' and captcha_url:
+            kb.inline_keyboard.append([InlineKeyboardButton(text="🌐 Пройти капчу в браузере", url=captcha_url)])
+            kb.inline_keyboard.append([InlineKeyboardButton(text="✅ Капча пройдена (Возобновить)", callback_data=f"finish_appeal:{acc_id}")])
+
+        kb.inline_keyboard.append([InlineKeyboardButton(text="🔄 Продолжить ЭТИМ ЖЕ аккаунтом", callback_data=f"resume_mail:same:{mailing_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="🔀 Продолжить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{mailing_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="🛑 Остановить рассылку", callback_data=f"stop_mail:{mailing_id}")])
+
+        try:
+            await bot.send_message(
+                user_id,
+                f"🚨 <b>РАССЫЛКА #{mailing_id} ОСТАНОВЛЕНА ИЗ-ЗА СПАМ-БЛОКА!</b>\n\n"
+                f"Аккаунт: <code>{html.escape(disp_name)}</code>\n"
+                f"Осталось адресатов: <b>{len(targets) - current_index}</b> из <b>{len(targets)}</b>\n\n"
+                f"🤖 <b>Ответ ИИ SpamBot:</b>\n<i>{spambot_text}</i>\n\n"
+                f"Выберите действие:",
+                reply_markup=kb,
+                parse_mode="HTML"
+            )
+        except Exception:
+            pass
+        return
+
+    if was_cancelled:
+        finish_mailing_record(mailing_id, success, failed, 'stopped')
+        return
+
+    finish_mailing_record(mailing_id, success, failed, 'completed')
     if success > 0:
         update_account_last_mailed(acc_id)
 
     try:
         await bot.send_message(
             user_id,
-            f"<b>Рассылка #{mailing_id} завершена!</b>\nАккаунт: <code>{html.escape(disp_name)}</code>\nУспешно: <b>{success}</b> | Ошибки: <b>{failed}</b>",
+            f"🎉 <b>Рассылка #{mailing_id} полностью завершена!</b>\n"
+            f"Успешно отправлено: <b>{success}</b>\n"
+            f"Ошибки: <b>{failed}</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
@@ -2789,18 +2573,19 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
 async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     user_id = callback.from_user.id
-    mailing_id = create_mailing_record(user_id, str(data["acc_id"]), len(data["targets"]), data["mail_text"])
+    acc_id = data["acc_id"]
+    acc_data = get_account_by_id(acc_id, user_id)
 
-    asyncio.create_task(
-        run_background_mailing(
-            mailing_id=mailing_id,
-            user_id=user_id,
-            acc_id=data["acc_id"],
-            media_msg_ids=data.get("media_msg_ids", []),
-            mail_text=data["mail_text"],
-            targets=data["targets"]
-        )
+    mailing_id = create_mailing_record(
+        user_id=user_id,
+        account_phone=acc_data[1] if acc_data else str(acc_id),
+        targets=data["targets"],
+        mail_text=data["mail_text"],
+        media_ids=data.get("media_msg_ids", []),
+        auto_rotate=data.get("auto_rotate", 0)
     )
+
+    asyncio.create_task(run_background_mailing(mailing_id, user_id, acc_id))
 
     await state.clear()
     await callback.message.edit_text(
@@ -2808,6 +2593,56 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
         parse_mode="HTML"
     )
+
+
+# --- ВОЗОБНОВЛЕНИЕ И СМЕНА АККАУНТА В РАССЫЛКЕ ---
+
+@dp.callback_query(F.data.startswith("resume_mail:"))
+async def process_resume_mailing(callback: types.CallbackQuery):
+    parts = callback.data.split(":")
+    action = parts[1]
+    m_id = int(parts[2])
+    user_id = callback.from_user.id
+
+    m_data = get_mailing_by_id(m_id, user_id)
+    if not m_data:
+        await callback.answer("Рассылка не найдена.", show_alert=True)
+        return
+
+    if action == "same":
+        acc_phone = m_data[1]
+        accounts = get_user_accounts(user_id)
+        target_acc = next((a for a in accounts if a[1] == acc_phone), None)
+
+        if not target_acc:
+            await callback.answer("Аккаунт не найден в базе.", show_alert=True)
+            return
+
+        emoji, desc = await check_account_full_status(target_acc[2], acc_id=target_acc[0])
+        if emoji != "🟢":
+            await callback.answer(f"Аккаунт всё ещё ограничен ({desc})!", show_alert=True)
+            return
+
+        asyncio.create_task(run_background_mailing(m_id, user_id, target_acc[0]))
+        await callback.message.edit_text(f"<b>Рассылка #{m_id} продолжена аккаунтом {acc_phone}!</b>", parse_mode="HTML")
+
+    elif action == "pick":
+        accounts = get_user_accounts(user_id)
+        kb = InlineKeyboardMarkup(inline_keyboard=[])
+
+        for acc in accounts:
+            acc_id, phone, session_str, _, first_name, last_name, username = acc
+            emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
+            disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
+            kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"resume_mail:switch:{m_id}:{acc_id}")])
+
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
+        await callback.message.edit_text("<b>Выберите новый аккаунт для продолжения рассылки:</b>", reply_markup=kb, parse_mode="HTML")
+
+    elif action == "switch":
+        new_acc_id = int(parts[3])
+        asyncio.create_task(run_background_mailing(m_id, user_id, new_acc_id))
+        await callback.message.edit_text(f"<b>Рассылка #{m_id} продолжена с нового аккаунта!</b>", parse_mode="HTML")
 
 
 # =========================================================
