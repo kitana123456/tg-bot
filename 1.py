@@ -509,6 +509,12 @@ class MassEditSG(StatesGroup):
     waiting_for_2fa = State()
 
 
+class DirectDialogueSG(StatesGroup):
+    selecting_account = State()
+    waiting_for_target = State()
+    in_dialogue = State()
+
+
 # =========================================================
 # ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
 # =========================================================
@@ -829,32 +835,35 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
 
 
 # =========================================================
-# КЛАВИАТУРЫ И АВТОРИЗАЦИЯ
+# ГЛАВНАЯ ИНЛАЙН-ПАНЕЛЬ
 # =========================================================
 
-def main_keyboard(user_id: int = 0):
+def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
     kb = [
         [
-            types.KeyboardButton(text="Собрать комментарии"),
-            types.KeyboardButton(text="Поиск по номерам")
+            InlineKeyboardButton(text="Собрать комментарии", callback_data="menu:comments"),
+            InlineKeyboardButton(text="Поиск по номерам", callback_data="menu:phones")
         ],
         [
-            types.KeyboardButton(text="Рассылка"),
-            types.KeyboardButton(text="Список рассылок")
+            InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing"),
+            InlineKeyboardButton(text="Список рассылок", callback_data="menu:mailings_list")
         ],
         [
-            types.KeyboardButton(text="Мои аккаунты"),
-            types.KeyboardButton(text="Управление профилями")
+            InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts"),
+            InlineKeyboardButton(text="Управление профилями", callback_data="menu:profiles")
         ],
         [
-            types.KeyboardButton(text="Чекер аккаунтов"),
-            types.KeyboardButton(text="Добавить аккаунт")
+            InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker"),
+            InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
+        ],
+        [
+            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id")
         ]
     ]
     if user_id == ADMIN_ID:
-        kb.append([types.KeyboardButton(text="Админ-панель")])
+        kb.append([InlineKeyboardButton(text="Админ-панель", callback_data="menu:admin")])
 
-    return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
@@ -875,7 +884,7 @@ async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool
 
 
 # =========================================================
-# START И АДМИН-ПАНЕЛЬ
+# START И ОБРАБОТКА МЕНЮ
 # =========================================================
 
 @dp.message(CommandStart())
@@ -887,8 +896,9 @@ async def start_cmd(message: types.Message, state: FSMContext):
 
     if status == "approved":
         await message.answer(
-            "<b>Панель управления открыта:</b>\nВыберите нужный раздел в меню ниже:",
-            reply_markup=main_keyboard(user_id),
+            "<b>Главная панель управления:</b>\n\n"
+            "<i>Вы можете закрепить это сообщение в чате для удобного доступа.</i>",
+            reply_markup=main_inline_keyboard(user_id),
             parse_mode="HTML"
         )
         return
@@ -909,6 +919,23 @@ async def start_cmd(message: types.Message, state: FSMContext):
     await message.answer("<b>Заявка отправлена администратору.</b>", parse_mode="HTML")
 
 
+@dp.callback_query(F.data == "menu:main")
+async def back_to_main_panel_callback(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not await check_access(callback):
+        return
+    await callback.message.edit_text(
+        "<b>Главная панель управления:</b>\n\n"
+        "<i>Вы можете закрепить это сообщение в чате для удобного доступа.</i>",
+        reply_markup=main_inline_keyboard(callback.from_user.id),
+        parse_mode="HTML"
+    )
+
+
+# =========================================================
+# АДМИН-ПАНЕЛЬ
+# =========================================================
+
 @dp.callback_query(F.data.startswith("adm_app:"))
 async def approve_user_callback(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
@@ -917,7 +944,7 @@ async def approve_user_callback(callback: types.CallbackQuery):
     set_user_access_status(target_user_id, "approved")
     await callback.message.edit_text(f"Доступ разрешен <code>{target_user_id}</code>", parse_mode="HTML")
     try:
-        await bot.send_message(target_user_id, "<b>Доступ разрешен!</b>", reply_markup=main_keyboard(target_user_id),
+        await bot.send_message(target_user_id, "<b>Доступ разрешен!</b>", reply_markup=main_inline_keyboard(target_user_id),
                                parse_mode="HTML")
     except Exception:
         pass
@@ -932,14 +959,17 @@ async def deny_user_callback(callback: types.CallbackQuery):
     await callback.message.edit_text(f"Доступ запрещен <code>{target_user_id}</code>", parse_mode="HTML")
 
 
-@dp.message(F.text.in_({"Админ-панель", "👑 Админ-панель"}))
-async def admin_panel_cmd(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:admin")
+async def admin_panel_callback(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if message.from_user.id != ADMIN_ID:
+    if callback.from_user.id != ADMIN_ID:
         return
     users = get_all_managed_users()
     if not users:
-        await message.answer("Список пользователей пуст.", reply_markup=main_keyboard(ADMIN_ID))
+        await callback.message.edit_text(
+            "Список пользователей пуст.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         return
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
@@ -948,7 +978,8 @@ async def admin_panel_cmd(message: types.Message, state: FSMContext):
         kb.inline_keyboard.append(
             [InlineKeyboardButton(text=f"ID {uid} ({label})", callback_data=f"adm_user:{uid}")])
 
-    await message.answer("<b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
+    await callback.message.edit_text("<b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_user:"))
@@ -966,7 +997,7 @@ async def process_adm_user_manage(callback: types.CallbackQuery):
         kb.inline_keyboard.append(
             [InlineKeyboardButton(text="Выдать доступ", callback_data=f"adm_grant:{target_user_id}")])
 
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="adm_back_list")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="menu:admin")])
     await callback.message.edit_text(f"Пользователь: <code>{target_user_id}</code>\nСтатус: <b>{status}</b>",
                                      reply_markup=kb, parse_mode="HTML")
 
@@ -991,31 +1022,243 @@ async def process_adm_grant(callback: types.CallbackQuery):
     await process_adm_user_manage(callback)
 
 
-@dp.callback_query(F.data == "adm_back_list")
-async def process_adm_back_list(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
+# =========================================================
+# ДИАЛОГ ПО ID
+# =========================================================
+
+@dp.callback_query(F.data == "menu:dialogue_by_id")
+async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    if not await check_access(callback):
         return
-    users = get_all_managed_users()
-    kb = InlineKeyboardMarkup(inline_keyboard=[])
-    for uid, status in users:
-        label = "Разрешен" if status == "approved" else ("Заблокирован" if status == "denied" else "Ожидает")
-        kb.inline_keyboard.append(
-            [InlineKeyboardButton(text=f"ID {uid} ({label})", callback_data=f"adm_user:{uid}")])
-    await callback.message.edit_text("<b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
+
+    accounts = get_user_accounts(callback.from_user.id)
+    if not accounts:
+        await callback.message.edit_text(
+            "У вас нет привязанных аккаунтов. Добавьте хотя бы 1 аккаунт.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
+        return
+
+    await state.set_state(DirectDialogueSG.selecting_account)
+
+    async def get_acc_btn(acc):
+        acc_id, phone, session_str, _, first_name, last_name, username = acc
+        emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
+        disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
+        return [InlineKeyboardButton(text=disp_name, callback_data=f"dial_acc:{acc_id}")]
+
+    buttons = await asyncio.gather(*[get_acc_btn(acc) for acc in accounts])
+    buttons.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
+
+    kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
+    await callback.message.edit_text("<b>Выберите аккаунт для вести диалог:</b>", reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(DirectDialogueSG.selecting_account, F.data.startswith("dial_acc:"))
+async def process_select_dialogue_account(callback: types.CallbackQuery, state: FSMContext):
+    acc_id = int(callback.data.split(":")[1])
+    await state.update_data(dial_acc_id=acc_id)
+    await state.set_state(DirectDialogueSG.waiting_for_target)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+    await callback.message.edit_text(
+        "<b>Введите ID пользователя или @username:</b>\n"
+        "Пример: <code>123456789</code> или <code>@username</code>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(DirectDialogueSG.waiting_for_target, F.text)
+async def process_dialogue_target_input(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    acc_id = data.get("dial_acc_id")
+    target_raw = message.text.strip()
+
+    acc_data = get_account_by_id(acc_id, message.from_user.id)
+    if not acc_data:
+        await message.answer("Аккаунт не найден.")
+        await state.clear()
+        return
+
+    status_msg = await message.answer("Поиск пользователя...")
+    _, phone, session_str, _, _, _, _ = acc_data
+
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await status_msg.edit_text("Сессия аккаунта недействительна.")
+            await state.clear()
+            return
+
+        target_peer = int(target_raw) if target_raw.isdigit() else target_raw
+        entity = await client.get_entity(target_peer)
+
+        target_id = entity.id
+        target_fn = getattr(entity, 'first_name', '') or ''
+        target_ln = getattr(entity, 'last_name', '') or ''
+        target_un = getattr(entity, 'username', '') or ''
+        full_name = f"{target_fn} {target_ln}".strip() or "Пользователь"
+
+        await state.update_data(
+            dial_acc_id=acc_id,
+            dial_target_id=target_id,
+            dial_target_name=full_name,
+            dial_target_username=target_un
+        )
+        await state.set_state(DirectDialogueSG.in_dialogue)
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Проверить ответы / Сообщения", callback_data="dial_check_replies")],
+            [InlineKeyboardButton(text="Завершить диалог", callback_data="dial_exit")]
+        ])
+
+        await status_msg.edit_text(
+            f"<b>Диалог открыт!</b>\n\n"
+            f"Пользователь: <b>{html.escape(full_name)}</b>\n"
+            f"Юзернейм: @{html.escape(target_un or 'нет')}\n"
+            f"ID: <code>{target_id}</code>\n\n"
+            f"Все сообщения (текст, фото, видео, голосовые), которые вы сейчас отправите в этот чат, будут пересланы этому пользователю.\n\n"
+            f"<i>Для выхода нажмите «Завершить диалог».</i>",
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        await status_msg.edit_text(
+            f"Не удалось найти пользователя: {html.escape(str(e))}\n\nПопробуйте ввести другой ID или @username:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
+            parse_mode="HTML"
+        )
+    finally:
+        await client.disconnect()
+
+
+@dp.callback_query(F.data == "dial_check_replies")
+async def check_dialogue_replies_callback(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    acc_id = data.get("dial_acc_id")
+    target_id = data.get("dial_target_id")
+
+    if not acc_id or not target_id:
+        await callback.answer("Диалог не найден", show_alert=True)
+        return
+
+    acc_data = get_account_by_id(acc_id, callback.from_user.id)
+    if not acc_data:
+        await callback.answer("Аккаунт не найден", show_alert=True)
+        return
+
+    client = TelegramClient(StringSession(acc_data[2]), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+    try:
+        await client.connect()
+        msgs = await client.get_messages(target_id, limit=5)
+        
+        if not msgs:
+            await callback.answer("Сообщений пока нет", show_alert=True)
+            return
+
+        lines = []
+        for m in reversed(msgs):
+            if not m or not m.text:
+                continue
+            sender = "Вы" if m.out else "Собеседник"
+            lines.append(f"<b>[{sender}]</b>: {html.escape(m.text)}")
+
+        text_out = "<b>Последние сообщения:</b>\n\n" + "\n".join(lines) if lines else "Сообщений с текстом пока нет."
+        
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Обновить сообщения", callback_data="dial_check_replies")],
+            [InlineKeyboardButton(text="Завершить диалог", callback_data="dial_exit")]
+        ])
+
+        await callback.message.edit_text(text_out, reply_markup=kb, parse_mode="HTML")
+    except Exception as e:
+        await callback.answer(f"Ошибка: {str(e)}", show_alert=True)
+    finally:
+        await client.disconnect()
+
+
+@dp.callback_query(F.data == "dial_exit")
+async def exit_dialogue_callback(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text(
+        "<b>Диалог завершен.</b>\nГлавная панель управления:",
+        reply_markup=main_inline_keyboard(callback.from_user.id),
+        parse_mode="HTML"
+    )
+
+
+@dp.message(DirectDialogueSG.in_dialogue)
+async def process_direct_dialogue_message(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    acc_id = data.get("dial_acc_id")
+    target_id = data.get("dial_target_id")
+
+    if not acc_id or not target_id:
+        await message.answer("Ошибка диалога. Завершите диалог и начните заново.")
+        return
+
+    acc_data = get_account_by_id(acc_id, message.from_user.id)
+    if not acc_data:
+        await message.answer("Аккаунт не найден.")
+        await state.clear()
+        return
+
+    status_msg = await message.answer("Отправка сообщения...")
+    client = TelegramClient(StringSession(acc_data[2]), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+
+    try:
+        await client.connect()
+        
+        if message.text:
+            await client.send_message(target_id, message.text)
+        elif message.photo or message.video or message.document or message.voice or message.animation:
+            media_obj = message.photo[-1] if message.photo else (message.video or message.document or message.voice or message.animation)
+            file_path = os.path.join(TEMP_PHOTOS_DIR, f"dial_{message.message_id}")
+            await bot.download(media_obj, destination=file_path)
+            
+            await client.send_file(target_id, file=file_path, caption=message.caption or "")
+            if os.path.exists(file_path):
+                os.remove(file_path)
+
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Проверить ответы", callback_data="dial_check_replies")],
+            [InlineKeyboardButton(text="Завершить диалог", callback_data="dial_exit")]
+        ])
+
+        await status_msg.edit_text(
+            f"Сообщение отправлено пользователю <code>{target_id}</code>.\n\n"
+            f"Вы можете продолжать писать сообщения в этот чат или проверить ответы.",
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        await status_msg.edit_text(
+            f"Ошибка при отправке: <code>{html.escape(str(e))}</code>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Завершить диалог", callback_data="dial_exit")]]),
+            parse_mode="HTML"
+        )
+    finally:
+        await client.disconnect()
 
 
 # =========================================================
 # СПИСОК И УДАЛЕНИЕ РАССЫЛОК
 # =========================================================
 
-@dp.message(F.text.in_({"Список рассылок", "📋 Список рассылок"}))
-async def show_mailings_list_cmd(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:mailings_list")
+async def show_mailings_list_cmd(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
-    mailings = get_user_mailings(message.from_user.id)
+    mailings = get_user_mailings(callback.from_user.id)
     if not mailings:
-        await message.answer("Рассылок пока нет.", reply_markup=main_keyboard(message.from_user.id))
+        await callback.message.edit_text(
+            "Рассылок пока нет.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         return
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
@@ -1028,8 +1271,9 @@ async def show_mailings_list_cmd(message: types.Message, state: FSMContext):
         ])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="Очистить историю", callback_data="clear_all_mailings")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
 
-    await message.answer("<b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
+    await callback.message.edit_text("<b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("mail_info:"))
@@ -1053,7 +1297,7 @@ async def show_mailing_detail_callback(callback: types.CallbackQuery):
     if status == 'running':
         kb.inline_keyboard.append([InlineKeyboardButton(text="Остановить", callback_data=f"stop_mail:{m_id}")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить эту рассылку", callback_data=f"del_mail:{m_id}")])
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="mail_list_back")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="menu:mailings_list")])
     await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
 
 
@@ -1062,14 +1306,17 @@ async def delete_single_mailing_callback(callback: types.CallbackQuery):
     m_id = int(callback.data.split(":")[1])
     delete_mailing_record(m_id, callback.from_user.id)
     await callback.answer("Рассылка удалена", show_alert=True)
-    await mail_list_back_callback(callback)
+    await show_mailings_list_cmd(callback, state=None)
 
 
 @dp.callback_query(F.data == "clear_all_mailings")
 async def clear_all_mailings_callback(callback: types.CallbackQuery):
     clear_user_mailings(callback.from_user.id)
     await callback.answer("Вся история рассылок очищена", show_alert=True)
-    await callback.message.edit_text("История рассылок очищена.", reply_markup=None)
+    await callback.message.edit_text(
+        "История рассылок очищена.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+    )
 
 
 @dp.callback_query(F.data.startswith("stop_mail:"))
@@ -1081,48 +1328,32 @@ async def stop_specific_mailing_callback(callback: types.CallbackQuery):
     await show_mailing_detail_callback(callback)
 
 
-@dp.callback_query(F.data == "mail_list_back")
-async def mail_list_back_callback(callback: types.CallbackQuery):
-    mailings = get_user_mailings(callback.from_user.id)
-    if not mailings:
-        await callback.message.edit_text("Рассылок пока нет.")
-        return
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[])
-    for m_id, phone, status, total, success, failed, text_prev, _, _ in mailings:
-        st_icon = "Работает" if status == 'running' else (
-            "Завершено" if status == 'completed' else ("Остановлено" if status == 'stopped' else "Ошибка"))
-        kb.inline_keyboard.append([
-            InlineKeyboardButton(text=f"#{m_id} | {phone} | {success}/{total} [{st_icon}]",
-                                 callback_data=f"mail_info:{m_id}")
-        ])
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Очистить историю", callback_data="clear_all_mailings")])
-    await callback.message.edit_text("<b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
-
-
 # =========================================================
 # ЧЕКЕР АККАУНТОВ
 # =========================================================
 
-@dp.message(F.text.in_({"Чекер аккаунтов", "🔍 Чекер аккаунтов"}))
-async def run_account_checker(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:checker")
+async def run_account_checker(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
 
-    accounts = get_user_accounts(message.from_user.id)
+    accounts = get_user_accounts(callback.from_user.id)
     if not accounts:
-        await message.answer("Нет аккаунтов для проверки.")
+        await callback.message.edit_text(
+            "Нет аккаунтов для проверки.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         return
 
-    status_msg = await message.answer(f"Проверка {len(accounts)} аккаунтов...")
+    await callback.message.edit_text(f"Проверка {len(accounts)} аккаунтов...")
     semaphore = asyncio.Semaphore(5)
 
     async def check_task(acc):
         acc_id, phone, session_str, last_mailed, first_name, last_name, username = acc
         async with semaphore:
             emoji, desc = await check_account_full_status(session_str, acc_id=acc_id)
-            refreshed = get_account_by_id(acc_id, message.from_user.id) or acc
+            refreshed = get_account_by_id(acc_id, callback.from_user.id) or acc
             return acc_id, phone, emoji, desc, refreshed[4], refreshed[5], refreshed[6]
 
     results = await asyncio.gather(*[check_task(acc) for acc in accounts])
@@ -1144,9 +1375,11 @@ async def run_account_checker(message: types.Message, state: FSMContext):
     if has_red:
         kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить невалид 🔴", callback_data="clean_dead_accs")])
 
-    await status_msg.edit_text(
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
+
+    await callback.message.edit_text(
         "<b>Результаты проверки:</b>\n\n" + "\n".join(report_lines),
-        reply_markup=kb if (has_red or has_yellow) else None,
+        reply_markup=kb,
         parse_mode="HTML"
     )
 
@@ -1186,10 +1419,13 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
             report_lines.append(f"<code>{html.escape(disp)}</code>: {text}")
 
     if not report_lines:
-        await callback.message.edit_text("Аккаунты со спам-блоком не найдены.")
+        await callback.message.edit_text(
+            "Аккаунты со спам-блоком не найдены.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         return
 
-    kb.inline_keyboard.append([InlineKeyboardButton(text="К аккаунтам", callback_data="acc_list")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
 
     await callback.message.edit_text(
         "<b>Результаты запуска ИИ-апелляций:</b>\n\n" + "\n\n".join(report_lines),
@@ -1211,26 +1447,34 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
             delete_account_from_db(acc[0], callback.from_user.id)
             deleted += 1
 
-    await callback.message.edit_text(f"Удалено невалидных аккаунтов: <b>{deleted}</b>", parse_mode="HTML")
+    await callback.message.edit_text(
+        f"Удалено невалидных аккаунтов: <b>{deleted}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
+        parse_mode="HTML"
+    )
 
 
 # =========================================================
 # ДОБАВЛЕНИЕ АККАУНТА
 # =========================================================
 
-@dp.message(F.text.in_({"Добавить аккаунт", "➕ Добавить аккаунт"}))
-async def add_account_start(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:add_acc")
+async def add_account_start(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
 
-    count = count_user_accounts(message.from_user.id)
+    count = count_user_accounts(callback.from_user.id)
     if count >= MAX_ACCOUNTS_PER_USER:
-        await message.answer(f"Лимит в {MAX_ACCOUNTS_PER_USER} аккаунтов достигнут.")
+        await callback.message.edit_text(
+            f"Лимит в {MAX_ACCOUNTS_PER_USER} аккаунтов достигнут.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         return
 
     await state.set_state(AddAccountSG.waiting_for_phone)
-    await message.answer("<b>Введите номер телефона:</b>\nПример: <code>+380991234567</code>", parse_mode="HTML")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+    await callback.message.edit_text("<b>Введите номер телефона:</b>\nПример: <code>+380991234567</code>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.message(AddAccountSG.waiting_for_phone, F.text)
@@ -1308,7 +1552,7 @@ async def process_code(message: types.Message, state: FSMContext):
         await message.answer(
             f"<b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
             f"Автоматический диалог с ботом инициализирован.",
-            reply_markup=main_keyboard(message.from_user.id),
+            reply_markup=main_inline_keyboard(message.from_user.id),
             parse_mode="HTML"
         )
     except SessionPasswordNeededError:
@@ -1369,7 +1613,7 @@ async def process_2fa(message: types.Message, state: FSMContext):
         await message.answer(
             f"<b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
             f"Автоматический диалог с ботом инициализирован.",
-            reply_markup=main_keyboard(message.from_user.id),
+            reply_markup=main_inline_keyboard(message.from_user.id),
             parse_mode="HTML"
         )
     except Exception as e:
@@ -1383,12 +1627,12 @@ async def process_2fa(message: types.Message, state: FSMContext):
 # ПРОСМОТР И УПРАВЛЕНИЕ АККАУНТАМИ
 # =========================================================
 
-@dp.message(F.text.in_({"Мои аккаунты", "📱 Мои аккаунты"}))
-async def show_my_accounts_cmd(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:accounts")
+async def show_my_accounts_callback(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
-    await show_my_accounts(message)
+    await show_my_accounts(callback)
 
 
 async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
@@ -1402,10 +1646,11 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
 
     if not accounts:
         text = "У вас нет привязанных аккаунтов."
+        kb_empty = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
         if target_msg:
-            await target_msg.edit_text(text)
+            await target_msg.edit_text(text, reply_markup=kb_empty)
         else:
-            await event.answer(text, reply_markup=main_keyboard(user_id))
+            await event.answer(text, reply_markup=kb_empty)
         return
 
     if target_msg:
@@ -1421,6 +1666,7 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
         return [InlineKeyboardButton(text=disp_name, callback_data=f"acc_info:{acc_id}")]
 
     buttons = await asyncio.gather(*[get_acc_btn(acc) for acc in accounts])
+    buttons.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
     kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
 
     await target_msg.edit_text(f"<b>Мои аккаунты ({len(accounts)}/{MAX_ACCOUNTS_PER_USER}):</b>", reply_markup=kb,
@@ -1451,10 +1697,10 @@ async def process_account_info(callback: types.CallbackQuery):
     try:
         if not await client.is_user_authorized():
             await callback.message.edit_text(f"Неактивен <code>{html.escape(phone)}</code>",
-                                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                                                 InlineKeyboardButton(text="Удалить",
-                                                                      callback_data=f"acc_del:{acc_id}")
-                                             ]]), parse_mode="HTML")
+                                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                                                 [InlineKeyboardButton(text="Удалить", callback_data=f"acc_del:{acc_id}")],
+                                                 [InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]
+                                             ]), parse_mode="HTML")
             return
 
         me = await client.get_me()
@@ -1473,7 +1719,7 @@ async def process_account_info(callback: types.CallbackQuery):
             [InlineKeyboardButton(text="Получить код входа", callback_data=f"get_code:{acc_id}")],
             [InlineKeyboardButton(text="Снять спамблок", callback_data=f"acc_appeal:{acc_id}")],
             [InlineKeyboardButton(text="Удалить", callback_data=f"acc_del:{acc_id}")],
-            [InlineKeyboardButton(text="К списку", callback_data="acc_list")]
+            [InlineKeyboardButton(text="К списку аккаунтов", callback_data="menu:accounts")]
         ])
         await callback.message.edit_text(info_text, reply_markup=kb, parse_mode="HTML")
     except Exception as e:
@@ -1626,11 +1872,6 @@ async def process_finish_appeal(callback: types.CallbackQuery):
     await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
-@dp.callback_query(F.data == "acc_list")
-async def back_to_account_list(callback: types.CallbackQuery):
-    await show_my_accounts(callback)
-
-
 @dp.callback_query(F.data.startswith("acc_del:"))
 async def process_account_delete(callback: types.CallbackQuery):
     if not await check_access(callback):
@@ -1638,22 +1879,25 @@ async def process_account_delete(callback: types.CallbackQuery):
     acc_id = int(callback.data.split(":")[1])
     delete_account_from_db(acc_id, callback.from_user.id)
     await callback.answer("Удалено", show_alert=True)
-    await back_to_account_list(callback)
+    await show_my_accounts(callback)
 
 
 # =========================================================
 # МАССОВОЕ УПРАВЛЕНИЕ ПРОФИЛЯМИ (MASS PROFILE EDIT)
 # =========================================================
 
-@dp.message(F.text.in_({"Управление профилями", "🎭 Управление профилями", "Управление аккаунтами", "🎭 Управление аккаунтами"}))
-async def mass_edit_start(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:profiles")
+async def mass_edit_start(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
 
-    accounts = get_user_accounts(message.from_user.id)
+    accounts = get_user_accounts(callback.from_user.id)
     if not accounts:
-        await message.answer("У вас нет привязанных аккаунтов.", reply_markup=main_keyboard(message.from_user.id))
+        await callback.message.edit_text(
+            "У вас нет привязанных аккаунтов.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         return
 
     await state.set_state(MassEditSG.selecting_scope)
@@ -1667,9 +1911,9 @@ async def mass_edit_start(message: types.Message, state: FSMContext):
         disp_name = format_account_display_name(phone, first_name, last_name, username)
         kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"mass_scope:{acc_id}")])
 
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Отмена", callback_data="mass_action:cancel")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
 
-    await message.answer(
+    await callback.message.edit_text(
         "<b>Управление профилями:</b>\n\n"
         "Выберите, к каким аккаунтам вы хотите применить изменения:",
         reply_markup=kb,
@@ -1688,7 +1932,7 @@ async def process_mass_scope_choice(callback: types.CallbackQuery, state: FSMCon
         [InlineKeyboardButton(text="Сменить аватарку", callback_data="mass_action:avatars")],
         [InlineKeyboardButton(text="Установить Username", callback_data="mass_action:usernames")],
         [InlineKeyboardButton(text="Установить / Сменить 2FA", callback_data="mass_action:2fa")],
-        [InlineKeyboardButton(text="Отмена", callback_data="mass_action:cancel")]
+        [InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]
     ])
 
     scope_text = "Все аккаунты" if scope == "all" else "Выбранный аккаунт"
@@ -1704,11 +1948,6 @@ async def process_mass_scope_choice(callback: types.CallbackQuery, state: FSMCon
 async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMContext):
     action = callback.data.split(":")[1]
 
-    if action == "cancel":
-        await state.clear()
-        await callback.message.edit_text("Операция отменена.")
-        return
-
     if action == "names_bio":
         await state.set_state(MassEditSG.waiting_for_names_bio)
         await callback.message.edit_text(
@@ -1719,6 +1958,7 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
             "<b>Пример ввода:</b>\n"
             "<code>{Алексей|Дмитрий|Максим} | {Иванов|Петров|Смирнов} | {Менеджер|Специалист} по связи: @my_channel</code>\n\n"
             "<i>(Если фамилию или bio менять не нужно, оставьте место пустым, например: <code>{Иван|Сергей} || </code>)</i>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
             parse_mode="HTML"
         )
 
@@ -1727,7 +1967,7 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
         await state.set_state(MassEditSG.waiting_for_photos)
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Запустить смену аватарок", callback_data="start_mass_avatars")],
-            [InlineKeyboardButton(text="Отмена", callback_data="mass_action:cancel")]
+            [InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]
         ])
         await callback.message.edit_text(
             "<b>Отправьте фото для аватарок (от 1 до 20 шт):</b>\n"
@@ -1746,6 +1986,7 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
             "<b>Вариант 2 (Генерация):</b> Введите префикс с ключевым словом <code>{rand}</code>, например:\n"
             "<code>crypto_lead_{rand}</code> — создаст юзернейм вида <code>crypto_lead_x8f9a2</code>\n\n"
             "Введите данные:",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
             parse_mode="HTML"
         )
 
@@ -1755,6 +1996,7 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
             "<b>Установка 2FA Пароля:</b>\n\n"
             "Введите новый пароль (и через знак <code>|</code> подсказку, если нужно):\n"
             "Пример: <code>MySecurePassword123! | Мой пароль</code>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
             parse_mode="HTML"
         )
 
@@ -1808,6 +2050,7 @@ async def process_names_bio_input(message: types.Message, state: FSMContext):
         f"<b>Обновление профилей завершено!</b>\n\n"
         f"Успешно: <b>{success}</b>\n"
         f"Ошибки: <b>{failed}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
         parse_mode="HTML"
     )
     await state.clear()
@@ -1831,7 +2074,7 @@ async def collect_mass_avatars(message: types.Message, state: FSMContext):
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Запустить смену аватарок", callback_data="start_mass_avatars")],
-        [InlineKeyboardButton(text="Отмена", callback_data="mass_action:cancel")]
+        [InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]
     ])
 
     await message.answer(f"Загружено аватарок: <b>{len(photo_paths)}</b> шт.", reply_markup=kb, parse_mode="HTML")
@@ -1883,6 +2126,7 @@ async def run_mass_avatars_upload(callback: types.CallbackQuery, state: FSMConte
         f"<b>Смена аватарок завершена!</b>\n\n"
         f"Успешно: <b>{success}</b>\n"
         f"Ошибки: <b>{failed}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
         parse_mode="HTML"
     )
     await state.clear()
@@ -1940,6 +2184,7 @@ async def process_usernames_input(message: types.Message, state: FSMContext):
         f"<b>Установка юзернеймов завершена!</b>\n\n"
         f"Успешно: <b>{success}</b>\n"
         f"Ошибки / Занято: <b>{failed}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
         parse_mode="HTML"
     )
     await state.clear()
@@ -1984,6 +2229,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
         f"Пароль: <code>{html.escape(new_password)}</code>\n"
         f"Успешно: <b>{success}</b>\n"
         f"Ошибки: <b>{failed}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
         parse_mode="HTML"
     )
     await state.clear()
@@ -1993,31 +2239,35 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
 # РАССЫЛКА
 # =========================================================
 
-@dp.message(F.text.in_({"Рассылка", "📢 Рассылка"}))
-async def start_mailing_flow(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:mailing")
+async def start_mailing_flow(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
 
-    accounts = get_user_accounts(message.from_user.id)
+    accounts = get_user_accounts(callback.from_user.id)
     if not accounts:
-        await message.answer("В системе нет доступных аккаунтов для рассылки.")
+        await callback.message.edit_text(
+            "В системе нет доступных аккаунтов для рассылки.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         return
 
-    status_msg = await message.answer("Загрузка аккаунтов...")
+    await callback.message.edit_text("Загрузка аккаунтов...")
 
     async def get_btn(acc):
         acc_id, phone, session_str, last_mailed, first_name, last_name, username = acc
         emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
-        refreshed = get_account_by_id(acc_id, message.from_user.id) or acc
+        refreshed = get_account_by_id(acc_id, callback.from_user.id) or acc
         disp_name = format_account_display_name(phone, refreshed[4], refreshed[5], refreshed[6], emoji=emoji)
         return [InlineKeyboardButton(text=disp_name, callback_data=f"mail_acc:{acc_id}")]
 
     buttons = await asyncio.gather(*[get_btn(acc) for acc in accounts])
+    buttons.append([InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")])
     kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
 
     await state.set_state(MailingSG.selecting_account)
-    await status_msg.edit_text("<b>Выберите аккаунт для рассылки:</b>", reply_markup=kb, parse_mode="HTML")
+    await callback.message.edit_text("<b>Выберите аккаунт для рассылки:</b>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(MailingSG.selecting_account, F.data.startswith("mail_acc:"))
@@ -2084,6 +2334,7 @@ async def media_done_callback(callback: types.CallbackQuery, state: FSMContext):
         "<b>Введите текст сообщения:</b>\n\n"
         "<i>Поддерживается рандомизация (Spintax):</i>\n"
         "<code>{Привет|Здравствуйте|Добрый день}</code>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
         parse_mode="HTML"
     )
 
@@ -2092,7 +2343,11 @@ async def media_done_callback(callback: types.CallbackQuery, state: FSMContext):
 async def process_mailing_text(message: types.Message, state: FSMContext):
     await state.update_data(mail_text=message.text.strip())
     await state.set_state(MailingSG.waiting_for_targets)
-    await message.answer("<b>Отправьте список получателей столбиком (@username):</b>", parse_mode="HTML")
+    await message.answer(
+        "<b>Отправьте список получателей столбиком (@username):</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
+        parse_mode="HTML"
+    )
 
 
 @dp.message(MailingSG.waiting_for_targets, F.text)
@@ -2114,7 +2369,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Начать рассылку", callback_data="start_mailing_now")],
-        [InlineKeyboardButton(text="Отмена", callback_data="cancel_mailing")]
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:main")]
     ])
 
     await message.answer(
@@ -2289,6 +2544,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, med
         await bot.send_message(
             user_id,
             f"<b>Рассылка #{mailing_id} завершена!</b>\nАккаунт: <code>{html.escape(disp_name)}</code>\nУспешно: <b>{success}</b> | Ошибки: <b>{failed}</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
             parse_mode="HTML"
         )
     except Exception:
@@ -2315,34 +2571,31 @@ async def run_mailing(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.message.edit_text(
         f"<b>Рассылка #{mailing_id} запущена!</b>\nПроцесс выполняется в фоновом режиме.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
         parse_mode="HTML"
     )
-
-
-@dp.callback_query(F.data == "cancel_mailing")
-async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.edit_text("Рассылка отменена.")
 
 
 # =========================================================
 # ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
 # =========================================================
 
-@dp.message(F.text.in_({"Поиск по номерам", "📱 Поиск по номерам"}))
-async def phone_search_cmd(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:phones")
+async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
 
     await state.set_state(PhoneSearchSG.waiting_for_phones)
-    await message.answer(
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+    await callback.message.edit_text(
         "<b>Поиск аккаунтов по номерам телефонов:</b>\n\n"
         "Отправьте номера телефонов <b>в столбик</b> "
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
         "Пример:\n"
         "<code>380991234567</code>\n"
         "<code>+79991234567</code>",
+        reply_markup=kb,
         parse_mode="HTML"
     )
 
@@ -2406,6 +2659,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     if not sessions_to_use:
         await status_msg.edit_text(
             "<b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через «Добавить аккаунт».</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
             parse_mode="HTML"
         )
         await state.clear()
@@ -2443,7 +2697,10 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     current_client = await get_next_working_client(0)
 
     if not current_client:
-        await status_msg.edit_text("Ошибка: все привязанные аккаунты недействительны.")
+        await status_msg.edit_text(
+            "Ошибка: все привязанные аккаунты недействительны.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+        )
         await state.clear()
         return
 
@@ -2593,17 +2850,19 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 # СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
 # =========================================================
 
-@dp.message(F.text.in_({"Собрать комментарии", "🔎 Собрать комментарии"}))
-async def ask_channel(message: types.Message, state: FSMContext):
+@dp.callback_query(F.data == "menu:comments")
+async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    if not await check_access(message):
+    if not await check_access(callback):
         return
 
-    await message.answer(
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]])
+    await callback.message.edit_text(
         "<b>Отправьте ссылку или юзернейм:</b>\n"
         "• <b>Канал / Чат</b>: соберёт комментаторов (авто-вступление в группы)\n"
         "• <b>Профиль пользователя</b>: соберёт подаривших подарки\n\n"
         "Примеры: <code>@username</code> или <code>https://t.me/...</code>",
+        reply_markup=kb,
         parse_mode="HTML"
     )
 
@@ -2625,6 +2884,7 @@ async def process_channel(message: types.Message):
         await status_msg.edit_text(
             "<b>Для сбора комментаторов добавьте 1 аккаунт через «Добавить аккаунт».</b>\n\n"
             "После добавления аккаунт будет автоматически вступать в каналы/группы и собирать комментаторов.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в панель", callback_data="menu:main")]]),
             parse_mode="HTML"
         )
         return
