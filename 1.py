@@ -53,11 +53,12 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH")
 
-# Преобразование ADMIN_ID с защитой от ошибок
-try:
-    ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
-except ValueError:
-    ADMIN_ID = 0
+# Главный ID администратора (по умолчанию ваш ID)
+ENV_ADMIN = os.getenv("ADMIN_ID", "")
+if ENV_ADMIN and ENV_ADMIN.isdigit() and int(ENV_ADMIN) != 0:
+    ADMIN_ID = int(ENV_ADMIN)
+else:
+    ADMIN_ID = 8216723594  # Фиксированный ID главного админа
 
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
@@ -341,7 +342,7 @@ async def auto_clean_temp_files():
 
 
 def get_user_access_status(user_id: int) -> str:
-    if ADMIN_ID and user_id == ADMIN_ID:
+    if user_id == ADMIN_ID:
         return "approved"
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -527,6 +528,11 @@ class MassEditSG(StatesGroup):
 class UserSearchSG(StatesGroup):
     waiting_for_user_id = State()
     browsing_results = State()
+
+
+class DirectChatSG(StatesGroup):
+    waiting_for_target_id = State()
+    waiting_for_direct_msg = State()
 
 
 # =========================================================
@@ -863,7 +869,7 @@ def main_keyboard(user_id: int = 0):
             KeyboardButton(text="Инструменты")
         ]
     ]
-    if ADMIN_ID and user_id == ADMIN_ID:
+    if user_id == ADMIN_ID:
         kb.append([KeyboardButton(text="Админ-панель")])
 
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
@@ -872,12 +878,12 @@ def main_keyboard(user_id: int = 0):
 async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
     user_id = event.from_user.id
 
-    # 1. Защита: Если это главный админ из настройки ENV
-    if ADMIN_ID and user_id == ADMIN_ID:
+    # 1. Защита: Если это главный админ 8216723594
+    if user_id == ADMIN_ID:
         set_user_access_status(user_id, "approved")
         return True
 
-    # 2. Защита от замка: Если в базе нет вообще ни одного одобренного пользователя - автоматически одобрить текущего!
+    # 2. Если в базе пока нет ни одного одобренного пользователя — одобрить владельца автоматически!
     if not is_any_user_approved():
         set_user_access_status(user_id, "approved")
         return True
@@ -931,6 +937,7 @@ async def menu_parsing(message: types.Message):
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Поиск сообщений юзера", callback_data="sub_user_search")],
+        [InlineKeyboardButton(text="Открыть диалог по ID", callback_data="sub_direct_chat")],
         [InlineKeyboardButton(text="Поиск по номерам", callback_data="sub_phone_search")],
         [InlineKeyboardButton(text="Сбор комментариев", callback_data="sub_comments_parser")]
     ])
@@ -944,7 +951,7 @@ async def menu_tools(message: types.Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Распаковать архив", callback_data="sub_unpack_archive")]
     ])
-    if ADMIN_ID and message.from_user.id == ADMIN_ID:
+    if message.from_user.id == ADMIN_ID:
         kb.inline_keyboard.append([InlineKeyboardButton(text="Админ-панель", callback_data="sub_admin_panel")])
     await message.answer("Раздел: Инструменты", reply_markup=kb)
 
@@ -979,6 +986,10 @@ async def sub_list_mail_cb(cb: types.CallbackQuery):
 async def sub_user_search_cb(cb: types.CallbackQuery, state: FSMContext):
     await start_user_msg_search(cb.message, state)
 
+@dp.callback_query(F.data == "sub_direct_chat")
+async def sub_direct_chat_cb(cb: types.CallbackQuery, state: FSMContext):
+    await start_direct_chat_flow(cb.message, state)
+
 @dp.callback_query(F.data == "sub_phone_search")
 async def sub_phone_search_cb(cb: types.CallbackQuery, state: FSMContext):
     await phone_search_cmd(cb.message, state)
@@ -1007,8 +1018,8 @@ async def start_cmd(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
 
-    # Авто-выдача доступа Владельцу или Первому пользователю системы
-    if (ADMIN_ID and user_id == ADMIN_ID) or not is_any_user_approved():
+    # Авто-выдача доступа Главным администраторам или при пустой базе
+    if user_id == ADMIN_ID or not is_any_user_approved():
         set_user_access_status(user_id, "approved")
         await message.answer(
             "Доступ успешно активирован!\nПанель управления открыта.\nВыберите нужный раздел в меню ниже:",
@@ -1040,40 +1051,39 @@ async def start_cmd(message: types.Message, state: FSMContext):
     ]])
 
     try:
-        if ADMIN_ID:
-            await bot.send_message(ADMIN_ID, f"Заявка на доступ:\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
+        await bot.send_message(ADMIN_ID, f"Заявка на доступ к боту:\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
     except Exception as e:
         print(f"Ошибка отправки сообщения админу {ADMIN_ID}: {e}")
 
-    await message.answer("Заявка отправлена администратору.", parse_mode="HTML")
+    await message.answer("Заявка отправлена администратору на рассмотрение.", parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_app:"))
 async def approve_user_callback(callback: types.CallbackQuery):
-    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id != ADMIN_ID:
+        await callback.answer("Только главный администратор может одобрять доступ.", show_alert=True)
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "approved")
-    await callback.message.edit_text(f"Доступ разрешен <code>{target_user_id}</code>", parse_mode="HTML")
+    await callback.message.edit_text(f"Доступ разрешен пользователю <code>{target_user_id}</code>.", parse_mode="HTML")
     try:
-        await bot.send_message(target_user_id, "Доступ разрешен!", reply_markup=main_keyboard(target_user_id),
-                               parse_mode="HTML")
+        await bot.send_message(target_user_id, "Вам разрешен доступ к боту! Все функции теперь доступны.", reply_markup=main_keyboard(target_user_id), parse_mode="HTML")
     except Exception:
         pass
 
 
 @dp.callback_query(F.data.startswith("adm_den:"))
 async def deny_user_callback(callback: types.CallbackQuery):
-    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
-    await callback.message.edit_text(f"Доступ запрещен <code>{target_user_id}</code>", parse_mode="HTML")
+    await callback.message.edit_text(f"Доступ запрещен пользователю <code>{target_user_id}</code>.", parse_mode="HTML")
 
 
 @dp.message(F.text == "Админ-панель")
 async def admin_panel_cmd(message: types.Message):
-    if ADMIN_ID and message.from_user.id != ADMIN_ID:
+    if message.from_user.id != ADMIN_ID:
         return
     users = get_all_managed_users()
     if not users:
@@ -1090,7 +1100,7 @@ async def admin_panel_cmd(message: types.Message):
 
 @dp.callback_query(F.data.startswith("adm_user:"))
 async def process_adm_user_manage(callback: types.CallbackQuery):
-    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     status = get_user_access_status(target_user_id)
@@ -1108,7 +1118,7 @@ async def process_adm_user_manage(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_revoke:"))
 async def process_adm_revoke(callback: types.CallbackQuery):
-    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
@@ -1118,7 +1128,7 @@ async def process_adm_revoke(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data.startswith("adm_grant:"))
 async def process_adm_grant(callback: types.CallbackQuery):
-    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id != ADMIN_ID:
         return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "approved")
@@ -1128,7 +1138,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 @dp.callback_query(F.data == "adm_back_list")
 async def process_adm_back_list(callback: types.CallbackQuery):
-    if ADMIN_ID and callback.from_user.id != ADMIN_ID:
+    if callback.from_user.id != ADMIN_ID:
         return
     users = get_all_managed_users()
     kb = InlineKeyboardMarkup(inline_keyboard=[])
@@ -1136,6 +1146,100 @@ async def process_adm_back_list(callback: types.CallbackQuery):
         label = f"[{status.upper()}] Пользователь {uid}"
         kb.inline_keyboard.append([InlineKeyboardButton(text=label, callback_data=f"adm_user:{uid}")])
     await callback.message.edit_text("Панель Администратора:", reply_markup=kb, parse_mode="HTML")
+
+
+# =========================================================
+# СУПЕР-СКРИПТ: ОТКРЫТИЕ ДИАЛОГА И ОТПРАВКА СООБЩЕНИЯ ПО ID
+# =========================================================
+
+async def start_direct_chat_flow(message: types.Message, state: FSMContext):
+    await state.clear()
+    await state.set_state(DirectChatSG.waiting_for_target_id)
+    await message.answer(
+        "Открыть диалог или написать пользователю по ID:\n\n"
+        "Отправьте чистый цифровой <b>Telegram ID</b> пользователя.\n\n"
+        "<i>Пример: <code>123456789</code></i>",
+        parse_mode="HTML"
+    )
+
+
+@dp.message(DirectChatSG.waiting_for_target_id, F.text)
+async def process_direct_chat_id_input(message: types.Message, state: FSMContext):
+    target_text = message.text.strip()
+    if not target_text.isdigit():
+        await message.answer("Введите чистый цифровой ID (только цифры):")
+        return
+
+    target_id = int(target_text)
+    await state.update_data(target_id=target_id)
+    await state.set_state(DirectChatSG.waiting_for_direct_msg)
+
+    # Генерация глубокой ссылки для Telegram App
+    deep_link = f"tg://user?id={target_id}"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Открыть чат в Telegram (DeepLink)", url=deep_link)],
+        [InlineKeyboardButton(text="Отмена", callback_data="cancel_direct_msg")]
+    ])
+
+    await message.answer(
+        f"Пользователь ID: <code>{target_id}</code>\n\n"
+        f"1. Вы можете открыть чат с ним напрямую в Telegram по ссылке выше.\n\n"
+        f"2. Либо <b>напишите сообщение прямо сюда</b> в ответ — и ваш привязанный аккаунт сам сразу же отправит его пользователю <code>{target_id}</code> в ЛС!",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(DirectChatSG.waiting_for_direct_msg, F.text)
+async def process_send_direct_msg(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    target_id = data.get("target_id")
+    text_to_send = message.text.strip()
+
+    status_msg = await message.answer(f"Подключение аккаунта и отправка сообщения пользователю <code>{target_id}</code>...", parse_mode="HTML")
+
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
+    if not parser_client:
+        await status_msg.edit_text("Нет доступных аккаунтов для отправки. Добавьте аккаунт.")
+        await state.clear()
+        return
+
+    try:
+        # Попытка отправки сообщения напрямую по ID через Telethon
+        try:
+            target_entity = await parser_client.get_entity(target_id)
+            await parser_client.send_message(target_entity, text_to_send)
+        except Exception:
+            # Если сущность не сброшена в кэш, отправляем с созданием контакта
+            contact = InputPhoneContact(client_id=0, phone="", first_name="User", last_name="")
+            await parser_client.send_message(target_id, text_to_send)
+
+        await status_msg.edit_text(
+            f"Сообщение успешно доставлено пользователю <code>{target_id}</code> с вашего аккаунта!\n\n"
+            f"Текст:\n<i>{html.escape(text_to_send)}</i>",
+            parse_mode="HTML"
+        )
+    except Exception as e:
+        deep_link = f"tg://user?id={target_id}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть чат вручную", url=deep_link)]])
+        await status_msg.edit_text(
+            f"Не удалось отправить сообщение с аккаунта (ограничения приватности юзера).\n\n"
+            f"Вы можете написать ему вручную по ссылке:\n<code>{deep_link}</code>",
+            reply_markup=kb,
+            parse_mode="HTML"
+        )
+    finally:
+        if should_disconnect and parser_client:
+            await parser_client.disconnect()
+        await state.clear()
+
+
+@dp.callback_query(F.data == "cancel_direct_msg")
+async def cancel_direct_msg_cb(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("Операция отменена.")
 
 
 # =========================================================
