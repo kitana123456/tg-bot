@@ -2184,7 +2184,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# РАССЫЛКА (С РОТАЦИЕЙ СТРАН/ПРОКСИ И АВТО-УПРАВЛЕНИЕМ СПАМ-БЛОКАМИ)
+# РАССЫЛКА
 # =========================================================
 
 @dp.callback_query(F.data == "menu:mailing")
@@ -3429,46 +3429,53 @@ async def process_channel(message: types.Message):
         except Exception:
             pass
 
-        full = await parser_client(GetFullChannelRequest(channel=channel))
-        linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
+        usernames, user_ids = set(), set()
 
-        discussion_chat = None
-        if linked_chat_id:
-            discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
-            if not discussion_chat:
-                try:
-                    discussion_chat = await parser_client.get_entity(linked_chat_id)
-                except Exception:
-                    pass
-
-        if not discussion_chat:
-            if getattr(channel, 'megagroup', False) or getattr(channel, 'gigagroup', False):
-                discussion_chat = channel
-            else:
-                await status_msg.edit_text("У этого канала нет подключенной группы комментариев.")
-                return
-
+        # ШАГ 1: Попытка прямого сбора участников/подписчиков канала или группы
         try:
-            await parser_client(JoinChannelRequest(channel=discussion_chat))
+            async for user in parser_client.iter_participants(channel, limit=5000):
+                if isinstance(user, User) and not user.bot:
+                    if user.username:
+                        usernames.add("@" + user.username)
+                    else:
+                        user_ids.add(str(user.id))
         except Exception:
             pass
 
-        await status_msg.edit_text("Идет сбор комментаторов (до 5000 сообщений)...")
-        usernames, user_ids = set(), set()
+        # ШАГ 2: Дополнительный сбор комментаторов из группы обсуждений (если она подключена)
+        try:
+            full = await parser_client(GetFullChannelRequest(channel=channel))
+            linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
 
-        async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
-            if not comment:
-                continue
+            discussion_chat = None
+            if linked_chat_id:
+                discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
+                if not discussion_chat:
+                    try:
+                        discussion_chat = await parser_client.get_entity(linked_chat_id)
+                    except Exception:
+                        pass
 
-            sender = comment.sender
-            if isinstance(sender, User) and not sender.bot:
-                if sender.username:
-                    usernames.add("@" + sender.username)
-                else:
-                    user_ids.add(str(sender.id))
+            if discussion_chat:
+                try:
+                    await parser_client(JoinChannelRequest(channel=discussion_chat))
+                    async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
+                        if not comment:
+                            continue
+
+                        sender = comment.sender
+                        if isinstance(sender, User) and not sender.bot:
+                            if sender.username:
+                                usernames.add("@" + sender.username)
+                            else:
+                                user_ids.add(str(sender.id))
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
         if not usernames and not user_ids:
-            await status_msg.edit_text("Комментаторы не найдены.")
+            await status_msg.edit_text("Участники или комментаторы не найдены (список участников скрыт администраторами канала).")
             return
 
         content = "\n".join(sorted(usernames))
