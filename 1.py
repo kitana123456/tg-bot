@@ -24,13 +24,13 @@ from aiogram.types import (
 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, SearchGlobalRequest
 from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
 from telethon.tl.functions.users import GetUsersRequest
-from telethon.tl.types import InputPhoneContact, InputFolderPeer, User
+from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, InputPeerEmpty, InputMessagesFilterEmpty
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -1124,22 +1124,20 @@ async def process_direct_chat_id_input(message: types.Message, state: FSMContext
     await state.update_data(target_id=target_id)
     await state.set_state(DirectChatSG.waiting_for_direct_msg)
 
-    # Безопасная HTML ссылка без срабатывания BUTTON_USER_PRIVACY_RESTRICTED
-    deep_link = f"tg://user?id={target_id}"
+    # Веб-ссылка t.me/user?id=... официально поддерживается в Inline-кнопках
+    profile_url = f"https://t.me/user?id={target_id}"
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Открыть профиль пользователя", url=profile_url)],
         [InlineKeyboardButton(text="Отмена", callback_data="cancel_direct_msg")]
     ])
 
     await message.answer(
         f"Пользователь ID: <code>{target_id}</code>\n\n"
-        f"1. Ссылка для перехода в чат с пользователем:\n"
-        f'<a href="{deep_link}">Нажмите сюда, чтобы открыть чат в Telegram</a>\n'
-        f"(Или скопируйте ссылку: <code>{deep_link}</code>)\n\n"
-        f"2. Либо <b>отправьте сообщение текстом ниже</b> — бот попытается передать его пользователю <code>{target_id}</code> с вашего аккаунта.",
+        f"1. Нажмите на кнопку выше, чтобы открыть его профиль в Telegram.\n\n"
+        f"2. Либо отправьте сообщение текстом ниже — бот попытается передать его пользователю <code>{target_id}</code> с вашего аккаунта.",
         reply_markup=kb,
-        parse_mode="HTML",
-        disable_web_page_preview=True
+        parse_mode="HTML"
     )
 
 
@@ -1179,20 +1177,22 @@ async def process_send_direct_msg(message: types.Message, state: FSMContext):
                 parse_mode="HTML"
             )
         else:
-            deep_link = f"tg://user?id={target_id}"
+            profile_url = f"https://t.me/user?id={target_id}"
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть профиль", url=profile_url)]])
             await status_msg.edit_text(
                 f"Не удалось отправить сообщение с аккаунта (Telegram требует, чтобы аккаунт ранее встречал этот ID или юзер закрыл ЛС).\n\n"
-                f"Вы можете открыть чат с ним напрямую по этой ссылке:\n<a href=\"{deep_link}\">Открыть чат с пользователем</a>\n(Скопировать ссылку: <code>{deep_link}</code>)",
-                parse_mode="HTML",
-                disable_web_page_preview=True
+                f"Вы можете открыть чат с ним вручную по кнопке ниже:",
+                reply_markup=kb,
+                parse_mode="HTML"
             )
     except Exception as e:
-        deep_link = f"tg://user?id={target_id}"
+        profile_url = f"https://t.me/user?id={target_id}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть профиль", url=profile_url)]])
         await status_msg.edit_text(
             f"Ошибка отправки: <code>{html.escape(str(e))}</code>\n\n"
-            f"Вы можете написать ему напрямую в Telegram:\n<a href=\"{deep_link}\">Открыть чат с пользователем</a>",
-            parse_mode="HTML",
-            disable_web_page_preview=True
+            f"Вы можете написать ему напрямую в Telegram по кнопке ниже:",
+            reply_markup=kb,
+            parse_mode="HTML"
         )
     finally:
         if should_disconnect and parser_client:
@@ -3011,10 +3011,11 @@ async def ask_channel(message: types.Message):
         return
 
     await message.answer(
-        "Отправьте ссылку или юзернейм:\n"
-        "• Канал / Чат: соберёт комментаторов\n"
+        "Отправьте ссылку на канал/чат или конкретный пост:\n"
+        "• Канал / Чат: соберёт всех комментаторов\n"
+        "• Ссылка на пост (t.me/channel/123): соберёт комментаторов этого поста\n"
         "• Профиль пользователя: соберёт подаривших подарки\n\n"
-        "Примеры: <code>@username</code> или <code>https://t.me/...</code>",
+        "Примеры:\n<code>@username</code> или <code>https://t.me/channel/100</code>",
         parse_mode="HTML"
     )
 
@@ -3041,6 +3042,38 @@ async def process_channel(message: types.Message):
         return
 
     try:
+        # Проверка на ссылку конкретного поста (например t.me/channel/123)
+        post_match = re.search(r't\.me/([^/]+)/(\d+)', text)
+        if post_match:
+            channel_part = post_match.group(1)
+            post_id = int(post_match.group(2))
+
+            await status_msg.edit_text(f"Сбор комментариев к посту #{post_id}...")
+            channel_ent = await parser_client.get_entity(channel_part)
+
+            usernames, user_ids = set(), set()
+            async for comment in parser_client.iter_messages(channel_ent, reply_to=post_id, limit=5000):
+                if comment and comment.sender and isinstance(comment.sender, User) and not comment.sender.bot:
+                    if comment.sender.username:
+                        usernames.add("@" + comment.sender.username)
+                    else:
+                        user_ids.add(str(comment.sender.id))
+
+            if not usernames and not user_ids:
+                await status_msg.edit_text("К этому посту нет комментариев.")
+                return
+
+            content = "\n".join(sorted(usernames))
+            if usernames and user_ids:
+                content += "\n\n"
+            content += "\n".join(sorted(user_ids))
+
+            total = len(usernames) + len(user_ids)
+            doc = BufferedInputFile(content.encode("utf-8"), filename=f"post_comments_{post_id}.txt")
+            await message.answer_document(doc, caption=f"Готово! Собрано комментаторов поста: {total}", parse_mode="HTML")
+            await status_msg.delete()
+            return
+
         channel = None
 
         if "+" in text or "joinchat/" in text:
@@ -3175,7 +3208,7 @@ async def process_channel(message: types.Message):
 
 
 # =========================================================
-# ПОИСК СООБЩЕНИЙ ЮЗЕРА С ПАГИНАЦИЕЙ
+# ПОИСК СООБЩЕНИЙ ЮЗЕРА С ПАГИНАЦИЕЙ (100000% ГЛОБАЛЬНЫЙ ПОИСК)
 # =========================================================
 
 def get_media_type_label(msg) -> str:
@@ -3232,7 +3265,7 @@ async def start_user_msg_search(message: types.Message, state: FSMContext):
     await state.set_state(UserSearchSG.waiting_for_user_id)
     await message.answer(
         "Интерактивный поиск сообщений пользователя:\n\n"
-        "Отправьте @username или ID пользователя, чтобы собрать историю его сообщений по открытым чатам.\n\n"
+        "Отправьте @username или ID пользователя, чтобы собрать историю его сообщений по всем открытым чатам.\n\n"
         "Пример: <code>@durov</code> или <code>123456789</code>",
         parse_mode="HTML"
     )
@@ -3251,12 +3284,9 @@ async def process_user_msg_search(message: types.Message, state: FSMContext):
         return
 
     try:
-        try:
-            if target_query.isdigit():
-                target_user = await parser_client.get_entity(int(target_query))
-            else:
-                target_user = await parser_client.get_entity(target_query)
-        except Exception:
+        target_user = await resolve_telethon_user(parser_client, target_query)
+
+        if not target_user:
             await status_msg.edit_text(f"Не удалось найти пользователя <code>{html.escape(target_query)}</code>.", parse_mode="HTML")
             await state.clear()
             return
@@ -3270,12 +3300,15 @@ async def process_user_msg_search(message: types.Message, state: FSMContext):
 
         target_disp = format_account_display_name("", first_name, last_name, username)
 
-        await status_msg.edit_text(f"Сканирование чатов и сбор истории сообщений для <b>{html.escape(target_disp)}</b>...", parse_mode="HTML")
+        await status_msg.edit_text(f"Глобальное сканирование чатов и сбор сообщений для <b>{html.escape(target_disp)}</b>...", parse_mode="HTML")
 
+        collected_messages = []
+        seen_msg_ids = set()
+
+        # 1. Поиск по всем вступившим чатам аккаунта
         dialogs = await parser_client.get_dialogs(limit=200)
         target_chats = [d.entity for d in dialogs if getattr(d, 'is_group', False) or getattr(d, 'is_channel', False)]
 
-        collected_messages = []
         semaphore = asyncio.Semaphore(10)
 
         async def scan_chat_messages(chat):
@@ -3283,6 +3316,11 @@ async def process_user_msg_search(message: types.Message, state: FSMContext):
                 try:
                     async for msg in parser_client.iter_messages(chat, from_user=target_id, limit=50):
                         if msg and msg.date:
+                            uid_key = f"{chat.id}_{msg.id}"
+                            if uid_key in seen_msg_ids:
+                                continue
+                            seen_msg_ids.add(uid_key)
+
                             chat_title = getattr(chat, 'title', 'Открытый чат')
                             chat_username = getattr(chat, 'username', None)
                             
@@ -3306,12 +3344,71 @@ async def process_user_msg_search(message: types.Message, state: FSMContext):
                 except Exception:
                     pass
 
-        await asyncio.gather(*[scan_chat_messages(c) for c in target_chats])
+        if target_chats:
+            await asyncio.gather(*[scan_chat_messages(c) for c in target_chats])
+
+        # 2. Глобальный поиск по всей базе Telegram (SearchGlobalRequest)
+        search_terms = []
+        if username:
+            search_terms.append(f"@{username}")
+            search_terms.append(username)
+        if first_name:
+            search_terms.append(first_name)
+
+        for q_term in search_terms[:2]:
+            try:
+                res = await parser_client(SearchGlobalRequest(
+                    q=q_term,
+                    filter=InputMessagesFilterEmpty(),
+                    min_date=None,
+                    max_date=None,
+                    offset_rate=0,
+                    offset_peer=InputPeerEmpty(),
+                    offset_id=0,
+                    limit=50
+                ))
+                if res and hasattr(res, 'messages'):
+                    for msg in res.messages:
+                        if not msg or not getattr(msg, 'from_id', None):
+                            continue
+                        
+                        m_from_id = getattr(msg.from_id, 'user_id', None) or getattr(msg, 'from_id', None)
+                        if m_from_id == target_id:
+                            chat_entity = None
+                            if hasattr(res, 'chats'):
+                                chat_entity = next((c for c in res.chats if c.id == msg.peer_id.channel_id or c.id == getattr(msg.peer_id, 'chat_id', None)), None)
+
+                            chat_title = getattr(chat_entity, 'title', 'Публичный чат') if chat_entity else 'Публичный чат'
+                            chat_username = getattr(chat_entity, 'username', None) if chat_entity else None
+
+                            if chat_username:
+                                msg_link = f"https://t.me/{chat_username}/{msg.id}"
+                            else:
+                                continue
+
+                            uid_key = f"{getattr(chat_entity, 'id', 0)}_{msg.id}"
+                            if uid_key in seen_msg_ids:
+                                continue
+                            seen_msg_ids.add(uid_key)
+
+                            media_label = get_media_type_label(msg)
+                            msg_text = msg.text[:200] if msg.text else "[Нет текстового описания]"
+
+                            collected_messages.append({
+                                "chat_title": chat_title,
+                                "msg_link": msg_link,
+                                "media_label": media_label,
+                                "text": msg_text,
+                                "date": msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else "Неизвестно",
+                                "timestamp": msg.date.timestamp() if msg.date else 0
+                            })
+            except Exception:
+                pass
 
         if not collected_messages:
             await status_msg.edit_text(
                 f"Сообщений не найдено.\n\n"
-                f"Пользователь <b>{html.escape(target_disp)}</b> не отправлял сообщений в доступных открытых чатах.",
+                f"Пользователь <b>{html.escape(target_disp)}</b> не имеет доступных публичных сообщений.",
                 parse_mode="HTML"
             )
             await state.clear()
