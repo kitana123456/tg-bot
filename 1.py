@@ -825,35 +825,36 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
 
 
 # =========================================================
-# КЛАВИАТУРЫ И АВТОРИЗАЦИЯ
+# КЛАВИАТУРЫ И АВТОРИЗАЦИЯ (ИНЛАЙН МЕНЮ)
 # =========================================================
 
-def main_keyboard(user_id: int = 0):
+def main_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
+    """Возвращает главное меню в виде Инлайн-кнопок для закрепления в сообщении."""
     kb = [
         [
-            types.KeyboardButton(text="🔎 Собрать комментарии"),
-            types.KeyboardButton(text="📱 Поиск по номерам")
+            InlineKeyboardButton(text="🔎 Собрать комментарии", callback_data="menu:parse_comments"),
+            InlineKeyboardButton(text="📱 Поиск по номерам", callback_data="menu:phone_search")
         ],
         [
-            types.KeyboardButton(text="📢 Рассылка"),
-            types.KeyboardButton(text="📋 Список рассылок")
+            InlineKeyboardButton(text="📢 Рассылка", callback_data="menu:start_mailing"),
+            InlineKeyboardButton(text="📋 Список рассылок", callback_data="menu:mailings_list")
         ],
         [
-            types.KeyboardButton(text="📱 Мои аккаунты"),
-            types.KeyboardButton(text="🎭 Управление профилями")
+            InlineKeyboardButton(text="📱 Мои аккаунты", callback_data="menu:my_accs"),
+            InlineKeyboardButton(text="🎭 Управление профилями", callback_data="menu:mass_edit")
         ],
         [
-            types.KeyboardButton(text="🔍 Чекер аккаунтов"),
-            types.KeyboardButton(text="➕ Добавить аккаунт")
+            InlineKeyboardButton(text="🔍 Чекер аккаунтов", callback_data="menu:acc_checker"),
+            InlineKeyboardButton(text="➕ Добавить аккаунт", callback_data="menu:add_acc")
         ],
         [
-            types.KeyboardButton(text="📦 Распаковать архив")
+            InlineKeyboardButton(text="📦 Распаковать архив", callback_data="menu:unpack")
         ]
     ]
     if user_id == ADMIN_ID:
-        kb.append([types.KeyboardButton(text="👑 Админ-панель")])
+        kb.append([InlineKeyboardButton(text="👑 Админ-панель", callback_data="menu:admin")])
 
-    return types.ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True)
+    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 
 async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
@@ -874,7 +875,7 @@ async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool
 
 
 # =========================================================
-# START И АДМИН-ПАНЕЛЬ
+# START, ГЛАВНОЕ МЕНЮ И АДМИН-ПАНЕЛЬ
 # =========================================================
 
 @dp.message(CommandStart())
@@ -886,7 +887,9 @@ async def start_cmd(message: types.Message, state: FSMContext):
 
     if status == "approved":
         await message.answer(
-            "👋 <b>Панель управления открыта!</b>\nВыберите нужный раздел в меню ниже:",
+            "📌 <b>Главная панель управления</b>\n\n"
+            "<i>Вы можете закрепить это сообщение для быстрого доступа!</i>\n"
+            "Выберите нужный раздел:",
             reply_markup=main_keyboard(user_id),
             parse_mode="HTML"
         )
@@ -907,6 +910,70 @@ async def start_cmd(message: types.Message, state: FSMContext):
     await bot.send_message(ADMIN_ID, f"🔔 <b>Заявка на доступ:</b>\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
     await message.answer("⏳ <b>Заявка отправлена администратору.</b>", parse_mode="HTML")
 
+
+# --- ОБРАБОТЧИКИ НАЖАТИЙ НА КНОПКИ ГЛАВНОГО МЕНЮ ---
+
+@dp.callback_query(F.data == "menu:parse_comments")
+async def cb_parse_comments(callback: types.CallbackQuery):
+    await callback.answer()
+    await ask_channel(callback.message)
+
+
+@dp.callback_query(F.data == "menu:phone_search")
+async def cb_phone_search(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await phone_search_cmd(callback.message, state)
+
+
+@dp.callback_query(F.data == "menu:start_mailing")
+async def cb_start_mailing(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await start_mailing_flow(callback.message, state)
+
+
+@dp.callback_query(F.data == "menu:mailings_list")
+async def cb_mailings_list(callback: types.CallbackQuery):
+    await callback.answer()
+    await show_mailings_list_cmd(callback.message)
+
+
+@dp.callback_query(F.data == "menu:my_accs")
+async def cb_my_accs(callback: types.CallbackQuery):
+    await callback.answer()
+    await show_my_accounts(callback)
+
+
+@dp.callback_query(F.data == "menu:mass_edit")
+async def cb_mass_edit(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await mass_edit_start(callback.message, state)
+
+
+@dp.callback_query(F.data == "menu:acc_checker")
+async def cb_acc_checker(callback: types.CallbackQuery):
+    await callback.answer()
+    await run_account_checker(callback.message)
+
+
+@dp.callback_query(F.data == "menu:add_acc")
+async def cb_add_acc(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await add_account_start(callback.message, state)
+
+
+@dp.callback_query(F.data == "menu:unpack")
+async def cb_unpack(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await unpack_archive_start(callback.message, state)
+
+
+@dp.callback_query(F.data == "menu:admin")
+async def cb_admin_panel(callback: types.CallbackQuery):
+    await callback.answer()
+    await admin_panel_cmd(callback.message)
+
+
+# --- АДМИНИСТРИРОВАНИЕ ---
 
 @dp.callback_query(F.data.startswith("adm_app:"))
 async def approve_user_callback(callback: types.CallbackQuery):
@@ -931,7 +998,6 @@ async def deny_user_callback(callback: types.CallbackQuery):
     await callback.message.edit_text(f"❌ Доступ запрещен <code>{target_user_id}</code>", parse_mode="HTML")
 
 
-@dp.message(F.text == "👑 Админ-панель")
 async def admin_panel_cmd(message: types.Message):
     if message.from_user.id != ADMIN_ID:
         return
@@ -1006,7 +1072,6 @@ async def process_adm_back_list(callback: types.CallbackQuery):
 # РАСПАКОВКА АРХИВОВ (ZIP И RAR ДО 2 ГБ ЧЕРЕЗ MTPROTO)
 # =========================================================
 
-@dp.message(F.text == "📦 Распаковать архив")
 async def unpack_archive_start(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
@@ -1203,7 +1268,6 @@ async def process_unpack_archive(message: types.Message, state: FSMContext):
 # СПИСОК И УДАЛЕНИЕ РАССЫЛОК
 # =========================================================
 
-@dp.message(F.text == "📋 Список рассылок")
 async def show_mailings_list_cmd(message: types.Message):
     if not await check_access(message):
         return
@@ -1298,7 +1362,6 @@ async def mail_list_back_callback(callback: types.CallbackQuery):
 # ЧЕКЕР АККАУНТОВ
 # =========================================================
 
-@dp.message(F.text == "🔍 Чекер аккаунтов")
 async def run_account_checker(message: types.Message):
     if not await check_access(message):
         return
@@ -1410,7 +1473,6 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
 # ДОБАВЛЕНИЕ АККАУНТА С АВТОМАТИЧЕСКИМ /START
 # =========================================================
 
-@dp.message(F.text == "➕ Добавить аккаунт")
 async def add_account_start(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
@@ -1574,13 +1636,6 @@ async def process_2fa(message: types.Message, state: FSMContext):
 # =========================================================
 # ПРОСМОТР И УПРАВЛЕНИЕ АККАУНТАМИ
 # =========================================================
-
-@dp.message(F.text == "📱 Мои аккаунты")
-async def show_my_accounts_cmd(message: types.Message):
-    if not await check_access(message):
-        return
-    await show_my_accounts(message)
-
 
 async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
     if not await check_access(event):
@@ -1835,7 +1890,6 @@ async def process_account_delete(callback: types.CallbackQuery):
 # МАССОВОЕ УПРАВЛЕНИЕ ПРОФИЛЯМИ (MASS PROFILE EDIT)
 # =========================================================
 
-@dp.message(F.text.in_({"🎭 Управление профилями", "Управление профилями", "🎭 Управление аккаунтами", "Управление аккаунтами"}))
 async def mass_edit_start(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
@@ -2195,7 +2249,6 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
 # РАССЫЛКА (С ДОБАВЛЕНИЕМ В КОНТАКТЫ, АВТО-АРХИВОМ И SPINTAX)
 # =========================================================
 
-@dp.message(F.text == "📢 Рассылка")
 async def start_mailing_flow(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
@@ -2538,7 +2591,6 @@ async def cancel_mailing(callback: types.CallbackQuery, state: FSMContext):
 # УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ (СТРОГИЙ ФОРМАТ ВЫВОДА)
 # =========================================================
 
-@dp.message(F.text == "📱 Поиск по номерам")
 async def phone_search_cmd(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
@@ -2613,7 +2665,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     if not sessions_to_use:
         await status_msg.edit_text(
-            "❌ <b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через «➕ Добавить аккаунт».</b>",
+            "❌ <b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через меню.</b>",
             parse_mode="HTML"
         )
         await state.clear()
@@ -2801,7 +2853,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 # УМНЫЙ СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
 # =========================================================
 
-@dp.message(F.text == "🔎 Собрать комментарии")
 async def ask_channel(message: types.Message):
     if not await check_access(message):
         return
@@ -2831,7 +2882,7 @@ async def process_channel(message: types.Message):
 
     if not parser_client:
         await status_msg.edit_text(
-            "❌ <b>Для сбора комментаторов добавьте 1 аккаунт через «➕ Добавить аккаунт».</b>\n\n"
+            "❌ <b>Для сбора комментаторов добавьте 1 аккаунт через меню.</b>\n\n"
             "После добавления аккаунт будет автоматически вступать в каналы/группы и собирать ВСЕХ комментаторов!",
             parse_mode="HTML"
         )
