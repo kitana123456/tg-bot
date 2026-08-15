@@ -1023,7 +1023,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (МИНИМАЛИСТИЧНЫЙ ИНЛАЙН РЕЖИМ)
+# ДИАЛОГ ПО ID (ПОДДЕРЖКА ВСЕХ КОРОТКИХ И ДЛИННЫХ ID)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1034,9 +1034,9 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
         return
 
     await state.set_state(DirectDialogueSG.waiting_for_target)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Диалог по ID</b>\n\nОтправьте ID или @username (можно отправлять несколько подряд):",
+        "<b>Диалог по ID</b>\n\nОтправьте ID или @username (любые короткие или длинные ID):",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1048,6 +1048,8 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
     if not lines:
         return
 
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
     for target_raw in lines[:10]:
         clean_target = target_raw.strip().replace(" ", "")
         
@@ -1055,40 +1057,64 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         username = None
         phone = None
 
-        if clean_target.isdigit() or (clean_target.startswith("-") and clean_target[1:].isdigit()):
-            target_id = clean_target
-        elif clean_target.startswith("@"):
+        if clean_target.startswith("@"):
             username = clean_target.lstrip("@")
         elif clean_target.startswith("https://t.me/") or clean_target.startswith("t.me/"):
             username = clean_target.split("t.me/")[-1].lstrip("@").split("/")[0].split("?")[0]
-        elif clean_target.startswith("+") or (clean_target.isdigit() and len(clean_target) >= 10):
+        elif clean_target.startswith("+"):
             phone = re.sub(r'[^\d]', '', clean_target)
+        elif clean_target.isdigit():
+            if len(clean_target) >= 11 and clean_target.startswith(("7", "3", "1", "8", "380", "375")):
+                phone = clean_target
+            else:
+                target_id = clean_target
         else:
             if re.match(r'^[a-zA-Z0-9_]{4,32}$', clean_target):
                 username = clean_target
             elif re.match(r'^\d+$', clean_target):
                 target_id = clean_target
 
-        if target_id:
-            link = f"tg://user?id={target_id}"
-            label = f"ID: {target_id}"
-        elif username:
+        if parser_client and (target_id or username or phone):
+            try:
+                entity_arg = int(target_id) if target_id else (username or f"+{phone}")
+                ent = await parser_client.get_entity(entity_arg)
+                if ent:
+                    if getattr(ent, 'id', None):
+                        target_id = str(ent.id)
+                    if getattr(ent, 'username', None) and not username:
+                        username = ent.username
+            except Exception:
+                pass
+
+        kb_rows = []
+
+        if username:
             link = f"https://t.me/{username}"
-            label = f"@{username}"
+            text_content = f"Чат для @{username}:\n👉 <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать @{username}", url=link)])
+        elif target_id:
+            link = f"tg://user?id={target_id}"
+            text_content = f"Чат для ID <code>{target_id}</code>:\n👉 <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать (ID: {target_id})", url=link)])
         elif phone:
             link = f"https://t.me/+{phone}"
-            label = f"+{phone}"
+            text_content = f"Чат для +{phone}:\n👉 <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать +{phone}", url=link)])
         else:
             continue
 
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"💬 Написать ({label})", url=link)],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
-        ])
+        kb_rows.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
+        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
-        await message.answer(f"Чат для <code>{html.escape(label)}</code>:", reply_markup=kb, parse_mode="HTML")
+        await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
-    # Режим не сбрасываем, чтобы отправлять ID бесконечно!
+    if should_disconnect and parser_client:
+        try:
+            await parser_client.disconnect()
+        except Exception:
+            pass
+
+    # Состояние не сбрасываем, режим бесконечен!
 
 
 # =========================================================
