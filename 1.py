@@ -19,12 +19,12 @@ from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, 
 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest
-from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, SearchGlobalRequest
 from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
-from telethon.tl.types import InputPhoneContact, InputFolderPeer, User
+from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, InputMessagesFilterEmpty, InputPeerEmpty
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -1122,7 +1122,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
 
 
 # =========================================================
-# ТЕЛЕЛОГ (TELELOG) — ГЛОБАЛЬНЫЙ ПРОБИВ И ИСТОРИЯ СООБЩЕНИЙ
+# ТЕЛЕЛОГ (TELELOG) — МНОГОУРОВНЕВЫЙ ГЛУБОКИЙ СКАНИРОВАНИЕ
 # =========================================================
 
 def get_message_link(chat, msg_id: int) -> str:
@@ -1226,7 +1226,7 @@ async def start_telelog_callback(callback: types.CallbackQuery, state: FSMContex
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
         "<b>Telelog — Глобальный пробив активности:</b>\n\n"
-        "Отправьте @username или ID пользователя для поиска сообщений во всех доступных чатах:",
+        "Отправьте @username или ID пользователя для глубокого сканирования всех чатов:",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1235,7 +1235,7 @@ async def start_telelog_callback(callback: types.CallbackQuery, state: FSMContex
 @dp.message(TelelogSG.waiting_for_target, F.text)
 async def process_telelog_input(message: types.Message, state: FSMContext):
     target_raw = message.text.strip().replace(" ", "")
-    status_msg = await message.answer(f"Поиск аккаунта и сканирование чатов...")
+    status_msg = await message.answer(f"Запуск глубокого поиска...")
 
     parser_client, should_disconnect = await get_parser_client(message.from_user.id)
 
@@ -1247,57 +1247,178 @@ async def process_telelog_input(message: types.Message, state: FSMContext):
         return
 
     try:
-        target_peer = int(target_raw) if target_raw.isdigit() else target_raw
-        target_entity = await parser_client.get_entity(target_peer)
+        # 1. Попытка полной идентификации пользователя
+        target_entity = None
+        target_id = None
+        target_username = None
+        clean_input = target_raw.lstrip("@")
 
-        target_id = target_entity.id
-        fn = getattr(target_entity, 'first_name', '') or ''
-        ln = getattr(target_entity, 'last_name', '') or ''
-        un = getattr(target_entity, 'username', '') or ''
-        target_disp = f"{fn} {ln}".strip() or (f"@{un}" if un else str(target_id))
+        try:
+            if clean_input.isdigit():
+                target_entity = await parser_client.get_entity(int(clean_input))
+            else:
+                target_entity = await parser_client.get_entity(clean_input)
+        except Exception:
+            pass
 
-        await status_msg.edit_text(f"Сканирование истории сообщений для <b>{html.escape(target_disp)}</b>...", parse_mode="HTML")
+        if target_entity:
+            target_id = getattr(target_entity, 'id', None)
+            target_username = getattr(target_entity, 'username', None)
+            fn = getattr(target_entity, 'first_name', '') or ''
+            ln = getattr(target_entity, 'last_name', '') or ''
+            full_n = f"{fn} {ln}".strip()
+            target_disp = full_n or (f"@{target_username}" if target_username else str(target_id))
+        else:
+            if clean_input.isdigit():
+                target_id = int(clean_input)
+                target_disp = f"ID {target_id}"
+            else:
+                target_username = clean_input
+                target_disp = f"@{target_username}"
 
-        dialogs = await parser_client.get_dialogs(limit=100)
-        groups = [d for d in dialogs if getattr(d, 'is_group', False) or getattr(d, 'is_channel', False)]
+        # 2. Извлечение ВСЕХ доступных аккаунту чатов и групп (без ограничения в 100!)
+        try:
+            dialogs = await parser_client.get_dialogs(limit=None)
+        except Exception:
+            dialogs = await parser_client.get_dialogs(limit=300)
 
-        all_results = []
-        semaphore = asyncio.Semaphore(10)
+        chats_to_scan = [d for d in dialogs if getattr(d, 'is_group', False) or getattr(d, 'is_channel', False)]
 
-        async def scan_chat(dialogue):
+        if not chats_to_scan:
+            await status_msg.edit_text(
+                "Подключённый аккаунт не состоит ни в одной группе или супергруппе.",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+                parse_mode="HTML"
+            )
+            return
+
+        found_messages = []
+        seen_keys = set()
+        total_chats = len(chats_to_scan)
+        scanned_count = 0
+        semaphore = asyncio.Semaphore(5)
+
+        async def scan_single_chat(dialogue):
+            nonlocal scanned_count
             chat_results = []
-            async with semaphore:
-                try:
-                    chat = dialogue.entity
-                    chat_title = getattr(dialogue, 'name', '') or getattr(chat, 'title', '') or 'Чат'
+            chat = dialogue.entity
+            chat_id = getattr(chat, 'id', 0)
+            chat_title = getattr(dialogue, 'name', '') or getattr(chat, 'title', '') or 'Чат'
 
-                    async for msg in parser_client.iter_messages(chat, from_user=target_entity, limit=50):
-                        if not msg:
+            async with semaphore:
+                # Уровень 1: Поиск по известному Entity
+                if target_entity:
+                    try:
+                        async for msg in parser_client.iter_messages(chat, from_user=target_entity, limit=100):
+                            if not msg:
+                                continue
+                            key = (chat_id, msg.id)
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+
+                            msg_url = get_message_link(chat, msg.id)
+                            preview = get_msg_preview(msg)
+                            date_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else ""
+
+                            chat_results.append({
+                                "title": chat_title,
+                                "url": msg_url,
+                                "text": preview,
+                                "date": date_str,
+                                "ts": msg.date.timestamp() if msg.date else 0
+                            })
+                    except Exception:
+                        pass
+
+                # Уровень 2: Ручная сверка sender_id
+                if not chat_results and target_id:
+                    try:
+                        async for msg in parser_client.iter_messages(chat, limit=120):
+                            if not msg:
+                                continue
+                            s_id = getattr(msg, 'sender_id', None) or (msg.from_id.user_id if hasattr(msg, 'from_id') and hasattr(msg.from_id, 'user_id') else None)
+                            if s_id and s_id == target_id:
+                                key = (chat_id, msg.id)
+                                if key in seen_keys:
+                                    continue
+                                seen_keys.add(key)
+
+                                msg_url = get_message_link(chat, msg.id)
+                                preview = get_msg_preview(msg)
+                                date_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else ""
+
+                                chat_results.append({
+                                    "title": chat_title,
+                                    "url": msg_url,
+                                    "text": preview,
+                                    "date": date_str,
+                                    "ts": msg.date.timestamp() if msg.date else 0
+                                })
+                    except Exception:
+                        pass
+
+            scanned_count += 1
+            if scanned_count % 5 == 0 or scanned_count == total_chats:
+                try:
+                    await status_msg.edit_text(
+                        f"🔍 Идет глубокое сканирование всех чатов аккаунта...\n"
+                        f"Пользователь: <b>{html.escape(target_disp)}</b>\n"
+                        f"Проверено чатов: <b>{scanned_count}/{total_chats}</b> | Найдено сообщений: <b>{len(found_messages) + len(chat_results)}</b>",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+
+            return chat_results
+
+        tasks = [scan_single_chat(d) for d in chats_to_scan]
+        results_nested = await asyncio.gather(*tasks)
+
+        for res_list in results_nested:
+            found_messages.extend(res_list)
+
+        # Уровень 3: Глобальный поиск по всей сети Telegram
+        if not found_messages and target_username:
+            try:
+                res = await parser_client(SearchGlobalRequest(
+                    q=target_username,
+                    filter=InputMessagesFilterEmpty(),
+                    min_date=0,
+                    max_date=0,
+                    offset_rate=0,
+                    offset_peer=InputPeerEmpty(),
+                    offset_id=0,
+                    limit=50
+                ))
+                if hasattr(res, 'messages'):
+                    for msg in res.messages:
+                        if not msg or not getattr(msg, 'id', None):
                             continue
-                        msg_url = get_message_link(chat, msg.id)
+                        chat_ent = None
+                        try:
+                            chat_ent = await parser_client.get_entity(msg.peer_id)
+                        except Exception:
+                            pass
+
+                        chat_title = getattr(chat_ent, 'title', 'Чат') if chat_ent else 'Чат'
+                        msg_url = get_message_link(chat_ent, msg.id) if chat_ent else '#'
                         preview = get_msg_preview(msg)
                         date_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else ""
 
-                        chat_results.append({
+                        found_messages.append({
                             "title": chat_title,
                             "url": msg_url,
                             "text": preview,
                             "date": date_str,
                             "ts": msg.date.timestamp() if msg.date else 0
                         })
-                except Exception:
-                    pass
-            return chat_results
+            except Exception as e:
+                print(f"Ошибка глобального поиска: {e}")
 
-        tasks = [scan_chat(d) for d in groups]
-        scan_data = await asyncio.gather(*tasks)
+        found_messages.sort(key=lambda x: x['ts'], reverse=True)
 
-        for res_list in scan_data:
-            all_results.extend(res_list)
-
-        all_results.sort(key=lambda x: x['ts'], reverse=True)
-
-        if not all_results:
+        if not found_messages:
             await status_msg.edit_text(
                 f"Сообщений пользователя <b>{html.escape(target_disp)}</b> в доступных чатах не найдено.",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
@@ -1305,14 +1426,14 @@ async def process_telelog_input(message: types.Message, state: FSMContext):
             )
             return
 
-        await state.update_data(telelog_results=all_results, telelog_target_disp=target_disp, telelog_page=0)
+        await state.update_data(telelog_results=found_messages, telelog_target_disp=target_disp, telelog_page=0)
 
-        text_out, kb = render_telelog_page(all_results, 0, target_disp)
+        text_out, kb = render_telelog_page(found_messages, 0, target_disp)
         await status_msg.edit_text(text_out, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
     except Exception as e:
         await status_msg.edit_text(
-            f"Не удалось пробить пользователя:\n<code>{html.escape(str(e))}</code>",
+            f"Произошла ошибка во время сканирования:\n<code>{html.escape(str(e))}</code>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
