@@ -1,6 +1,8 @@
-aiogram
+aiogram>=3.0.0
 telethon
+aiohttp
 python-dotenv
+rarfile
 python-socks[asyncio]
 pip install telethon
 pip install aiogram telethon python-dotenv aiohttp rarfile
