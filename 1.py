@@ -244,6 +244,8 @@ def format_account_display_name(
 
 
 def update_account_status_in_db(acc_id: int, emoji: str):
+    if acc_id == 0:
+        return
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("UPDATE user_accounts SET status_emoji = ? WHERE id = ?", (emoji, acc_id))
@@ -387,6 +389,8 @@ def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name
 
 
 def update_account_profile_info(acc_id: int, first_name: str, last_name: str, username: str):
+    if acc_id == 0:
+        return
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -398,6 +402,8 @@ def update_account_profile_info(acc_id: int, first_name: str, last_name: str, us
 
 
 def update_account_last_mailed(acc_id: int):
+    if acc_id == 0:
+        return
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -433,6 +439,9 @@ def get_user_accounts(owner_id: int):
 
 
 def get_account_by_id(acc_id: int, owner_id: int):
+    if acc_id == 0 and SYSTEM_SESSION_ENV:
+        return (0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "🟢")
+
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         if owner_id == ADMIN_ID:
@@ -449,6 +458,8 @@ def get_account_by_id(acc_id: int, owner_id: int):
 
 
 def delete_account_from_db(acc_id: int, owner_id: int):
+    if acc_id == 0:
+        return
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         if owner_id == ADMIN_ID:
@@ -550,7 +561,7 @@ class DirectDialogueSG(StatesGroup):
 
 
 # =========================================================
-# УЛУЧШЕННЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT И КАПЧИ
+# ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT И КАПЧИ
 # =========================================================
 
 def extract_captcha_url(resp) -> Optional[str]:
@@ -2683,7 +2694,7 @@ async def process_resume_mailing(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ИНВАЙТИНГ УЧАСТНИКОВ В ГРУППУ / КАНАЛ
+# ИНВАЙТИНГ УЧАСТНИКОВ В ГРУППУ / КАНАЛ (РАБОТАЕТ И БЕЗ ЛИЧНЫХ АККАУНТОВ!)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:inviting")
@@ -2694,10 +2705,15 @@ async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
         return
 
     accounts = get_user_accounts(callback.from_user.id)
-    if not accounts:
+    has_system_acc = bool(SYSTEM_SESSION_ENV)
+
+    if not accounts and not has_system_acc:
         await callback.message.answer(
-            "В системе нет доступных аккаунтов для инвайтинга.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+            "<b>Для инвайтинга нужен хотя бы 1 аккаунт.</b>\n\n"
+            "• Вы можете добавить свой аккаунт через «Добавить аккаунт»\n"
+            "• Или администратор бота может указать <code>SYSTEM_SESSION</code> в файле <code>.env</code>, чтобы инвайтинг работал для всех пользователей без привязки личных аккаунтов!",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML"
         )
         return
 
@@ -2707,7 +2723,7 @@ async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
         "<b>Модуль Инвайтинга в Канал/Группу</b>\n\n"
         "Отправьте ссылку или юзернейм целевой группы или Канала:\n"
         "Пример: <code>@my_channel</code> или <code>https://t.me/joinchat/...</code>\n\n"
-        "<i>💡 Важно: Для добавления подписчиков в Канал, привязанный аккаунт должен иметь права Администратора с правом «Добавление участников»!</i>",
+        "<i>💡 Важно: Для добавления подписчиков в Канал аккаунт инвайтера должен иметь права Администратора с правом «Добавление участников»!</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -2791,6 +2807,11 @@ async def process_inviting_users_input(message: types.Message, state: FSMContext
 
 async def run_background_inviting(user_id: int, target_chat_raw: str, users_list: List[str]):
     accounts = get_user_accounts(user_id)
+    
+    # Если у пользователя нет личных аккаунтов, используем Системный
+    if not accounts and SYSTEM_SESSION_ENV:
+        accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "🟢")]
+
     if not accounts:
         return
 
@@ -2953,7 +2974,7 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
                 await status_msg.edit_text(
                     f"<b>Инвайтинг в процессе ({u_idx + 1}/{len(users_list)})...</b>\n\n"
                     f"Успешно инвайтнуто: <b>{success_count}</b>\n"
-                    f"Не найдено / Скрыто настройками: <b>{not_found_count}</b>\n"
+                    f"Скрыты/Не найдены: <b>{not_found_count}</b>\n"
                     f"Закрытый профиль (Privacy): <b>{privacy_restricted_count}</b>\n"
                     f"Уже в группе/канале: <b>{already_participant_count}</b>\n"
                     f"Ошибки / Скип: <b>{failed_count}</b>",
@@ -3305,8 +3326,7 @@ async def process_channel(message: types.Message):
 
     if not parser_client:
         await status_msg.edit_text(
-            "<b>Для сбора комментаторов добавьте 1 аккаунт через «Добавить аккаунт».</b>\n\n"
-            "После добавления аккаунт будет автоматически вступать в каналы/группы и собирать комментаторов.",
+            "<b>Для сбора комментаторов добавьте 1 аккаунт через «Добавить аккаунт» (или укажите SYSTEM_SESSION в .env).</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
