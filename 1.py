@@ -115,7 +115,7 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
 
 
 def get_random_proxy() -> Optional[tuple]:
-    """Автоматически находит и выбирает случайный прокси."""
+    """Автоматически находит и выбирает случайный прокси (для ротации стран/IP)."""
     if PROXIES_RAW_ENV:
         lines = [line.strip() for line in PROXIES_RAW_ENV.splitlines() if line.strip() and not line.startswith("#")]
         if lines:
@@ -173,6 +173,7 @@ def init_db():
                 first_name TEXT,
                 last_name TEXT,
                 username TEXT,
+                status_emoji TEXT DEFAULT '🟢',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -203,18 +204,23 @@ def init_db():
             )
         """)
         
-        # Авто-миграция колонок если БД уже существовала
+        # Миграции
+        cursor.execute("PRAGMA table_info(user_accounts)")
+        acc_cols = [c[1] for c in cursor.fetchall()]
+        if 'status_emoji' not in acc_cols:
+            cursor.execute("ALTER TABLE user_accounts ADD COLUMN status_emoji TEXT DEFAULT '🟢'")
+
         cursor.execute("PRAGMA table_info(mailings)")
-        columns = [column[1] for column in cursor.fetchall()]
-        if 'targets_json' not in columns:
+        m_cols = [c[1] for c in cursor.fetchall()]
+        if 'targets_json' not in m_cols:
             cursor.execute("ALTER TABLE mailings ADD COLUMN targets_json TEXT")
-        if 'current_index' not in columns:
+        if 'current_index' not in m_cols:
             cursor.execute("ALTER TABLE mailings ADD COLUMN current_index INTEGER DEFAULT 0")
-        if 'media_ids_json' not in columns:
+        if 'media_ids_json' not in m_cols:
             cursor.execute("ALTER TABLE mailings ADD COLUMN media_ids_json TEXT")
-        if 'mail_text' not in columns:
+        if 'mail_text' not in m_cols:
             cursor.execute("ALTER TABLE mailings ADD COLUMN mail_text TEXT")
-        if 'auto_rotate' not in columns:
+        if 'auto_rotate' not in m_cols:
             cursor.execute("ALTER TABLE mailings ADD COLUMN auto_rotate INTEGER DEFAULT 0")
 
         conn.commit()
@@ -252,7 +258,13 @@ def format_account_display_name(
     return f"{prefix}{phone} {name_str}".strip()
 
 
-# --- РАБОТА С БД ---
+def update_account_status_in_db(acc_id: int, emoji: str):
+    """Обновляет статус бана/активности аккаунта в БД."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE user_accounts SET status_emoji = ? WHERE id = ?", (emoji, acc_id))
+        conn.commit()
+
 
 def create_mailing_record(user_id: int, account_phone: str, targets: List[str], mail_text: str, media_ids: List[int], auto_rotate: int = 0) -> int:
     with sqlite3.connect(DB_PATH) as conn:
@@ -426,11 +438,11 @@ def get_user_accounts(owner_id: int):
         cursor = conn.cursor()
         if owner_id == ADMIN_ID:
             cursor.execute(
-                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username FROM user_accounts ORDER BY id DESC"
+                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji FROM user_accounts ORDER BY id DESC"
             )
         else:
             cursor.execute(
-                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username FROM user_accounts WHERE owner_id = ? ORDER BY id DESC",
+                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji FROM user_accounts WHERE owner_id = ? ORDER BY id DESC",
                 (owner_id,)
             )
         return cursor.fetchall()
@@ -441,12 +453,12 @@ def get_account_by_id(acc_id: int, owner_id: int):
         cursor = conn.cursor()
         if owner_id == ADMIN_ID:
             cursor.execute(
-                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username FROM user_accounts WHERE id = ?",
+                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji FROM user_accounts WHERE id = ?",
                 (acc_id,)
             )
         else:
             cursor.execute(
-                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username FROM user_accounts WHERE id = ? AND owner_id = ?",
+                "SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji FROM user_accounts WHERE id = ? AND owner_id = ?",
                 (acc_id, owner_id)
             )
         return cursor.fetchone()
@@ -548,34 +560,57 @@ class DirectDialogueSG(StatesGroup):
 
 
 # =========================================================
-# ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
+# УЛУЧШЕННЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT И КАПЧИ
 # =========================================================
 
-def extract_urls_from_telethon_msg(resp) -> list[str]:
-    urls = []
+def extract_captcha_url(resp) -> Optional[str]:
+    """Точно извлекает ссылку на прохождение капчи/верификации из сообщения или кнопок SpamBot."""
     if not resp:
-        return urls
+        return None
 
+    urls = []
+
+    # 1. Извлечение из Inline и WebApp кнопок
+    if hasattr(resp, 'buttons') and resp.buttons:
+        for row in resp.buttons:
+            for button in row:
+                # Прямая URL-кнопка
+                if hasattr(button, 'url') and button.url:
+                    urls.append(button.url)
+                
+                # Поля структуры кнопки Telethon
+                btn_obj = getattr(button, 'button', None)
+                if btn_obj:
+                    if getattr(btn_obj, 'url', None):
+                        urls.append(btn_obj.url)
+                    web_app = getattr(btn_obj, 'web_app', None)
+                    if web_app and getattr(web_app, 'url', None):
+                        urls.append(web_app.url)
+
+    # 2. Извлечение из текста сообщения
     if hasattr(resp, 'text') and resp.text:
         found_urls = re.findall(r'https?://[^\s<>"]+', resp.text)
         urls.extend(found_urls)
 
-    if hasattr(resp, 'buttons') and resp.buttons:
-        for row in resp.buttons:
-            for button in row:
-                if hasattr(button, 'url') and button.url:
-                    urls.append(button.url)
-                elif hasattr(button, 'button') and getattr(button.button, 'url', None):
-                    urls.append(button.button.url)
-
-    filtered_urls = []
+    # Очистка и фильтрация служебных ссылок
     for u in set(urls):
-        u_lower = u.lower()
-        if any(ignore in u_lower for ignore in ["t.me/spambot", "telegram.org/spambot", "t.me/share"]):
-            continue
-        filtered_urls.append(u)
+        u_clean = u.strip().rstrip(".,);")
+        u_lower = u_clean.lower()
 
-    return filtered_urls
+        # Игнорируем стандартные внутренние ссылки, не относящиеся к капче
+        if any(ignore in u_lower for ignore in ["telegram.org/faq", "t.me/share", "t.me/spambot?start="]):
+            continue
+        
+        # Если ссылка ведет на верификацию spambot/captcha/telegram
+        if any(target in u_lower for target in ["spambot", "verify", "captcha", "telegram.org", "t.me"]):
+            return u_clean
+
+    for u in set(urls):
+        u_clean = u.strip().rstrip(".,);")
+        if not any(ignore in u_clean.lower() for ignore in ["telegram.org/faq", "t.me/share"]):
+            return u_clean
+
+    return None
 
 
 def parse_spambot_expiration(text: str) -> str:
@@ -606,39 +641,38 @@ def generate_human_appeal_text() -> str:
         "Здравствуйте, служба поддержки Telegram!",
         "Добрый день!",
         "Здравствуйте!",
-        "Приветствую поддержку Telegram!",
-        "Hello Telegram Support team!"
+        "Приветствую поддержку Telegram!"
     ]
     statements = [
         "Мой аккаунт был ограничен по ошибке.",
         "Похоже, ограничения были наложены ошибочно.",
         "Произошла ошибка при автоматической блокировке аккаунта.",
-        "Мой профиль попал под спам-блок случайно.",
-        "My account was limited by mistake."
+        "Мой профиль попал под спам-блок случайно."
     ]
     explanations = [
         "Я использую Telegram только для личного общения и работы. Никакого спама или массовых рассылок не совершалось.",
         "Я никому не рассылал нежелательные сообщения и не нарушал правил платформы, переписывался только по делу.",
         "Никаких массовых сообщений или рекламы с этого аккаунта не отправлялось, система ошиблась.",
-        "Я общался исключительно с друзьями и клиентами по делу, никакого спама незнакомцам не писал.",
-        "I have not sent any spam or unwanted messages to users. I use Telegram for personal chats only."
+        "Я общался исключительно с друзьями и клиентами по делу, никакого спама незнакомцам не писал."
     ]
     requests = [
         "Пожалуйста, проверьте мой аккаунт и снимите ограничения. Заранее спасибо!",
         "Прошу пересмотреть решение и разблокировать отправку сообщений. Спасибо за помощь!",
         "Проверьте, пожалуйста, информацию и помогите восстановить полный доступ.",
-        "Надеюсь на вашу помощь в снятии спам-блока. Заранее благодарю!",
-        "Please review my account and release restrictions. Thank you!"
+        "Надеюсь на вашу помощь в снятии спам-блока. Заранее благодарю!"
     ]
     return f"{random.choice(greetings)} {random.choice(statements)} {random.choice(explanations)} {random.choice(requests)}"
 
 
 async def check_account_full_status(session_str: str, acc_id: Optional[int] = None) -> tuple[str, str]:
+    """Проверяет статус аккаунта и МГНОВЕННО обновляет статус в БД."""
     client = TelegramClient(
         StringSession(session_str), API_ID, API_HASH,
         proxy=get_random_proxy(),
         timeout=5, connection_retries=1
     )
+    res_emoji, res_desc = "🔴", "Ошибка подключения"
+
     try:
         await client.connect()
     except Exception:
@@ -650,59 +684,51 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
         try:
             await client.connect()
         except Exception:
+            if acc_id: update_account_status_in_db(acc_id, "🔴")
             return "🔴", "Ошибка подключения"
 
     try:
         if not await client.is_user_authorized():
-            return "🔴", "Недействительна"
+            res_emoji, res_desc = "🔴", "Недействительна"
+            if acc_id: update_account_status_in_db(acc_id, "🔴")
+            return res_emoji, res_desc
 
         me = await client.get_me()
         if not me or getattr(me, 'restricted', False):
-            return "🔴", "Заблокирован"
+            res_emoji, res_desc = "🔴", "Заблокирован"
+            if acc_id: update_account_status_in_db(acc_id, "🔴")
+            return res_emoji, res_desc
 
         if acc_id and me:
             update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
 
         try:
-            async with client.conversation('@SpamBot', timeout=5) as conv:
+            async with client.conversation('@SpamBot', timeout=6) as conv:
                 await conv.send_message('/start')
                 resp = await conv.get_response()
                 raw_text = resp.text if resp and resp.text else ""
                 text = raw_text.lower()
 
-                clean_phrases = [
-                    "свободен", "good news", "никаких ограничений", "no limits",
-                    "free as a bird", "ограничений нет", "не ограничен", "абсолютно свободен"
-                ]
-                block_phrases = [
-                    "ограничен", "limited", "жалоб", "наложены ограничения",
-                    "пока не можете", "к сожалению", "dura lex"
-                ]
+                clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "free as a bird", "ограничений нет", "не ограничен"]
+                block_phrases = ["ограничен", "limited", "жалоб", "наложены ограничения", "пока не можете", "к сожалению", "dura lex"]
 
                 if any(phrase in text for phrase in clean_phrases):
-                    return "🟢", "Активен"
+                    res_emoji, res_desc = "🟢", "Активен"
                 elif any(phrase in text for phrase in block_phrases):
-                    desc = parse_spambot_expiration(raw_text)
-                    return "🟡", desc
+                    res_desc = parse_spambot_expiration(raw_text)
+                    res_emoji = "🟡"
                 else:
-                    await conv.send_message('/start')
-                    resp2 = await conv.get_response()
-                    raw_text2 = resp2.text if resp2 and resp2.text else ""
-                    text2 = raw_text2.lower()
-                    if any(phrase in text2 for phrase in clean_phrases):
-                        return "🟢", "Активен"
-                    elif any(phrase in text2 for phrase in block_phrases):
-                        desc = parse_spambot_expiration(raw_text2)
-                        return "🟡", desc
-                    else:
-                        return "🟢", "Активен"
+                    res_emoji, res_desc = "🟢", "Активен"
         except Exception:
-            return "🟢", "Активен"
+            res_emoji, res_desc = "🟢", "Активен"
 
     except Exception:
-        return "🔴", "Ошибка / Удален"
+        res_emoji, res_desc = "🔴", "Ошибка / Удален"
     finally:
+        if acc_id: update_account_status_in_db(acc_id, res_emoji)
         await client.disconnect()
+
+    return res_emoji, res_desc
 
 
 async def get_account_status_emoji(session_str: str, acc_id: Optional[int] = None) -> str:
@@ -711,6 +737,7 @@ async def get_account_status_emoji(session_str: str, acc_id: Optional[int] = Non
 
 
 async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, str, Optional[str]]:
+    """Пошаговый логический обработчик общения с SpamBot."""
     clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "ограничений нет", "не ограничен"]
     completion_phrases = [
         "заявка уже", "на рассмотрении", "уже отправлена", "reviewing", "pending", 
@@ -718,83 +745,84 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
         "будет рассмотрена", "рассмотрение"
     ]
 
-    sent_appeal_text = False
-
     await conv.send_message('/start')
     resp = await conv.get_response()
 
-    for _ in range(8):
+    for step in range(8):
         if not resp or not resp.text:
             break
 
         text_lower = resp.text.lower()
 
+        # 1. Проверка на отсутствие ограничений
         if any(p in text_lower for p in clean_phrases):
             return 'clean', "🟢 <b>Ограничений нет! Аккаунт полностью свободен.</b>", None
 
+        # 2. Проверка, находится ли заявка уже на рассмотрении
         if any(p in text_lower for p in completion_phrases):
             final_text = resp.text[:350] if resp.text else "Заявка передана поддержке."
             return 'completed', f"<b>Заявка принята и находится на рассмотрении!</b>\n\nОтвет SpamBot:\n<i>{html.escape(final_text)}</i>", None
 
-        if not is_phase2:
-            urls = extract_urls_from_telethon_msg(resp)
-            if urls:
-                return 'needs_verification', resp.text, urls[0]
+        # 3. Извлечение ссылки на капчу
+        captcha_url = extract_captcha_url(resp)
+        if captcha_url and not is_phase2:
+            return 'needs_verification', resp.text, captcha_url
 
+        # 4. Нажатие интерактивных кнопок по цепочке диалога SpamBot
+        clicked = False
         if resp.buttons:
-            clicked = False
             for r_idx, row in enumerate(resp.buttons):
                 for c_idx, button in enumerate(row):
-                    btn_txt = button.text.lower()
+                    btn_txt = (button.text or "").lower()
 
+                    # Нажатие "Done/Готово" во 2-й фазе после прохождения веб-капчи
                     if is_phase2 and any(kw in btn_txt for kw in ["done", "готово", "прошел", "подтвердил", "далее", "completed"]):
-                        try:
-                            await resp.click(r_idx, c_idx)
-                            resp = await conv.get_response()
-                            clicked = True
-                            break
-                        except Exception:
-                            pass
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
+
+                    # Нажатие "Это ошибка" / "This is a mistake"
                     elif any(kw in btn_txt for kw in ["ошибка", "mistake", "жалоба", "appeal", "это ошибка", "this is a mistake"]):
-                        try:
-                            await resp.click(r_idx, c_idx)
-                            resp = await conv.get_response()
-                            clicked = True
-                            break
-                        except Exception:
-                            pass
-                    elif any(kw in btn_txt for kw in ["да", "yes", "уверен", "confirm"]):
-                        try:
-                            await resp.click(r_idx, c_idx)
-                            resp = await conv.get_response()
-                            clicked = True
-                            break
-                        except Exception:
-                            pass
-                    elif any(kw in btn_txt for kw in ["нет", "no", "не делал", "never"]):
-                        try:
-                            await resp.click(r_idx, c_idx)
-                            resp = await conv.get_response()
-                            clicked = True
-                            break
-                        except Exception:
-                            pass
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
+
+                    # Нажатие "Нет, ничего подобного" / "No, never done that"
+                    elif any(kw in btn_txt for kw in ["нет", "no", "не делал", "never", "не писал"]):
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
+
+                    # Нажатие "Да" / "Confirm"
+                    elif any(kw in btn_txt for kw in ["да", "yes", "уверен", "confirm", "согласен", "подтверждаю"]):
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
 
                 if clicked:
                     break
 
             if clicked:
-                await asyncio.sleep(1)
+                await asyncio.sleep(1.2)
                 continue
 
-        if not sent_appeal_text:
+        # 5. Если SpamBot просит написать причину вручную
+        text_request_kw = ["напишите", "опишите", "почему", "reason", "details", "explain", "расскажите", "сообщение"]
+        if any(kw in text_lower for kw in text_request_kw) or "ошибк" in text_lower or "проблем" in text_lower:
             appeal_msg = generate_human_appeal_text()
             await conv.send_message(appeal_msg)
-            sent_appeal_text = True
             resp = await conv.get_response()
-            await asyncio.sleep(1)
+            await asyncio.sleep(1.2)
             continue
         else:
+            appeal_msg = generate_human_appeal_text()
+            await conv.send_message(appeal_msg)
+            resp = await conv.get_response()
+            await asyncio.sleep(1.2)
             break
 
     final_resp_text = resp.text[:350] if (resp and resp.text) else "Заявка отправлена."
@@ -1267,7 +1295,7 @@ async def run_account_checker(callback: types.CallbackQuery, state: FSMContext):
     semaphore = asyncio.Semaphore(5)
 
     async def check_task(acc):
-        acc_id, phone, session_str, last_mailed, first_name, last_name, username = acc
+        acc_id, phone, session_str, last_mailed, first_name, last_name, username, status_emoji = acc
         async with semaphore:
             emoji, desc = await check_account_full_status(session_str, acc_id=acc_id)
             refreshed = get_account_by_id(acc_id, callback.from_user.id) or acc
@@ -1310,7 +1338,7 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
     semaphore = asyncio.Semaphore(3)
 
     async def appeal_task(acc):
-        acc_id, phone, session_str, _, first_name, last_name, username = acc
+        acc_id, phone, session_str, _, first_name, last_name, username, _ = acc
         async with semaphore:
             emoji, _ = await check_account_full_status(session_str, acc_id=acc_id)
             if emoji == "🟡":
@@ -1326,9 +1354,12 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
 
     for acc_id, disp, status, text, url in results:
         if status == 'needs_verification' and url:
-            report_lines.append(f"<code>{html.escape(disp)}</code>:\nКапча: {url}")
+            report_lines.append(f"<code>{html.escape(disp)}</code>:\n👉 <a href=\"{url}\"><b>[ ПРОЙТИ ВЕБ-КАПЧУ ]</b></a>")
             kb.inline_keyboard.append([
-                InlineKeyboardButton(text=f"Я прошёл капчу ({disp})", callback_data=f"finish_appeal:{acc_id}")
+                InlineKeyboardButton(text=f"🌐 Пройти капчу ({disp})", url=url)
+            ])
+            kb.inline_keyboard.append([
+                InlineKeyboardButton(text=f"✅ Я прошёл капчу ({disp})", callback_data=f"finish_appeal:{acc_id}")
             ])
         elif status == 'completed':
             report_lines.append(f"<code>{html.escape(disp)}</code>: {text}")
@@ -1347,7 +1378,8 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
     await callback.message.edit_text(
         "<b>Результаты запуска ИИ-апелляций:</b>\n\n" + "\n\n".join(report_lines),
         reply_markup=kb,
-        parse_mode="HTML"
+        parse_mode="HTML",
+        disable_web_page_preview=True
     )
 
 
@@ -1574,7 +1606,7 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
     target_msg = await msg_func("Загрузка аккаунтов...")
 
     async def get_acc_btn(acc):
-        acc_id, phone, session_str, _, first_name, last_name, username = acc
+        acc_id, phone, session_str, _, first_name, last_name, username, status_emoji = acc
         emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
         refreshed = get_account_by_id(acc_id, user_id) or acc
         disp_name = format_account_display_name(phone, refreshed[4], refreshed[5], refreshed[6], emoji=emoji)
@@ -1598,7 +1630,7 @@ async def process_account_info(callback: types.CallbackQuery):
         await callback.answer("Аккаунт не найден", show_alert=True)
         return
 
-    _, phone, session_str, last_mailed, _, _, _ = acc_data
+    _, phone, session_str, last_mailed, _, _, _, status_emoji = acc_data
     await callback.message.edit_text("Получение данных...")
 
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
@@ -1610,7 +1642,8 @@ async def process_account_info(callback: types.CallbackQuery):
 
     try:
         if not await client.is_user_authorized():
-            await callback.message.edit_text(f"Неактивен <code>{html.escape(phone)}</code>",
+            update_account_status_in_db(acc_id, "🔴")
+            await callback.message.edit_text(f"🔴 Неактивен <code>{html.escape(phone)}</code>",
                                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                                                  [InlineKeyboardButton(text="Удалить", callback_data=f"acc_del:{acc_id}")],
                                                  [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
@@ -1622,6 +1655,7 @@ async def process_account_info(callback: types.CallbackQuery):
             update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
 
         info_text = (
+            f"Статус: <b>{status_emoji}</b>\n"
             f"Номер: <code>{html.escape(phone)}</code>\n"
             f"Имя: {html.escape(me.first_name or '')} {html.escape(me.last_name or '')}\n"
             f"Юзернейм: @{me.username if me.username else 'Нет'}\n"
@@ -1653,7 +1687,7 @@ async def process_get_login_code(callback: types.CallbackQuery):
         await callback.answer("Аккаунт не найден", show_alert=True)
         return
 
-    _, phone, session_str, _, _, _, _ = acc_data
+    _, phone, session_str, _, _, _, _, _ = acc_data
     await callback.message.edit_text(
         f"Подключение к <code>{html.escape(phone)}</code> и проверка сообщений...",
         parse_mode="HTML"
@@ -1672,6 +1706,7 @@ async def process_get_login_code(callback: types.CallbackQuery):
 
     try:
         if not await client.is_user_authorized():
+            update_account_status_in_db(acc_id, "🔴")
             await callback.message.edit_text("Сессия аккаунта недействительна.", parse_mode="HTML")
             return
 
@@ -1760,10 +1795,18 @@ async def process_account_appeal(callback: types.CallbackQuery):
 
     if status == 'needs_verification' and verification_url:
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Я прошёл капчу", callback_data=f"finish_appeal:{acc_id}")],
+            [InlineKeyboardButton(text="🌐 Пройти капчу в браузере", url=verification_url)],
+            [InlineKeyboardButton(text="✅ Я прошёл капчу", callback_data=f"finish_appeal:{acc_id}")],
             [InlineKeyboardButton(text="К аккаунту", callback_data=f"acc_info:{acc_id}")]
         ])
-        await callback.message.edit_text(verification_url, reply_markup=kb, disable_web_page_preview=False)
+        await callback.message.edit_text(
+            f"<b>Требуется прохождение веб-капчи:</b>\n\n"
+            f"👉 <a href=\"{verification_url}\"><b>[ ССЫЛКА НА ПРОХОЖДЕНИЕ КАПЧИ ]</b></a>\n\n"
+            f"<i>Пройдите капчу по кнопке ниже и нажмите «Я прошёл капчу».</i>",
+            reply_markup=kb,
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
     else:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data=f"acc_info:{acc_id}")]])
         await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
@@ -1825,8 +1868,8 @@ async def mass_edit_start(callback: types.CallbackQuery, state: FSMContext):
     ])
 
     for acc in accounts:
-        acc_id, phone, _, _, first_name, last_name, username = acc
-        disp_name = format_account_display_name(phone, first_name, last_name, username)
+        acc_id, phone, _, _, first_name, last_name, username, status_emoji = acc
+        disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=status_emoji)
         kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"mass_scope:{acc_id}")])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
@@ -1936,7 +1979,7 @@ async def process_names_bio_input(message: types.Message, state: FSMContext):
     success, failed = 0, 0
 
     for acc in accounts:
-        acc_id, phone, session_str, _, _, _, _ = acc
+        acc_id, phone, session_str, _, _, _, _, _ = acc
         
         first_name = apply_spintax(fn_template) if fn_template else ""
         last_name = apply_spintax(ln_template) if ln_template else ""
@@ -1955,6 +1998,7 @@ async def process_names_bio_input(message: types.Message, state: FSMContext):
                 update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
                 success += 1
             else:
+                update_account_status_in_db(acc_id, "🔴")
                 failed += 1
         except Exception as e:
             print(f"Ошибка при обновлении профиля {phone}: {e}")
@@ -2015,7 +2059,7 @@ async def run_mass_avatars_upload(callback: types.CallbackQuery, state: FSMConte
     success, failed = 0, 0
 
     for acc in accounts:
-        acc_id, phone, session_str, _, _, _, _ = acc
+        acc_id, phone, session_str, _, _, _, _, _ = acc
         chosen_photo = random.choice(photo_paths)
 
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
@@ -2026,6 +2070,7 @@ async def run_mass_avatars_upload(callback: types.CallbackQuery, state: FSMConte
                 await client(UploadProfilePhotoRequest(file=file))
                 success += 1
             else:
+                update_account_status_in_db(acc_id, "🔴")
                 failed += 1
         except Exception as e:
             print(f"Ошибка при загрузке аватарки {phone}: {e}")
@@ -2066,7 +2111,7 @@ async def process_usernames_input(message: types.Message, state: FSMContext):
     usernames_list = [u.strip().lstrip("@") for u in text.split("\n") if u.strip()]
 
     for idx, acc in enumerate(accounts):
-        acc_id, phone, session_str, _, _, _, _ = acc
+        acc_id, phone, session_str, _, _, _, _, _ = acc
 
         if is_pattern:
             rand_suffix = "".join(random.choices("abcdefghijklmnopqrstuvwxyz0123456789", k=6))
@@ -2086,6 +2131,7 @@ async def process_usernames_input(message: types.Message, state: FSMContext):
                 update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
                 success += 1
             else:
+                update_account_status_in_db(acc_id, "🔴")
                 failed += 1
         except (UsernameOccupiedError, UsernameInvalidError):
             print(f"Юзернейм @{target_username} занят или некорректен.")
@@ -2124,7 +2170,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
     success, failed = 0, 0
 
     for acc in accounts:
-        acc_id, phone, session_str, _, _, _, _ = acc
+        acc_id, phone, session_str, _, _, _, _, _ = acc
 
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
@@ -2133,6 +2179,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
                 await client.edit_2fa_password(new_password=new_password, hint=hint)
                 success += 1
             else:
+                update_account_status_in_db(acc_id, "🔴")
                 failed += 1
         except Exception as e:
             print(f"Ошибка смены 2FA для {phone}: {e}")
@@ -2154,7 +2201,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# РАССЫЛКА И АВТО-УПРАВЛЕНИЕ СПАМ-БЛОКАМИ
+# РАССЫЛКА (С РОТАЦИЕЙ СТРАН/ПРОКСИ И АВТО-УПРАВЛЕНИЕМ СПАМ-БЛОКАМИ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:mailing")
@@ -2175,7 +2222,7 @@ async def start_mailing_flow(callback: types.CallbackQuery, state: FSMContext):
     status_msg = await callback.message.answer("Загрузка аккаунтов...")
 
     async def get_btn(acc):
-        acc_id, phone, session_str, last_mailed, first_name, last_name, username = acc
+        acc_id, phone, session_str, last_mailed, first_name, last_name, username, status_emoji = acc
         emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
         refreshed = get_account_by_id(acc_id, callback.from_user.id) or acc
         disp_name = format_account_display_name(phone, refreshed[4], refreshed[5], refreshed[6], emoji=emoji)
@@ -2325,7 +2372,8 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
         f"Режим: <b>{mode_str}</b>\n"
         f"Получателей: <b>{len(targets)}</b>\n"
         f"Медиафайлов: <b>{len(media_msg_ids)}</b>\n"
-        f"Длина текста: <b>{len(mail_text)}</b> символов",
+        f"Длина текста: <b>{len(mail_text)}</b> символов\n"
+        f"<i>💡 Авто-ротация стран/прокси: Каждые 5 сообщений!</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -2345,12 +2393,13 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
         finish_mailing_record(mailing_id, success, failed, 'error')
         return
 
-    _, phone, session_str, _, first_name, last_name, username = acc_data
+    _, phone, session_str, _, first_name, last_name, username, _ = acc_data
     disp_name = format_account_display_name(phone, first_name, last_name, username)
 
     active_mailing_tasks[mailing_id] = True
     update_mailing_progress(mailing_id, success, failed, current_index, 'running', account_phone=phone)
 
+    # Инициализация клиента
     current_proxy = get_random_proxy()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=current_proxy, timeout=10, connection_retries=2)
 
@@ -2361,12 +2410,14 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
         try:
             await client.connect()
         except Exception:
+            update_account_status_in_db(acc_id, "🔴")
             finish_mailing_record(mailing_id, success, failed, 'error')
             active_mailing_tasks.pop(mailing_id, None)
             return
 
     hit_spamblock = False
     was_cancelled = False
+    sent_in_current_proxy_session = 0
 
     try:
         saved_media_file = None
@@ -2415,6 +2466,19 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 was_cancelled = True
                 break
 
+            # --- РОТАЦИЯ СТРАН / ПРОКСИ КАЖДЫЕ 5 ОТПРАВЛЕННЫХ СООБЩЕНИЙ ---
+            if sent_in_current_proxy_session >= 5:
+                print(f"🔄 Выполнена ротация страны/прокси для {phone} (5 сообщений отправлено).")
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                
+                new_proxy = get_random_proxy()
+                client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=new_proxy, timeout=10, connection_retries=2)
+                await client.connect()
+                sent_in_current_proxy_session = 0
+
             target = targets[current_index]
             personalized_text = apply_spintax(mail_text)
             target_entity = None
@@ -2455,6 +2519,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
 
                 success += 1
                 current_index += 1
+                sent_in_current_proxy_session += 1
                 update_mailing_progress(mailing_id, success, failed, current_index, 'running')
 
             except FloodWaitError as e:
@@ -2468,6 +2533,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 if isinstance(e, PeerFloodError) or "PEER_FLOOD" in err_msg or "USER_BANNED_IN_CHANNEL" in err_msg:
                     print(f"⚠️ Срабатывание СПАМ-БЛОКА на аккаунте {phone}!")
                     hit_spamblock = True
+                    update_account_status_in_db(acc_id, "🟡")
                     failed += 1
                     break
                 else:
@@ -2493,11 +2559,12 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
 
     if hit_spamblock:
         update_mailing_progress(mailing_id, success, failed, current_index, 'paused_block')
+        update_account_status_in_db(acc_id, "🟡")
 
-        # Запуск ИИ-диалога со SpamBot в фоновом режиме
+        # Мгновенный запуск ИИ-диалога со SpamBot
         spambot_status, spambot_text, captcha_url = await run_spambot_dialog_phase1(session_str)
 
-        # Авто-ротация аккаунтов если режим включен
+        # Если включен режим авто-смены
         if auto_rotate:
             all_user_accs = get_user_accounts(user_id)
             next_acc = None
@@ -2512,9 +2579,9 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 try:
                     await bot.send_message(
                         user_id,
-                        f"⚠️ <b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b>\n"
-                        f"🤖 SpamBot запущена апелляция.\n"
-                        f"🛡️ <b>Режим Авто-Смены:</b> Переключаемся на {html.escape(next_acc[1])} и продолжаю рассылку!",
+                        f"⚠️ <b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b> (Статус в БД обновлен 🟡)\n"
+                        f"🤖 SpamBot запущена ИИ-апелляция.\n"
+                        f"🛡️ <b>Режим Авто-Смены:</b> Переключаемся на {html.escape(next_acc[1])} и продолжаем рассылку!",
                         parse_mode="HTML"
                     )
                 except Exception:
@@ -2523,7 +2590,6 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 asyncio.create_task(run_background_mailing(mailing_id, user_id, next_acc[0]))
                 return
 
-        # Если авто-ротация отключена или нет свободных аккаунтов
         kb = InlineKeyboardMarkup(inline_keyboard=[])
         if spambot_status == 'needs_verification' and captcha_url:
             kb.inline_keyboard.append([InlineKeyboardButton(text="🌐 Пройти капчу в браузере", url=captcha_url)])
@@ -2533,16 +2599,21 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
         kb.inline_keyboard.append([InlineKeyboardButton(text="🔀 Продолжить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{mailing_id}")])
         kb.inline_keyboard.append([InlineKeyboardButton(text="🛑 Остановить рассылку", callback_data=f"stop_mail:{mailing_id}")])
 
+        captcha_info = ""
+        if captcha_url:
+            captcha_info = f"\n\n👉 <a href=\"{captcha_url}\"><b>[ НАЖМИТЕ СЮДА ДЛЯ ПРОХОЖДЕНИЯ ВЕБ-КАПЧИ ]</b></a>"
+
         try:
             await bot.send_message(
                 user_id,
                 f"🚨 <b>РАССЫЛКА #{mailing_id} ОСТАНОВЛЕНА ИЗ-ЗА СПАМ-БЛОКА!</b>\n\n"
-                f"Аккаунт: <code>{html.escape(disp_name)}</code>\n"
+                f"Аккаунт: <code>{html.escape(disp_name)}</code> (Статус в БД: 🟡)\n"
                 f"Осталось адресатов: <b>{len(targets) - current_index}</b> из <b>{len(targets)}</b>\n\n"
-                f"🤖 <b>Ответ ИИ SpamBot:</b>\n<i>{spambot_text}</i>\n\n"
+                f"🤖 <b>Ответ ИИ SpamBot:</b>\n<i>{spambot_text}</i>{captcha_info}\n\n"
                 f"Выберите действие:",
                 reply_markup=kb,
-                parse_mode="HTML"
+                parse_mode="HTML",
+                disable_web_page_preview=True
             )
         except Exception:
             pass
@@ -2631,7 +2702,7 @@ async def process_resume_mailing(callback: types.CallbackQuery):
         kb = InlineKeyboardMarkup(inline_keyboard=[])
 
         for acc in accounts:
-            acc_id, phone, session_str, _, first_name, last_name, username = acc
+            acc_id, phone, session_str, _, first_name, last_name, username, status_emoji = acc
             emoji = await get_account_status_emoji(session_str, acc_id=acc_id)
             disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
             kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"resume_mail:switch:{m_id}:{acc_id}")])
