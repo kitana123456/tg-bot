@@ -1023,7 +1023,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (БЕСКОНЕЧНЫЙ НЕПРЕРЫВНЫЙ РЕЖИМ ПЕРЕХОДОВ)
+# ДИАЛОГ ПО ID (МИНИМАЛИСТИЧНЫЙ ИНЛАЙН РЕЖИМ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1034,12 +1034,9 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
         return
 
     await state.set_state(DirectDialogueSG.waiting_for_target)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]])
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Открытие диалогов по ID / Юзернеймам (Бесконечный режим):</b>\n\n"
-        "Отправляйте ID пользователей, @username или номера телефонов (по одному или списком).\n"
-        "Бот будет непрерывно генерировать гиперобъект ссылки прямого перехода.\n\n"
-        "<i>Для выхода из режима нажмите «Закрыть режим».</i>",
+        "<b>Диалог по ID</b>\n\nОтправьте ID или @username (можно отправлять несколько подряд):",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1049,21 +1046,14 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
 async def process_dialogue_target_input(message: types.Message, state: FSMContext):
     lines = [line.strip() for line in message.text.strip().split("\n") if line.strip()]
     if not lines:
-        await message.answer("Пожалуйста, отправьте ID или @username.")
         return
 
-    result_text_blocks = []
-    kb_buttons = []
-
-    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
-
-    for target_raw in lines[:15]:
+    for target_raw in lines[:10]:
         clean_target = target_raw.strip().replace(" ", "")
         
         target_id = None
         username = None
         phone = None
-        display_name = clean_target
 
         if clean_target.isdigit() or (clean_target.startswith("-") and clean_target[1:].isdigit()):
             target_id = clean_target
@@ -1079,63 +1069,26 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
             elif re.match(r'^\d+$', clean_target):
                 target_id = clean_target
 
-        # Пробуем вытащить имя или юзернейм из базы/сессий, если известно
-        if parser_client and (target_id or username or phone):
-            try:
-                entity_arg = int(target_id) if target_id else (username or f"+{phone}")
-                ent = await parser_client.get_entity(entity_arg)
-                if ent:
-                    if getattr(ent, 'id', None):
-                        target_id = str(ent.id)
-                    if getattr(ent, 'username', None) and not username:
-                        username = ent.username
-                    fn = getattr(ent, 'first_name', '') or ''
-                    ln = getattr(ent, 'last_name', '') or ''
-                    full_n = f"{fn} {ln}".strip()
-                    if full_n:
-                        display_name = full_n
-            except Exception:
-                pass
-
-        if username:
-            link = f"https://t.me/{username}"
-            text_block = f"• Пользователь <b>{html.escape(display_name)}</b> (@{username}):\n👉 <a href=\"{link}\"><b>НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА</b></a>"
-            kb_buttons.append([InlineKeyboardButton(text=f"Открыть @{username}", url=link)])
-        elif target_id:
+        if target_id:
             link = f"tg://user?id={target_id}"
-            text_block = f"• Пользователь ID <code>{target_id}</code> ({html.escape(display_name)}):\n👉 <a href=\"{link}\"><b>НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА</b></a>"
+            label = f"ID: {target_id}"
+        elif username:
+            link = f"https://t.me/{username}"
+            label = f"@{username}"
         elif phone:
             link = f"https://t.me/+{phone}"
-            text_block = f"• Телефон +{phone}:\n👉 <a href=\"{link}\"><b>НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА</b></a>"
-            kb_buttons.append([InlineKeyboardButton(text=f"Открыть +{phone}", url=link)])
+            label = f"+{phone}"
         else:
             continue
 
-        result_text_blocks.append(text_block)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"💬 Написать ({label})", url=link)],
+            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+        ])
 
-    if should_disconnect and parser_client:
-        try:
-            await parser_client.disconnect()
-        except Exception:
-            pass
+        await message.answer(f"Чат для <code>{html.escape(label)}</code>:", reply_markup=kb, parse_mode="HTML")
 
-    if not result_text_blocks:
-        await message.answer("Не удалось распознать ID или юзернейм. Попробуйте ещё раз:",
-                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]]))
-        return
-
-    kb_buttons.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
-    kb = InlineKeyboardMarkup(inline_keyboard=kb_buttons)
-
-    out_msg = (
-        "<b>Ссылка для перехода в диалог готова:</b>\n\n"
-        + "\n\n".join(result_text_blocks)
-        + "\n\n<i>Нажмите на синюю ссылку «НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА» выше, чтобы перейти в диалог с вашего личного аккаунта Telegram.\n"
-        "<b>Режим активен:</b> отправляйте следующие ID подряд! Для выключения нажмите «Закрыть режим».</i>"
-    )
-
-    await message.answer(out_msg, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-    # Состояние не сбрасываем: режим активен бесконечно!
+    # Режим не сбрасываем, чтобы отправлять ID бесконечно!
 
 
 # =========================================================
