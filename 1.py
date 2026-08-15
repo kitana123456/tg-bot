@@ -73,7 +73,8 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
 active_mailing_tasks: Dict[int, bool] = {}
 active_inviting_tasks: Dict[int, bool] = {}
-secret_listeners_clients: List[TelegramClient] = []
+background_listener_clients: List[TelegramClient] = []
+replied_users_cache: Dict[int, Dict[int, float]] = {}  # {acc_id: {user_id: timestamp}}
 media_lock = asyncio.Lock()
 
 
@@ -571,6 +572,10 @@ class DirectDialogueSG(StatesGroup):
     waiting_for_target = State()
 
 
+class SecretarySG(StatesGroup):
+    waiting_for_text = State()
+
+
 # =========================================================
 # УЛУЧШЕННЫЙ ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT И КАПЧИ
 # =========================================================
@@ -888,20 +893,22 @@ async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
 
 
 # =========================================================
-# МОДУЛЬ 2: ПЕРЕХВАТ СГОРАЮЩИХ / ОДНОРАЗОВЫХ МЕДИА (SECRET SAVER)
+# ЕДИНЫЙ ФОНОВЫЙ МОДУЛЬ: СЕКРЕТАРЬ + ПЕРЕХВАТ СГОРАЮЩИХ МЕДИА (БЕЗ PREMIUM!)
 # =========================================================
 
-async def setup_secret_media_listeners(owner_id: int):
-    """Запускает прослушивание личных сообщений на аккаунтах для сохранения сгорающих фото/видео."""
-    global secret_listeners_clients
+async def setup_background_account_listeners(owner_id: int):
+    """Фоновый прослушиватель личных сообщений (ИИ-Секретарь + Сохранение сгорающих фото/видео). Работает БЕЗ TG Premium!"""
+    global background_listener_clients, replied_users_cache
 
-    # Отключаем старые сессии
-    for old_c in secret_listeners_clients:
+    for old_c in background_listener_clients:
         try: await old_c.disconnect()
         except Exception: pass
-    secret_listeners_clients.clear()
+    background_listener_clients.clear()
 
-    if get_setting("secret_saver_enabled", "0") != "1":
+    secret_enabled = get_setting("secret_saver_enabled", "0") == "1"
+    secretary_enabled = get_setting("secretary_enabled", "0") == "1"
+
+    if not secret_enabled and not secretary_enabled:
         return
 
     accounts = get_user_accounts(owner_id)
@@ -916,46 +923,81 @@ async def setup_secret_media_listeners(owner_id: int):
                 continue
 
             @c.on(events.NewMessage(incoming=True))
-            async def secret_media_handler(event, client_instance=c, account_phone=phone):
+            async def incoming_private_handler(event, client_instance=c, account_phone=phone, current_acc_id=acc_id):
                 if not event.is_private:
                     return
 
                 msg = event.message
-                if not msg or not msg.media:
+                if not msg:
                     return
 
-                ttl = getattr(msg, 'ttl_seconds', None) or getattr(getattr(msg, 'media', None), 'ttl_seconds', None)
-                
-                # Сохраняем медиа если есть таймер сгорания (или обычные фото/видео)
-                if ttl is not None or getattr(msg.media, 'photo', None) or getattr(msg.media, 'document', None):
-                    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"secret_{msg.id}_{int(datetime.now().timestamp())}.dat")
-                    try:
-                        downloaded = await event.download_media(file=temp_file)
-                        if downloaded and os.path.exists(downloaded):
-                            sender = await event.get_sender()
-                            sender_str = f"@{sender.username}" if getattr(sender, 'username', None) else f"ID: {sender.id}"
-                            
-                            ttl_str = f"<b>{ttl} сек</b>" if ttl else "Обычное медиа"
-                            caption = (
-                                f"🔥 <b>ПЕРЕХВАЧЕНО СГОРАЮЩЕЕ МЕДИА!</b>\n\n"
-                                f"👤 Отправитель: {html.escape(sender_str)}\n"
-                                f"⏱️ Таймер сгорания: {ttl_str}\n"
-                                f"📱 Перехвачено аккаунтом: <code>{html.escape(account_phone)}</code>"
-                            )
-                            
-                            doc = FSInputFile(downloaded)
-                            await bot.send_document(chat_id=owner_id, document=doc, caption=caption, parse_mode="HTML")
-                    except Exception as e:
-                        print(f"Ошибка сохранения сгорающего медиа: {e}")
-                    finally:
-                        if temp_file and os.path.exists(temp_file):
-                            try: os.remove(temp_file)
-                            except Exception: pass
+                sender_id = event.sender_id
+                if not sender_id or sender_id == 777000:
+                    return
 
-            secret_listeners_clients.append(c)
+                sender = await event.get_sender()
+                if sender and getattr(sender, 'bot', False):
+                    return
+
+                # --- 1. ПЕРЕХВАТ СГОРАЮЩЕГО МЕДИА ---
+                if get_setting("secret_saver_enabled", "0") == "1" and msg.media:
+                    ttl = getattr(msg, 'ttl_seconds', None) or getattr(getattr(msg, 'media', None), 'ttl_seconds', None)
+                    if ttl is not None or getattr(msg.media, 'photo', None) or getattr(msg.media, 'document', None):
+                        temp_file = os.path.join(TEMP_PHOTOS_DIR, f"secret_{msg.id}_{int(datetime.now().timestamp())}.dat")
+                        try:
+                            downloaded = await event.download_media(file=temp_file)
+                            if downloaded and os.path.exists(downloaded):
+                                sender_str = f"@{sender.username}" if getattr(sender, 'username', None) else f"ID: {sender.id}"
+                                ttl_str = f"<b>{ttl} сек</b>" if ttl else "Обычное медиа"
+                                caption = (
+                                    f"🔥 <b>ПЕРЕХВАЧЕНО СГОРАЮЩЕЕ МЕДИА!</b>\n\n"
+                                    f"👤 Отправитель: {html.escape(sender_str)}\n"
+                                    f"⏱️ Таймер сгорания: {ttl_str}\n"
+                                    f"📱 Перехвачено аккаунтом: <code>{html.escape(account_phone)}</code>"
+                                )
+                                doc = FSInputFile(downloaded)
+                                await bot.send_document(chat_id=owner_id, document=doc, caption=caption, parse_mode="HTML")
+                        except Exception as e:
+                            print(f"Ошибка сохранения сгорающего медиа: {e}")
+                        finally:
+                            if temp_file and os.path.exists(temp_file):
+                                try: os.remove(temp_file)
+                                except Exception: pass
+
+                # --- 2. РЕЖИМ СЕКРЕТАРЯ (АВТООТВЕТЧИК БЕЗ PREMIUM) ---
+                if get_setting("secretary_enabled", "0") == "1":
+                    acc_replies = replied_users_cache.setdefault(current_acc_id, {})
+                    now_ts = datetime.now().timestamp()
+                    last_reply_ts = acc_replies.get(sender_id, 0)
+
+                    # Кулдаун 12 часов (43200 сек) между автоответами одному человеку
+                    if (now_ts - last_reply_ts) > 43200:
+                        raw_sec_text = get_setting("secretary_text", "{Здравствуйте|Добрый день}! Я автоответчик. Владелец аккаунта скоро ответит вам.")
+                        reply_to_send = apply_spintax(raw_sec_text)
+
+                        try:
+                            await event.respond(reply_to_send)
+                            acc_replies[sender_id] = now_ts
+
+                            sender_str = f"@{sender.username}" if getattr(sender, 'username', None) else f"ID: {sender.id}"
+                            incoming_text = event.raw_text[:150] if event.raw_text else "[Медиасообщение]"
+
+                            await bot.send_message(
+                                owner_id,
+                                f"🤖 <b>СЕКРЕТАРЬ ОТВЕТИЛ В ЛС!</b> (Без TG Premium)\n\n"
+                                f"📱 Аккаунт: <code>{html.escape(account_phone)}</code>\n"
+                                f"👤 От кого: {html.escape(sender_str)}\n"
+                                f"📩 Сообщение клиента: <i>{html.escape(incoming_text)}</i>\n"
+                                f"💬 Ответ Секретаря: <i>{html.escape(reply_to_send)}</i>",
+                                parse_mode="HTML"
+                            )
+                        except Exception as e:
+                            print(f"Ошибка автоответа Секретаря на аккаунте {account_phone}: {e}")
+
+            background_listener_clients.append(c)
 
         except Exception as e:
-            print(f"Ошибка запуска перехватчика для {phone}: {e}")
+            print(f"Ошибка запуска прослушивателя для {phone}: {e}")
 
 
 # =========================================================
@@ -964,6 +1006,7 @@ async def setup_secret_media_listeners(owner_id: int):
 
 def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
     secret_status = "🟢 ВКЛ" if get_setting("secret_saver_enabled", "0") == "1" else "🔴 ВЫКЛ"
+    secretary_status = "🟢 ВКЛ" if get_setting("secretary_enabled", "0") == "1" else "🔴 ВЫКЛ"
 
     kb = [
         [
@@ -983,7 +1026,8 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
         ],
         [
-            InlineKeyboardButton(text=f"🔥 Перехват сгорающих медиа [{secret_status}]", callback_data="toggle_secret_saver")
+            InlineKeyboardButton(text=f"🤖 ИИ-Секретарь [{secretary_status}]", callback_data="menu:secretary"),
+            InlineKeyboardButton(text=f"🔥 Сгорающие медиа [{secret_status}]", callback_data="toggle_secret_saver")
         ],
         [
             InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id"),
@@ -1025,12 +1069,87 @@ async def toggle_secret_saver_callback(callback: types.CallbackQuery):
     st_str = "ВКЛЮЧЕН (Бот скачивает сгорающие фото/видео)" if new_val == "1" else "ВЫКЛЮЧЕН"
     await callback.answer(f"Перехватчик медиа {st_str}", show_alert=True)
 
-    asyncio.create_task(setup_secret_media_listeners(callback.from_user.id))
+    asyncio.create_task(setup_background_account_listeners(callback.from_user.id))
 
     try:
         await callback.message.edit_reply_markup(reply_markup=main_inline_keyboard(callback.from_user.id))
     except Exception:
         pass
+
+
+# --- УПРАВЛЕНИЕ МЕНЮ СЕКРЕТАРЯ ---
+
+@dp.callback_query(F.data == "menu:secretary")
+async def show_secretary_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+
+    sec_status = "🟢 ВКЛЮЧЕН" if get_setting("secretary_enabled", "0") == "1" else "🔴 ВЫКЛЮЧЕН"
+    current_text = get_setting("secretary_text", "{Здравствуйте|Добрый день}! Я автоответчик. Владелец аккаунта скоро ответит вам.")
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Переключить статус ({sec_status})", callback_data="toggle_secretary")],
+        [InlineKeyboardButton(text="Изменить текст автоответа", callback_data="set_secretary_text")],
+        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+    ])
+
+    await callback.message.answer(
+        f"<b>🤖 Меню Секретаря (Автоответчика)</b>\n\n"
+        f"Статус: <b>{sec_status}</b>\n"
+        f"<i>Работает на всех аккаунтах БЕЗ подписки Telegram Premium!</i>\n\n"
+        f"<b>Текущий текст автоответа:</b>\n"
+        f"<code>{html.escape(current_text)}</code>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data == "toggle_secretary")
+async def toggle_secretary_callback(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+
+    current = get_setting("secretary_enabled", "0")
+    new_val = "1" if current != "1" else "0"
+    set_setting("secretary_enabled", new_val)
+
+    st_str = "ВКЛЮЧЕН" if new_val == "1" else "ВЫКЛЮЧЕН"
+    await callback.answer(f"Режим Секретаря {st_str}", show_alert=True)
+
+    asyncio.create_task(setup_background_account_listeners(callback.from_user.id))
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=main_inline_keyboard(callback.from_user.id))
+    except Exception:
+        pass
+
+
+@dp.callback_query(F.data == "set_secretary_text")
+async def ask_secretary_text(callback: types.CallbackQuery, state: FSMContext):
+    await state.set_state(SecretarySG.waiting_for_text)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Введите новый текст для Секретаря:</b>\n\n"
+        "<i>Поддерживается рандомизация Spintax `{...}`:</i>\n"
+        "<code>{Здравствуйте|Добрый день|Привет}! Скоро отвечу вам.</code>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(SecretarySG.waiting_for_text, F.text)
+async def process_secretary_text(message: types.Message, state: FSMContext):
+    new_text = message.text.strip()
+    set_setting("secretary_text", new_text)
+    await state.clear()
+
+    await message.answer(
+        f"<b>Текст Секретаря успешно обновлён!</b>\n\nНовый текст:\n<code>{html.escape(new_text)}</code>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        parse_mode="HTML"
+    )
 
 
 # =========================================================
@@ -2801,7 +2920,7 @@ async def process_resume_mailing(callback: types.CallbackQuery):
 
 
 # =========================================================
-# МОДУЛЬ 1: ИНВАЙТИНГ УЧАСТНИКОВ В ГРУППУ/КАНАЛ
+# ИНВАЙТИНГ УЧАСТНИКОВ В ГРУППУ/КАНАЛ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:inviting")
@@ -3515,9 +3634,9 @@ async def main():
 
     asyncio.create_task(auto_clean_temp_files())
     
-    # Запуск слуштеля сгорающих медиа при наличии администратора
+    # Запуск фоновых прослушивателей (Секретарь + Сгорающие медиа)
     if ADMIN_ID:
-        asyncio.create_task(setup_secret_media_listeners(ADMIN_ID))
+        asyncio.create_task(setup_background_account_listeners(ADMIN_ID))
 
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
 
