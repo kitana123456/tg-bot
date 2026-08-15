@@ -52,7 +52,13 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
 API_HASH = os.getenv("API_HASH")
-ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
+
+# Преобразование ADMIN_ID с защитой от ошибок
+try:
+    ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
+except ValueError:
+    ADMIN_ID = 0
+
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
@@ -238,6 +244,15 @@ def format_account_display_name(
 
 
 # --- РАБОТА С БД ---
+
+def is_any_user_approved() -> bool:
+    """Проверяет, есть ли в базе хоть один одобренный админ."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM allowed_users WHERE status = 'approved'")
+        row = cursor.fetchone()
+        return (row[0] > 0) if row else False
+
 
 def create_mailing_record(user_id: int, account_phone: str, total_targets: int, text_preview: str) -> int:
     with sqlite3.connect(DB_PATH) as conn:
@@ -857,8 +872,13 @@ def main_keyboard(user_id: int = 0):
 async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
     user_id = event.from_user.id
 
-    # Авто-доступ для Главного Администратора
+    # 1. Защита: Если это главный админ из настройки ENV
     if ADMIN_ID and user_id == ADMIN_ID:
+        set_user_access_status(user_id, "approved")
+        return True
+
+    # 2. Защита от замка: Если в базе нет вообще ни одного одобренного пользователя - автоматически одобрить текущего!
+    if not is_any_user_approved():
         set_user_access_status(user_id, "approved")
         return True
 
@@ -982,15 +1002,16 @@ async def sub_admin_cb(cb: types.CallbackQuery):
 
 @dp.message(CommandStart())
 @dp.message(Command("menu"))
+@dp.message(Command("grant"))
 async def start_cmd(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
 
-    # Авто-выдача доступа Главным администраторам
-    if ADMIN_ID and user_id == ADMIN_ID:
+    # Авто-выдача доступа Владельцу или Первому пользователю системы
+    if (ADMIN_ID and user_id == ADMIN_ID) or not is_any_user_approved():
         set_user_access_status(user_id, "approved")
         await message.answer(
-            "Панель управления открыта.\nВыберите нужный раздел в меню ниже:",
+            "Доступ успешно активирован!\nПанель управления открыта.\nВыберите нужный раздел в меню ниже:",
             reply_markup=main_keyboard(user_id),
             parse_mode="HTML"
         )
@@ -2318,7 +2339,7 @@ async def start_mailing_flow(message: types.Message, state: FSMContext):
     await state.clear()
     
     accounts = get_user_accounts(message.from_user.id)
-    if not accounts and message.from_user.id != ADMIN_ID:
+    if not accounts and ADMIN_ID and message.from_user.id != ADMIN_ID:
         accounts = get_user_accounts(ADMIN_ID)
 
     if not accounts:
@@ -2451,7 +2472,7 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
 async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int, media_msg_ids: List[int], mail_text: str,
                                  targets: List[str]):
     acc_data = get_account_by_id(acc_id, user_id)
-    if not acc_data:
+    if not acc_data and ADMIN_ID:
         acc_data = get_account_by_id(acc_id, ADMIN_ID)
         
     if not acc_data:
@@ -3088,6 +3109,31 @@ async def process_channel(message: types.Message):
 # =========================================================
 # ПОИСК СООБЩЕНИЙ ЮЗЕРА С ПАГИНАЦИЕЙ
 # =========================================================
+
+def get_media_type_label(msg) -> str:
+    """Определяет тип медиафайла в сообщении без смайликов."""
+    if msg.photo:
+        return "Фотография"
+    elif msg.video:
+        return "Видеозапись"
+    elif getattr(msg, 'animation', None) or getattr(msg, 'gif', None):
+        return "GIF / Анимация"
+    elif msg.voice:
+        return "Голосовое сообщение"
+    elif msg.audio:
+        return "Аудиозапись"
+    elif msg.sticker:
+        return "Стикер"
+    elif msg.document:
+        return "Документ / Файл"
+    elif msg.contact:
+        return "Контакт"
+    elif msg.location or msg.geo:
+        return "Геолокация"
+    elif msg.poll:
+        return "Опрос"
+    return "Текстовое сообщение"
+
 
 def build_msg_pagination_keyboard(current_page: int, total_pages: int) -> InlineKeyboardMarkup:
     """Создает клавиатуру переключения страниц сообщений без смайликов."""
