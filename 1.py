@@ -1134,16 +1134,16 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
 
         if username:
             link = f"https://t.me/{username}"
-            text_content = f"Чат для @{username}:\n👉 <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать @{username}", url=link)])
+            text_content = f"Чат для @{username}:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+            kb_rows.append([InlineKeyboardButton(text=f"Написать @{username}", url=link)])
         elif target_id:
             link = f"tg://user?id={target_id}"
-            text_content = f"Чат для ID <code>{target_id}</code>:\n👉 <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать (ID: {target_id})", url=link)])
+            text_content = f"Чат для ID <code>{target_id}</code>:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+            kb_rows.append([InlineKeyboardButton(text=f"Написать (ID: {target_id})", url=link)])
         elif phone:
             link = f"https://t.me/+{phone}"
-            text_content = f"Чат для +{phone}:\n👉 <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать +{phone}", url=link)])
+            text_content = f"Чат для +{phone}:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+            kb_rows.append([InlineKeyboardButton(text=f"Написать +{phone}", url=link)])
         else:
             continue
 
@@ -1216,8 +1216,8 @@ async def show_mailing_detail_callback(callback: types.CallbackQuery):
     if status == 'running':
         kb.inline_keyboard.append([InlineKeyboardButton(text="Остановить", callback_data=f"stop_mail:{m_id}")])
     elif 'paused' in status or 'block' in status or status == 'stopped':
-        kb.inline_keyboard.append([InlineKeyboardButton(text="🔄 Возобновить этим же аккаунтом", callback_data=f"resume_mail:same:{m_id}")])
-        kb.inline_keyboard.append([InlineKeyboardButton(text="🔀 Возобновить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{m_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Возобновить этим же аккаунтом", callback_data=f"resume_mail:same:{m_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Возобновить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{m_id}")])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить эту рассылку", callback_data=f"del_mail:{m_id}")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
@@ -1337,12 +1337,12 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
 
     for acc_id, disp, status, text, url in results:
         if status == 'needs_verification' and url:
-            report_lines.append(f"<code>{html.escape(disp)}</code>:\n👉 <a href=\"{url}\"><b>[ ПРОЙТИ ВЕБ-КАПЧУ ]</b></a>")
+            report_lines.append(f"<code>{html.escape(disp)}</code>:\n <a href=\"{url}\"><b>[ ПРОЙТИ ВЕБ-КАПЧУ ]</b></a>")
             kb.inline_keyboard.append([
-                InlineKeyboardButton(text=f"🌐 Пройти капчу ({disp})", url=url)
+                InlineKeyboardButton(text=f"Пройти капчу ({disp})", url=url)
             ])
             kb.inline_keyboard.append([
-                InlineKeyboardButton(text=f"✅ Я прошёл капчу ({disp})", callback_data=f"finish_appeal:{acc_id}")
+                InlineKeyboardButton(text=f"Я прошёл капчу ({disp})", callback_data=f"finish_appeal:{acc_id}")
             ])
         elif status == 'completed':
             report_lines.append(f"<code>{html.escape(disp)}</code>: {text}")
@@ -1778,13 +1778,13 @@ async def process_account_appeal(callback: types.CallbackQuery):
 
     if status == 'needs_verification' and verification_url:
         kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🌐 Пройти капчу в браузере", url=verification_url)],
-            [InlineKeyboardButton(text="✅ Я прошёл капчу", callback_data=f"finish_appeal:{acc_id}")],
+            [InlineKeyboardButton(text="Пройти капчу в браузере", url=verification_url)],
+            [InlineKeyboardButton(text="Я прошёл капчу", callback_data=f"finish_appeal:{acc_id}")],
             [InlineKeyboardButton(text="К аккаунту", callback_data=f"acc_info:{acc_id}")]
         ])
         await callback.message.edit_text(
             f"<b>Требуется прохождение веб-капчи:</b>\n\n"
-            f"👉 <a href=\"{verification_url}\"><b>[ ССЫЛКА НА ПРОХОЖДЕНИЕ КАПЧИ ]</b></a>\n\n"
+            f" <a href=\"{verification_url}\"><b>[ ССЫЛКА НА ПРОХОЖДЕНИЕ КАПЧИ ]</b></a>\n\n"
             f"<i>Пройдите капчу по кнопке ниже и нажмите «Я прошёл капчу».</i>",
             reply_markup=kb,
             parse_mode="HTML",
@@ -2234,12 +2234,12 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Один аккаунт (Пауза при блоке)", callback_data="mail_mode:single")],
-        [InlineKeyboardButton(text="🛡️ Авто-Смена аккаунта при блоке", callback_data="mail_mode:rotate")]
+        [InlineKeyboardButton(text="Авто-Смена аккаунта при блоке", callback_data="mail_mode:rotate")]
     ])
     await callback.message.edit_text(
         "<b>Выберите режим рассылки:</b>\n\n"
         "• <b>Один аккаунт:</b> При получении спам-блока рассылка ставится на паузу, запускается ИИ-апелляция в SpamBot, и бот запрашивает дальнейшее действие.\n"
-        "• <b>🛡️ Авто-Смена:</b> При блоке аккаунт отправляется на снятие спам-блока, а рассылка автоматически продолжается с другого свободного аккаунта!",
+        "• <b>Авто-Смена:</b> При блоке аккаунт отправляется на снятие спам-блока, а рассылка автоматически продолжается с другого свободного аккаунта!",
         reply_markup=kb, parse_mode="HTML"
     )
 
@@ -2349,14 +2349,14 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
         [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
     ])
 
-    mode_str = "🛡️ Авто-Смена аккаунта" if auto_rotate else "Один аккаунт"
+    mode_str = "Авто-Смена аккаунта" if auto_rotate else "Один аккаунт"
     await message.answer(
         f"<b>Подтверждение рассылки:</b>\n"
         f"Режим: <b>{mode_str}</b>\n"
         f"Получателей: <b>{len(targets)}</b>\n"
         f"Медиафайлов: <b>{len(media_msg_ids)}</b>\n"
         f"Длина текста: <b>{len(mail_text)}</b> символов\n"
-        f"<i>💡 Авто-ротация стран/прокси: Каждые 5 сообщений!</i>",
+        f"<i>Авто-ротация стран/прокси: Каждые 5 сообщений!</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -2449,7 +2449,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 break
 
             if sent_in_current_proxy_session >= 5:
-                print(f"🔄 Выполнена ротация страны/прокси для {phone} (5 сообщений отправлено).")
+                print(f"Выполнена ротация страны/прокси для {phone} (5 сообщений отправлено).")
                 try:
                     await client.disconnect()
                 except Exception:
@@ -2512,7 +2512,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
             except (PeerFloodError, RPCError) as e:
                 err_msg = str(e).upper()
                 if isinstance(e, PeerFloodError) or "PEER_FLOOD" in err_msg or "USER_BANNED_IN_CHANNEL" in err_msg:
-                    print(f"⚠️ Срабатывание СПАМ-БЛОКА на аккаунте {phone}!")
+                    print(f"Срабатывание СПАМ-БЛОКА на аккаунте {phone}!")
                     hit_spamblock = True
                     update_account_status_in_db(acc_id, "🟡")
                     failed += 1
@@ -2558,9 +2558,9 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 try:
                     await bot.send_message(
                         user_id,
-                        f"⚠️ <b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b> (Статус в БД обновлен 🟡)\n"
-                        f"🤖 SpamBot запущена ИИ-апелляция.\n"
-                        f"🛡️ <b>Режим Авто-Смены:</b> Переключаемся на {html.escape(next_acc[1])} и продолжаем рассылку!",
+                        f"<b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b> (Статус в БД обновлен 🟡)\n"
+                        f"SpamBot запущена ИИ-апелляция.\n"
+                        f"<b>Режим Авто-Смены:</b> Переключаемся на {html.escape(next_acc[1])} и продолжаем рассылку!",
                         parse_mode="HTML"
                     )
                 except Exception:
@@ -2571,24 +2571,24 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
 
         kb = InlineKeyboardMarkup(inline_keyboard=[])
         if spambot_status == 'needs_verification' and captcha_url:
-            kb.inline_keyboard.append([InlineKeyboardButton(text="🌐 Пройти капчу в браузере", url=captcha_url)])
-            kb.inline_keyboard.append([InlineKeyboardButton(text="✅ Капча пройдена (Возобновить)", callback_data=f"finish_appeal:{acc_id}")])
+            kb.inline_keyboard.append([InlineKeyboardButton(text="Пройти капчу в браузере", url=captcha_url)])
+            kb.inline_keyboard.append([InlineKeyboardButton(text="Капча пройдена (Возобновить)", callback_data=f"finish_appeal:{acc_id}")])
 
-        kb.inline_keyboard.append([InlineKeyboardButton(text="🔄 Продолжить ЭТИМ ЖЕ аккаунтом", callback_data=f"resume_mail:same:{mailing_id}")])
-        kb.inline_keyboard.append([InlineKeyboardButton(text="🔀 Продолжить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{mailing_id}")])
-        kb.inline_keyboard.append([InlineKeyboardButton(text="🛑 Остановить рассылку", callback_data=f"stop_mail:{mailing_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Продолжить ЭТИМ ЖЕ аккаунтом", callback_data=f"resume_mail:same:{mailing_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Продолжить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{mailing_id}")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Остановить рассылку", callback_data=f"stop_mail:{mailing_id}")])
 
         captcha_info = ""
         if captcha_url:
-            captcha_info = f"\n\n👉 <a href=\"{captcha_url}\"><b>[ НАЖМИТЕ СЮДА ДЛЯ ПРОХОЖДЕНИЯ ВЕБ-КАПЧИ ]</b></a>"
+            captcha_info = f"\n\n <a href=\"{captcha_url}\"><b>[ НАЖМИТЕ СЮДА ДЛЯ ПРОХОЖДЕНИЯ ВЕБ-КАПЧИ ]</b></a>"
 
         try:
             await bot.send_message(
                 user_id,
-                f"🚨 <b>РАССЫЛКА #{mailing_id} ОСТАНОВЛЕНА ИЗ-ЗА СПАМ-БЛОКА!</b>\n\n"
+                f"<b>РАССЫЛКА #{mailing_id} ОСТАНОВЛЕНА ИЗ-ЗА СПАМ-БЛОКА!</b>\n\n"
                 f"Аккаунт: <code>{html.escape(disp_name)}</code> (Статус в БД: 🟡)\n"
                 f"Осталось адресатов: <b>{len(targets) - current_index}</b> из <b>{len(targets)}</b>\n\n"
-                f"🤖 <b>Ответ ИИ SpamBot:</b>\n<i>{spambot_text}</i>{captcha_info}\n\n"
+                f"<b>Ответ ИИ SpamBot:</b>\n<i>{spambot_text}</i>{captcha_info}\n\n"
                 f"Выберите действие:",
                 reply_markup=kb,
                 parse_mode="HTML",
@@ -2609,7 +2609,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
     try:
         await bot.send_message(
             user_id,
-            f"🎉 <b>Рассылка #{mailing_id} полностью завершена!</b>\n"
+            f"<b>Рассылка #{mailing_id} полностью завершена!</b>\n"
             f"Успешно отправлено: <b>{success}</b>\n"
             f"Ошибки: <b>{failed}</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
@@ -2723,7 +2723,7 @@ async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
         "<b>Модуль Инвайтинга в Канал/Группу</b>\n\n"
         "Отправьте ссылку или юзернейм целевой группы или Канала:\n"
         "Пример: <code>@my_channel</code> или <code>https://t.me/joinchat/...</code>\n\n"
-        "<i>💡 Важно: Для добавления подписчиков в Канал аккаунт инвайтера должен иметь права Администратора с правом «Добавление участников»!</i>",
+        "<i>Важно: Для добавления подписчиков в Канал аккаунт инвайтера должен иметь права Администратора с правом «Добавление участников»!</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -2791,7 +2791,7 @@ async def process_inviting_users_input(message: types.Message, state: FSMContext
     await state.set_state(InvitingSG.confirm)
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🚀 Запустить Инвайтинг", callback_data="start_inviting_now")],
+        [InlineKeyboardButton(text="Запустить Инвайтинг", callback_data="start_inviting_now")],
         [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
     ])
 
@@ -2984,7 +2984,7 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
         except Exception: pass
 
     await status_msg.edit_text(
-        f"🎉 <b>Инвайтинг полностью завершен!</b>\n\n"
+        f"<b>Инвайтинг полностью завершен!</b>\n\n"
         f"Успешно добавлено: <b>{success_count}</b>\n"
         f"Скрыты/Не найдены: <b>{not_found_count}</b>\n"
         f"Запрещены инвайты настройками: <b>{privacy_restricted_count}</b>\n"
@@ -3006,14 +3006,14 @@ async def process_start_inviting_now(callback: types.CallbackQuery, state: FSMCo
 
     await state.clear()
     await callback.message.edit_text(
-        f"🚀 <b>Инвайтинг запущен в фоновом режиме!</b>",
+        f"<b>Инвайтинг запущен в фоновом режиме!</b>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
         parse_mode="HTML"
     )
 
 
 # =========================================================
-# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ (С ТОЧНОЙ СТРУКТУРОЙ И 100% ПОИСКОМ)
+# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:phones")
@@ -3039,11 +3039,9 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
 
 
 async def execute_phone_search_process(user_id: int, raw_content: str, status_msg: types.Message):
-    # Разбиваем по строкам для сохранения оригинального формата
     lines = raw_content.splitlines()
 
-    # Извлекаем все цифры для поиска
-    phone_map = {} # clean_digits -> list of line indices
+    phone_map = {} 
     unique_clean_phones = []
 
     for idx, line in enumerate(lines):
@@ -3081,13 +3079,13 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         )
         return
 
-    found_usernames = {} # clean_digits -> username_str
+    found_usernames = {} 
     found_count = 0
     not_found_count = 0
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 10 # Снижено до 10 для точного поиска без пропусков
+    MAX_PER_ACCOUNT = 10 
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
@@ -3098,7 +3096,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                 await c.connect()
                 if await c.is_user_authorized():
                     session_idx = idx
-                    # Предварительная очистка записной книги
                     try:
                         saved = await c(GetContactsRequest(hash=0))
                         if hasattr(saved, 'users') and saved.users:
@@ -3118,7 +3115,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         return
 
     try:
-        chunk_size = 5 # Маленький размер пакета решает проблему невидимости контактов!
+        chunk_size = 5 
 
         for i in range(0, len(unique_clean_phones), chunk_size):
             chunk = unique_clean_phones[i:i + chunk_size]
@@ -3149,7 +3146,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
 
                 users_list = getattr(res, 'users', [])
                 
-                # Прямой сопоставительный поиск
                 for u in users_list:
                     if not u:
                         continue
@@ -3159,7 +3155,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     
                     u_username = getattr(u, 'username', None)
 
-                    # Если юзернайм не виден сразу, делаем точечный запрос профиля
                     if not u_username:
                         try:
                             full_ent = await current_client.get_entity(u.id)
@@ -3171,14 +3166,12 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         if u_username:
                             found_usernames[u_phone_clean] = u_username
                     else:
-                        # Если номера телефона нет в объекте user, ищем по совпадению client_id
                         imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
                         for c_idx, ph in enumerate(chunk):
                             if c_idx in imported_map and imported_map[c_idx] == u.id:
                                 if u_username:
                                     found_usernames[ph] = u_username
 
-                # Очистка добавленных контактов
                 if users_list:
                     try:
                         await current_client(DeleteContactsRequest(id=[u.id for u in users_list]))
@@ -3197,14 +3190,13 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
 
             await asyncio.sleep(1.2)
 
-        # Сборка итогового файла с точным сохранением разметки
         result_lines = []
         for line in lines:
             line_str = line.rstrip()
             line_clean = line_str.strip()
 
             if not line_clean:
-                result_lines.append("") # Сохраняем пустую строку
+                result_lines.append("") 
                 continue
 
             digits = re.sub(r'[^\d]', '', line_clean)
@@ -3231,7 +3223,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
             f"<i>Формат оригинального текста сохранен строка в строку.</i>"
         )
 
-        await status_msg.channel_post or status_msg.answer_document(doc, caption=caption, parse_mode="HTML")
+        await status_msg.answer_document(doc, caption=caption, parse_mode="HTML")
         try: await status_msg.delete()
         except Exception: pass
 
@@ -3300,16 +3292,16 @@ async def handle_unsolicited_input(message: types.Message, state: FSMContext):
     await state.update_data(saved_input_text=raw_text)
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔍 Поиск юзеров по номерам", callback_data="input_act:phones")],
-        [InlineKeyboardButton(text="💬 Собрать комментаторов/подарки (по ссылке)", callback_data="input_act:comments")],
-        [InlineKeyboardButton(text="➕ Запустить Инвайтинг по списку", callback_data="input_act:inviting")],
-        [InlineKeyboardButton(text="✉️ Запустить Рассылку по списку", callback_data="input_act:mailing")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="menu:close")]
+        [InlineKeyboardButton(text="Поиск юзеров по номерам", callback_data="input_act:phones")],
+        [InlineKeyboardButton(text="Собрать комментаторов/подарки (по ссылке)", callback_data="input_act:comments")],
+        [InlineKeyboardButton(text="Запустить Инвайтинг по списку", callback_data="input_act:inviting")],
+        [InlineKeyboardButton(text="Запустить Рассылку по списку", callback_data="input_act:mailing")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
     ])
 
     lines_cnt = len([l for l in raw_text.splitlines() if l.strip()])
     await message.answer(
-        f"📥 <b>Данные получены ({lines_cnt} стр.)!</b>\n\n"
+        f"<b>Данные получены ({lines_cnt} стр.)!</b>\n\n"
         f"Что нужно сделать с этим содержимым?",
         reply_markup=kb,
         parse_mode="HTML"
@@ -3334,7 +3326,6 @@ async def process_interactive_input_action(callback: types.CallbackQuery, state:
         await execute_phone_search_process(callback.from_user.id, raw_text, status_msg)
 
     elif action == "comments":
-        # Передаем управление парсеру ссылок
         fake_msg = callback.message
         fake_msg.text = raw_text
         await state.clear()
