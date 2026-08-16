@@ -24,7 +24,7 @@ from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContacts
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
-from telethon.tl.types import InputPhoneContact, InputFolderPeer, User
+from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -570,6 +570,10 @@ class MassEditSG(StatesGroup):
 
 class DirectDialogueSG(StatesGroup):
     waiting_for_target = State()
+
+
+class CommentsCollectSG(StatesGroup):
+    waiting_for_link = State()
 
 
 # =========================================================
@@ -3096,7 +3100,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
 
     remaining_phones = unique_clean_phones.copy()
 
-    # Каскадный многопроходный поиск по всем доступным аккаунтам
     for s_idx, session_str in enumerate(sessions_to_use):
         if not remaining_phones:
             break
@@ -3117,7 +3120,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             continue
 
-        # Очистка старых контактов перед проходом
         try:
             saved = await client(GetContactsRequest(hash=0))
             if hasattr(saved, 'users') and saved.users:
@@ -3125,7 +3127,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             pass
 
-        # Микро-пакеты по 2 номера за раз (максимальная точность удержания)
         chunk_size = 2
         processed_this_session = 0
         MAX_PER_ACCOUNT_SESSION = 20 
@@ -3185,7 +3186,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         
                         u_username = getattr(u, 'username', None)
 
-                        # Если юзернейм пустой, делаем точечную глубиновую проверку
                         if not u_username:
                             try:
                                 ent = await client.get_entity(u.id)
@@ -3223,7 +3223,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             pass
 
-    # Сборка итогового документа
     result_lines = []
     found_with_username_count = 0
     found_without_username_count = 0
@@ -3298,93 +3297,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# ИНТЕРАКТИВНЫЙ МЕНЮ-ОБРАБОТЧИК ДЛЯ ВХОДЯЩИХ СООБЩЕНИЙ/ССЫЛОК
-# =========================================================
-
-@dp.message(StateFilter(None), F.text | F.document)
-async def handle_unsolicited_input(message: types.Message, state: FSMContext):
-    if not await check_access(message):
-        return
-
-    raw_text = ""
-    if message.document:
-        if not message.document.file_name.endswith(('.txt', '.csv')):
-            return
-        file_path = os.path.join(TEMP_PHOTOS_DIR, f"unsol_in_{message.from_user.id}.txt")
-        await bot.download(message.document, destination=file_path)
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                raw_text = f.read()
-        finally:
-            if os.path.exists(file_path): os.remove(file_path)
-    elif message.text:
-        raw_text = message.text.strip()
-        if raw_text.startswith("/"):
-            return
-
-    if not raw_text:
-        return
-
-    await state.update_data(saved_input_text=raw_text)
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Поиск юзеров по номерам", callback_data="input_act:phones")],
-        [InlineKeyboardButton(text="Собрать комментаторов/подарки (по ссылке)", callback_data="input_act:comments")],
-        [InlineKeyboardButton(text="Запустить Инвайтинг по списку", callback_data="input_act:inviting")],
-        [InlineKeyboardButton(text="Запустить Рассылку по списку", callback_data="input_act:mailing")],
-        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
-    ])
-
-    lines_cnt = len([l for l in raw_text.splitlines() if l.strip()])
-    await message.answer(
-        f"<b>Данные получены ({lines_cnt} стр.)!</b>\n\n"
-        f"Что нужно сделать с этим содержимым?",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
-
-
-@dp.callback_query(F.data.startswith("input_act:"))
-async def process_interactive_input_action(callback: types.CallbackQuery, state: FSMContext):
-    action = callback.data.split(":")[1]
-    data = await state.get_data()
-    raw_text = data.get("saved_input_text", "")
-
-    if not raw_text:
-        await callback.answer("Данные не найдены, отправьте снова.", show_alert=True)
-        return
-
-    await callback.answer()
-
-    if action == "phones":
-        status_msg = await callback.message.edit_text("Запуск поиска по номерам...")
-        await state.clear()
-        await execute_phone_search_process(callback.from_user.id, raw_text, status_msg)
-
-    elif action == "comments":
-        fake_msg = callback.message
-        fake_msg.text = raw_text
-        await state.clear()
-        await process_channel(fake_msg)
-
-    elif action == "inviting":
-        await state.set_state(InvitingSG.waiting_for_target_chat)
-        await callback.message.edit_text(
-            "<b>Модуль Инвайтинга</b>\n\n"
-            "Отправьте ссылку на целевой Канал/Группу (куда добавлять людей):",
-            parse_mode="HTML"
-        )
-
-    elif action == "mailing":
-        targets = [line.strip() if line.strip().startswith("@") else f"@{line.strip()}" for line in
-                   raw_text.split("\n") if line.strip()]
-        targets = list(dict.fromkeys(targets))
-
-        await state.update_data(targets=targets)
-        await start_mailing_flow(callback, state)
-
-
-# =========================================================
 # СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
 # =========================================================
 
@@ -3395,10 +3307,12 @@ async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     if not await check_access(callback):
         return
 
+    await state.set_state(CommentsCollectSG.waiting_for_link)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Отправьте ссылку или юзернейм:</b>\n"
-        "• <b>Канал / Чат</b>: соберёт комментаторов (авто-вступление в группы)\n"
+        "<b>Сбор комментаторов / подарков профиля:</b>\n\n"
+        "Отправьте ссылку или юзернейм:\n"
+        "• <b>Канал / Чат</b>: соберёт комментаторов и участников\n"
         "• <b>Профиль пользователя</b>: соберёт подаривших подарки\n\n"
         "Примеры: <code>@username</code> или <code>https://t.me/...</code>",
         reply_markup=kb,
@@ -3406,9 +3320,16 @@ async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     )
 
 
+@dp.message(CommentsCollectSG.waiting_for_link, F.text)
+async def process_comments_link_input(message: types.Message, state: FSMContext):
+    await state.clear()
+    await process_channel(message)
+
+
 async def process_channel(message: types.Message):
     text = message.text.strip()
     if not (text.startswith("https://t.me/") or text.startswith("http://t.me/") or text.startswith("@") or text.startswith("+") or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)):
+        await message.answer("Некорректная ссылка или юзернейм. Попробуйте снова.")
         return
 
     if not await check_access(message):
@@ -3470,27 +3391,32 @@ async def process_channel(message: types.Message):
             await status_msg.edit_text("Не удалось найти канал/чат по этой ссылке.")
             return
 
+        # Парсинг подарков профиля
         if isinstance(channel, User):
             await status_msg.edit_text("Сканирование подарков пользователя...")
             usernames, user_ids = set(), set()
 
             try:
                 from telethon.tl.functions.payments import GetSavedStarGiftsRequest
-                res = await parser_client(GetSavedStarGiftsRequest(peer=channel, offset='', limit=100))
+                
+                input_peer = await parser_client.get_input_entity(channel)
+                res = await parser_client(GetSavedStarGiftsRequest(peer=input_peer, offset='', limit=100))
                 gifts = getattr(res, 'gifts', [])
 
                 for gift in gifts:
                     from_id = getattr(gift, 'from_id', None)
                     if from_id:
-                        try:
-                            sender_ent = await parser_client.get_entity(from_id)
-                            if isinstance(sender_ent, User):
-                                if sender_ent.username:
-                                    usernames.add("@" + sender_ent.username)
-                                else:
-                                    user_ids.add(str(sender_ent.id))
-                        except Exception:
-                            user_ids.add(str(from_id))
+                        target_uid = getattr(from_id, 'user_id', None) or (from_id if isinstance(from_id, int) else None)
+                        if target_uid:
+                            try:
+                                sender_ent = await parser_client.get_entity(target_uid)
+                                if isinstance(sender_ent, User) and not getattr(sender_ent, 'bot', False):
+                                    if sender_ent.username:
+                                        usernames.add("@" + sender_ent.username)
+                                    else:
+                                        user_ids.add(str(sender_ent.id))
+                            except Exception:
+                                user_ids.add(str(target_uid))
             except Exception as e:
                 print(f"Ошибка получения подарков: {e}")
 
@@ -3515,6 +3441,7 @@ async def process_channel(message: types.Message):
             await status_msg.delete()
             return
 
+        # Парсинг комментаторов и участников канала/чата
         await status_msg.edit_text("Вступаю в канал/чат...")
         try:
             await parser_client(JoinChannelRequest(channel=channel))
@@ -3549,12 +3476,16 @@ async def process_channel(message: types.Message):
             if discussion_chat:
                 try:
                     await parser_client(JoinChannelRequest(channel=discussion_chat))
+                except Exception:
+                    pass
+
+                try:
                     async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
                         if not comment:
                             continue
 
                         sender = comment.sender
-                        if isinstance(sender, User) and not sender.bot:
+                        if isinstance(sender, User) and not getattr(sender, 'bot', False):
                             if sender.username:
                                 usernames.add("@" + sender.username)
                             else:
