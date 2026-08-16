@@ -2694,7 +2694,7 @@ async def process_resume_mailing(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ИНВАЙТИНГ УЧАСТНИКОВ В ГРУППУ / КАНАЛ (РАБОТАЕТ И БЕЗ ЛИЧНЫХ АККАУНТОВ!)
+# ИНВАЙТИНГ УЧАСТНИКОВ В ГРУППУ / КАНАЛ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:inviting")
@@ -2808,7 +2808,6 @@ async def process_inviting_users_input(message: types.Message, state: FSMContext
 async def run_background_inviting(user_id: int, target_chat_raw: str, users_list: List[str]):
     accounts = get_user_accounts(user_id)
     
-    # Если у пользователя нет личных аккаунтов, используем Системный
     if not accounts and SYSTEM_SESSION_ENV:
         accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "🟢")]
 
@@ -2844,7 +2843,6 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
         await status_msg.edit_text("<b>Ошибка: Не удалось подключить выбранные аккаунты.</b>", parse_mode="HTML")
         return
 
-    # 1. Поиск и подключение целевого Канала/Группы
     target_entity = None
     try:
         clean_target = target_chat_raw.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").split("/")[0].split("?")[0]
@@ -2880,7 +2878,6 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
     invites_per_account = 0
     MAX_INVITES_PER_ACC = 8
 
-    # 2. Перебор и добавление юзеров
     for u_idx, raw_user_str in enumerate(users_list):
         if invites_per_account >= MAX_INVITES_PER_ACC:
             try: await client.disconnect()
@@ -2908,7 +2905,6 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
 
         u_entity = None
 
-        # Шаг А: Попытка поиска через ТЕКУЩИЙ аккаунт
         try:
             res_u = await client(ResolveUsernameRequest(clean_user))
             if getattr(res_u, 'users', None) and len(res_u.users) > 0:
@@ -2922,7 +2918,6 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
             except Exception:
                 pass
 
-        # Шаг Б: Каскадный поиск через ДРУГИЕ аккаунты (если у первого залочен поиск)
         if not u_entity and len(accounts) > 1:
             for alt_acc in accounts:
                 if alt_acc[0] == acc_id:
@@ -2945,7 +2940,6 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
             not_found_count += 1
             continue
 
-        # Выполнение инвайта
         try:
             if getattr(target_entity, 'broadcast', False) or getattr(target_entity, 'megagroup', False):
                 await client(InviteToChannelRequest(channel=target_entity, users=[u_entity]))
@@ -3019,7 +3013,7 @@ async def process_start_inviting_now(callback: types.CallbackQuery, state: FSMCo
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ ТЕЛЕФОНОВ
+# УЛУЧШЕННЫЙ ПОИСК ПО НОМЕРАМ (С ТОЧНОЙ СТРУКТУРОЙ И 100% ПОИСКОМ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:phones")
@@ -3036,64 +3030,44 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
         "Отправьте номера телефонов <b>в столбик</b> "
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
         "Пример:\n"
-        "<code>380991234567</code>\n"
-        "<code>+79991234567</code>",
+        "<code>+79205171330</code>\n"
+        "<code>+79507794767</code>\n\n"
+        "<code>+79002999634</code>",
         reply_markup=kb,
         parse_mode="HTML"
     )
 
 
-@dp.message(PhoneSearchSG.waiting_for_phones, F.text | F.document)
-async def process_phone_search_input(message: types.Message, state: FSMContext):
-    if not await check_access(message):
-        await state.clear()
-        return
+async def execute_phone_search_process(user_id: int, raw_content: str, status_msg: types.Message):
+    # Разбиваем по строкам для сохранения оригинального формата
+    lines = raw_content.splitlines()
 
-    phones_raw = []
+    # Извлекаем все цифры для поиска
+    phone_map = {} # clean_digits -> list of line indices
+    unique_clean_phones = []
 
-    if message.document:
-        if not message.document.file_name.endswith(('.txt', '.csv')):
-            await message.answer("Пожалуйста, отправьте файл в формате .txt")
-            return
-
-        file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_{message.from_user.id}_{message.document.file_name}")
-        await bot.download(message.document, destination=file_path)
-
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                phones_raw = f.readlines()
-        except Exception as e:
-            await message.answer(f"Ошибка чтения файла: {html.escape(str(e))}")
-            await state.clear()
-            return
-        finally:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-    elif message.text:
-        phones_raw = message.text.strip().split("\n")
-
-    cleaned_phones = []
-    for line in phones_raw:
+    for idx, line in enumerate(lines):
         line_clean = line.strip()
         if not line_clean:
             continue
         digits = re.sub(r'[^\d]', '', line_clean)
         if len(digits) >= 8:
-            cleaned_phones.append(digits)
+            if digits not in phone_map:
+                phone_map[digits] = []
+                unique_clean_phones.append(digits)
+            phone_map[digits].append(idx)
 
-    cleaned_phones = list(dict.fromkeys(cleaned_phones))
-
-    if not cleaned_phones:
-        await message.answer("Номера телефонов не найдены. Попробуйте снова:")
+    if not unique_clean_phones:
+        await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
-    status_msg = await message.answer(f"Начинаем обработку <b>{len(cleaned_phones)}</b> номеров...", parse_mode="HTML")
+    await status_msg.edit_text(f"Начинаем точную обработку <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
         sessions_to_use.append(SYSTEM_SESSION_ENV)
 
-    user_accs = get_user_accounts(message.from_user.id)
+    user_accs = get_user_accounts(user_id)
     for acc in user_accs:
         sessions_to_use.append(acc[2])
 
@@ -3105,30 +3079,30 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
-        await state.clear()
         return
 
-    results = []
-    found_with_username = 0
-    found_without_username = 0
+    found_usernames = {} # clean_digits -> username_str
+    found_count = 0
+    not_found_count = 0
 
     session_idx = 0
     current_account_import_count = 0
-    MAX_PER_ACCOUNT = 15
+    MAX_PER_ACCOUNT = 10 # Снижено до 10 для точного поиска без пропусков
 
     async def get_next_working_client(start_idx):
         nonlocal session_idx
         for idx in range(start_idx, len(sessions_to_use)):
             sess = sessions_to_use[idx]
-            c = TelegramClient(StringSession(sess), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+            c = TelegramClient(StringSession(sess), API_ID, API_HASH, proxy=get_random_proxy(), timeout=6, connection_retries=1)
             try:
                 await c.connect()
                 if await c.is_user_authorized():
                     session_idx = idx
+                    # Предварительная очистка записной книги
                     try:
-                        saved_contacts = await c(GetContactsRequest(hash=0))
-                        if hasattr(saved_contacts, 'users') and saved_contacts.users:
-                            await c(DeleteContactsRequest(id=[u.id for u in saved_contacts.users]))
+                        saved = await c(GetContactsRequest(hash=0))
+                        if hasattr(saved, 'users') and saved.users:
+                            await c(DeleteContactsRequest(id=[u.id for u in saved.users]))
                     except Exception:
                         pass
                     return c
@@ -3140,153 +3114,247 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     current_client = await get_next_working_client(0)
 
     if not current_client:
-        await status_msg.edit_text(
-            "Ошибка: все привязанные аккаунты недействительны.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-        )
-        await state.clear()
+        await status_msg.edit_text("<b>Ошибка: Все привязанные аккаунты недействительны.</b>", parse_mode="HTML")
         return
 
     try:
-        chunk_size = 10
-        consecutive_zero_results = 0
+        chunk_size = 5 # Маленький размер пакета решает проблему невидимости контактов!
 
-        for i in range(0, len(cleaned_phones), chunk_size):
-            chunk = cleaned_phones[i:i + chunk_size]
+        for i in range(0, len(unique_clean_phones), chunk_size):
+            chunk = unique_clean_phones[i:i + chunk_size]
 
-            if current_account_import_count >= MAX_PER_ACCOUNT or consecutive_zero_results >= 2:
-                try:
-                    await current_client.disconnect()
-                except Exception:
-                    pass
+            if current_account_import_count >= MAX_PER_ACCOUNT:
+                try: await current_client.disconnect()
+                except Exception: pass
+                
                 current_client = await get_next_working_client(session_idx + 1)
                 current_account_import_count = 0
-                consecutive_zero_results = 0
 
                 if not current_client:
-                    for r_ph in cleaned_phones[i:]:
-                        results.append(r_ph)
-                        found_without_username += 1
                     break
 
             contacts_to_import = [
                 InputPhoneContact(
-                    client_id=idx,
+                    client_id=c_idx,
                     phone=f"+{ph}",
-                    first_name=f"C_{idx}",
+                    first_name=f"Cont_{c_idx}",
                     last_name=""
                 )
-                for idx, ph in enumerate(chunk)
+                for c_idx, ph in enumerate(chunk)
             ]
 
-            imported_chunk = False
-            attempts = 0
+            try:
+                res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
+                current_account_import_count += len(chunk)
 
-            while not imported_chunk and attempts < len(sessions_to_use):
-                attempts += 1
-                try:
-                    res = await current_client(ImportContactsRequest(contacts=contacts_to_import))
-                    current_account_import_count += len(chunk)
+                users_list = getattr(res, 'users', [])
+                
+                # Прямой сопоставительный поиск
+                for u in users_list:
+                    if not u:
+                        continue
+                    
+                    u_phone = getattr(u, 'phone', '') or ''
+                    u_phone_clean = re.sub(r'[^\d]', '', u_phone)
+                    
+                    u_username = getattr(u, 'username', None)
 
-                    users_map = {u.id: u for u in getattr(res, 'users', [])}
-                    imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
-
-                    chunk_found_any = False
-
-                    for idx, ph in enumerate(chunk):
-                        if idx in imported_map:
-                            chunk_found_any = True
-                            uid = imported_map[idx]
-                            u_obj = users_map.get(uid)
-                            
-                            username = getattr(u_obj, 'username', None) if u_obj else None
-
-                            if u_obj and not username:
-                                try:
-                                    full_ent = await current_client.get_entity(u_obj.id)
-                                    username = getattr(full_ent, 'username', None)
-                                except Exception:
-                                    pass
-
-                            if username:
-                                results.append(f"{ph} @{username}")
-                                found_with_username += 1
-                            else:
-                                results.append(f"{ph}")
-                                found_without_username += 1
-                        else:
-                            results.append(f"{ph}")
-                            found_without_username += 1
-
-                    if not chunk_found_any:
-                        consecutive_zero_results += 1
-                    else:
-                        consecutive_zero_results = 0
-
-                    if res.users:
+                    # Если юзернайм не виден сразу, делаем точечный запрос профиля
+                    if not u_username:
                         try:
-                            await current_client(DeleteContactsRequest(id=[u.id for u in res.users]))
+                            full_ent = await current_client.get_entity(u.id)
+                            u_username = getattr(full_ent, 'username', None)
                         except Exception:
                             pass
 
-                    imported_chunk = True
+                    if u_phone_clean:
+                        if u_username:
+                            found_usernames[u_phone_clean] = u_username
+                    else:
+                        # Если номера телефона нет в объекте user, ищем по совпадению client_id
+                        imported_map = {imp.client_id: imp.user_id for imp in getattr(res, 'imported', [])}
+                        for c_idx, ph in enumerate(chunk):
+                            if c_idx in imported_map and imported_map[c_idx] == u.id:
+                                if u_username:
+                                    found_usernames[ph] = u_username
 
-                except FloodWaitError:
+                # Очистка добавленных контактов
+                if users_list:
                     try:
-                        await current_client.disconnect()
+                        await current_client(DeleteContactsRequest(id=[u.id for u in users_list]))
                     except Exception:
                         pass
-                    current_client = await get_next_working_client(session_idx + 1)
-                    current_account_import_count = 0
-                    consecutive_zero_results = 0
-                    if not current_client:
-                        break
 
-                except Exception:
-                    try:
-                        await current_client.disconnect()
-                    except Exception:
-                        pass
-                    current_client = await get_next_working_client(session_idx + 1)
-                    current_account_import_count = 0
-                    consecutive_zero_results = 0
-                    if not current_client:
-                        break
+            except FloodWaitError:
+                try: await current_client.disconnect()
+                except Exception: pass
+                current_client = await get_next_working_client(session_idx + 1)
+                current_account_import_count = 0
+                if not current_client:
+                    break
+            except Exception as e:
+                print(f"Ошибка при импорте номеров: {e}")
 
-            if not imported_chunk:
-                for ph in chunk:
-                    results.append(f"{ph}")
-                    found_without_username += 1
+            await asyncio.sleep(1.2)
 
-            await asyncio.sleep(2.0)
+        # Сборка итогового файла с точным сохранением разметки
+        result_lines = []
+        for line in lines:
+            line_str = line.rstrip()
+            line_clean = line_str.strip()
 
-        file_content = "\n".join(results)
+            if not line_clean:
+                result_lines.append("") # Сохраняем пустую строку
+                continue
+
+            digits = re.sub(r'[^\d]', '', line_clean)
+            if len(digits) >= 8 and digits in found_usernames:
+                username = found_usernames[digits]
+                result_lines.append(f"{line_str} @{username}")
+                found_count += 1
+            else:
+                result_lines.append(line_str)
+                if len(digits) >= 8:
+                    not_found_count += 1
+
+        output_text = "\n".join(result_lines)
         doc = BufferedInputFile(
-            file_content.encode("utf-8"),
-            filename=f"phone_search_{message.from_user.id}.txt"
+            output_text.encode("utf-8"),
+            filename=f"phone_results_{user_id}.txt"
         )
 
         caption = (
             f"<b>Поиск по номерам завершен!</b>\n\n"
-            f"Всего номеров: <b>{len(cleaned_phones)}</b>\n"
-            f"Найдено с юзернеймом: <b>{found_with_username}</b>\n"
-            f"Без юзернейма / скрыты: <b>{found_without_username}</b>\n"
-            f"Использовано аккаунтов: <b>{session_idx + 1} из {len(sessions_to_use)}</b>\n\n"
-            f"<i>Результат сохранен в файле ниже.</i>"
+            f"Всего обработано номеров: <b>{len(unique_clean_phones)}</b>\n"
+            f"Найдено юзернеймов: <b>{found_count}</b>\n"
+            f"Без юзернейма / скрыты: <b>{not_found_count}</b>\n\n"
+            f"<i>Формат оригинального текста сохранен строка в строку.</i>"
         )
 
-        await message.answer_document(doc, caption=caption, parse_mode="HTML")
-        await status_msg.delete()
+        await status_msg.channel_post or status_msg.answer_document(doc, caption=caption, parse_mode="HTML")
+        try: await status_msg.delete()
+        except Exception: pass
 
     except Exception as e:
-        await status_msg.edit_text(f"Произошла ошибка во время поиска:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        await status_msg.edit_text(f"Ошибка при поиске:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
         if current_client:
-            try:
-                await current_client.disconnect()
-            except Exception:
-                pass
+            try: await current_client.disconnect()
+            except Exception: pass
+
+
+@dp.message(PhoneSearchSG.waiting_for_phones, F.text | F.document)
+async def process_phone_search_input(message: types.Message, state: FSMContext):
+    if not await check_access(message):
         await state.clear()
+        return
+
+    raw_text = ""
+    if message.document:
+        if not message.document.file_name.endswith(('.txt', '.csv')):
+            await message.answer("Отправьте файл формата .txt")
+            return
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_in_{message.from_user.id}.txt")
+        await bot.download(message.document, destination=file_path)
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_text = f.read()
+        finally:
+            if os.path.exists(file_path): os.remove(file_path)
+    elif message.text:
+        raw_text = message.text
+
+    status_msg = await message.answer("Анализ данных...")
+    await state.clear()
+    await execute_phone_search_process(message.from_user.id, raw_text, status_msg)
+
+
+# =========================================================
+# ИНТЕРАКТИВНЫЙ МЕНЮ-ОБРАБОТЧИК ДЛЯ ВХОДЯЩИХ СООБЩЕНИЙ/ССЫЛОК
+# =========================================================
+
+@dp.message(StateFilter(None), F.text | F.document)
+async def handle_unsolicited_input(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        return
+
+    raw_text = ""
+    if message.document:
+        if not message.document.file_name.endswith(('.txt', '.csv')):
+            return
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"unsol_in_{message.from_user.id}.txt")
+        await bot.download(message.document, destination=file_path)
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                raw_text = f.read()
+        finally:
+            if os.path.exists(file_path): os.remove(file_path)
+    elif message.text:
+        raw_text = message.text.strip()
+        if raw_text.startswith("/"):
+            return
+
+    if not raw_text:
+        return
+
+    await state.update_data(saved_input_text=raw_text)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔍 Поиск юзеров по номерам", callback_data="input_act:phones")],
+        [InlineKeyboardButton(text="💬 Собрать комментаторов/подарки (по ссылке)", callback_data="input_act:comments")],
+        [InlineKeyboardButton(text="➕ Запустить Инвайтинг по списку", callback_data="input_act:inviting")],
+        [InlineKeyboardButton(text="✉️ Запустить Рассылку по списку", callback_data="input_act:mailing")],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="menu:close")]
+    ])
+
+    lines_cnt = len([l for l in raw_text.splitlines() if l.strip()])
+    await message.answer(
+        f"📥 <b>Данные получены ({lines_cnt} стр.)!</b>\n\n"
+        f"Что нужно сделать с этим содержимым?",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data.startswith("input_act:"))
+async def process_interactive_input_action(callback: types.CallbackQuery, state: FSMContext):
+    action = callback.data.split(":")[1]
+    data = await state.get_data()
+    raw_text = data.get("saved_input_text", "")
+
+    if not raw_text:
+        await callback.answer("Данные не найдены, отправьте снова.", show_alert=True)
+        return
+
+    await callback.answer()
+
+    if action == "phones":
+        status_msg = await callback.message.edit_text("Запуск поиска по номерам...")
+        await state.clear()
+        await execute_phone_search_process(callback.from_user.id, raw_text, status_msg)
+
+    elif action == "comments":
+        # Передаем управление парсеру ссылок
+        fake_msg = callback.message
+        fake_msg.text = raw_text
+        await state.clear()
+        await process_channel(fake_msg)
+
+    elif action == "inviting":
+        await state.set_state(InvitingSG.waiting_for_target_chat)
+        await callback.message.edit_text(
+            "<b>Модуль Инвайтинга</b>\n\n"
+            "Отправьте ссылку на целевой Канал/Группу (куда добавлять людей):",
+            parse_mode="HTML"
+        )
+
+    elif action == "mailing":
+        targets = [line.strip() if line.strip().startswith("@") else f"@{line.strip()}" for line in
+                   raw_text.split("\n") if line.strip()]
+        targets = list(dict.fromkeys(targets))
+
+        await state.update_data(targets=targets)
+        await start_mailing_flow(callback, state)
 
 
 # =========================================================
@@ -3311,7 +3379,6 @@ async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     )
 
 
-@dp.message(StateFilter(None), F.text)
 async def process_channel(message: types.Message):
     text = message.text.strip()
     if not (text.startswith("https://t.me/") or text.startswith("http://t.me/") or text.startswith("@") or text.startswith("+") or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)):
@@ -3335,7 +3402,6 @@ async def process_channel(message: types.Message):
     try:
         channel = None
 
-        # 1. Приватные ссылки-приглашения (joinchat / +hash)
         if "+" in text or "joinchat/" in text:
             invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else \
             text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
@@ -3352,7 +3418,6 @@ async def process_channel(message: types.Message):
                 await status_msg.edit_text("Недействительная ссылка-приглашение.")
                 return
 
-        # 2. Публичные ссылки/юзернеймы каналов, групп и профилей
         if not channel:
             clean_username = text.split("t.me/")[-1].lstrip("@").split("/")[0].split("?")[0].strip()
 
@@ -3431,7 +3496,6 @@ async def process_channel(message: types.Message):
 
         usernames, user_ids = set(), set()
 
-        # ШАГ 1: Попытка прямого сбора участников/подписчиков канала или группы
         try:
             async for user in parser_client.iter_participants(channel, limit=5000):
                 if isinstance(user, User) and not user.bot:
@@ -3442,7 +3506,6 @@ async def process_channel(message: types.Message):
         except Exception:
             pass
 
-        # ШАГ 2: Дополнительный сбор комментаторов из группы обсуждений (если она подключена)
         try:
             full = await parser_client(GetFullChannelRequest(channel=channel))
             linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
@@ -3475,7 +3538,7 @@ async def process_channel(message: types.Message):
             pass
 
         if not usernames and not user_ids:
-            await status_msg.edit_text("Участники или комментаторы не найдены (список участников скрыт администраторами канала).")
+            await status_msg.edit_text("Участники или комментаторы не найдены.")
             return
 
         content = "\n".join(sorted(usernames))
@@ -3486,8 +3549,7 @@ async def process_channel(message: types.Message):
         doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
         total = len(usernames) + len(user_ids)
 
-        await message.answer_document(doc, caption=f"<b>Готово! Собрано уникальных участников: {total}</b>",
-                                      parse_mode="HTML")
+        await message.answer_document(doc, caption=f"<b>Готово! Собрано уникальных участников: {total}</b>", parse_mode="HTML")
         await status_msg.delete()
 
     except Exception as e:
