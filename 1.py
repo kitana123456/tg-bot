@@ -138,7 +138,6 @@ def get_random_proxy() -> Optional[tuple]:
 
 
 def normalize_phone_number(raw_str: str) -> Optional[str]:
-    """Умная нормализация телефонов с исправлением формата РФ/CIS"""
     digits = re.sub(r'[^\d]', '', raw_str)
     if not digits:
         return None
@@ -3057,25 +3056,20 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
 async def execute_phone_search_process(user_id: int, raw_content: str, status_msg: types.Message):
     lines = raw_content.splitlines()
 
-    phone_map = {} 
     unique_clean_phones = []
-
-    for idx, line in enumerate(lines):
+    for line in lines:
         line_clean = line.strip()
         if not line_clean:
             continue
         digits = normalize_phone_number(line_clean)
-        if digits:
-            if digits not in phone_map:
-                phone_map[digits] = []
-                unique_clean_phones.append(digits)
-            phone_map[digits].append(idx)
+        if digits and digits not in unique_clean_phones:
+            unique_clean_phones.append(digits)
 
     if not unique_clean_phones:
         await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
-    await status_msg.edit_text(f"Начинаем многоуровневый поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
+    await status_msg.edit_text(f"Начинаем поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
@@ -3095,9 +3089,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         )
         return
 
-    found_usernames = {} 
-    found_user_ids = {}  
-
+    found_usernames = {}
     remaining_phones = unique_clean_phones.copy()
 
     for s_idx, session_str in enumerate(sessions_to_use):
@@ -3107,11 +3099,11 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         await status_msg.edit_text(
             f"<b>Проход аккаунта {s_idx + 1} из {len(sessions_to_use)}...</b>\n"
             f"Осталось проверить номеров: <b>{len(remaining_phones)}</b>\n"
-            f"Уже найдено с юзернеймом: <b>{len(found_usernames)}</b>",
+            f"Уже найдено юзернеймов: <b>{len(found_usernames)}</b>",
             parse_mode="HTML"
         )
 
-        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=8, connection_retries=1)
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=1)
         try:
             await client.connect()
             if not await client.is_user_authorized():
@@ -3127,30 +3119,22 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             pass
 
-        chunk_size = 2
-        processed_this_session = 0
-        MAX_PER_ACCOUNT_SESSION = 20 
-
+        chunk_size = 50
         still_remaining = []
 
         for i in range(0, len(remaining_phones), chunk_size):
-            if processed_this_session >= MAX_PER_ACCOUNT_SESSION:
-                still_remaining.extend(remaining_phones[i:])
-                break
-
             chunk = remaining_phones[i:i + chunk_size]
-            processed_this_session += len(chunk)
 
             client_id_to_phone = {}
             contacts_to_import = []
-            for ph in chunk:
-                cid = random.randint(100000, 999999)
+            for cid_idx, ph in enumerate(chunk):
+                cid = cid_idx + 1000
                 client_id_to_phone[cid] = ph
                 contacts_to_import.append(
                     InputPhoneContact(
                         client_id=cid,
                         phone=f"+{ph}",
-                        first_name=f"C_{cid}",
+                        first_name=f"Cont_{cid}",
                         last_name=""
                     )
                 )
@@ -3161,45 +3145,48 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                 imported_list = getattr(res, 'imported', [])
 
                 imported_user_ids = {imp.client_id: imp.user_id for imp in imported_list}
+                imported_users_map = {u.id: u for u in users_list if u}
 
-                chunk_found_phones = set()
+                chunk_found = set()
+
+                for cid, uid in imported_user_ids.items():
+                    if cid in client_id_to_phone:
+                        ph = client_id_to_phone[cid]
+                        chunk_found.add(ph)
+
+                        u_obj = imported_users_map.get(uid)
+                        username = getattr(u_obj, 'username', None) if u_obj else None
+
+                        if not username and uid:
+                            try:
+                                ent = await client.get_entity(uid)
+                                username = getattr(ent, 'username', None)
+                            except Exception:
+                                pass
+
+                        if username:
+                            found_usernames[ph] = f"@{username.lstrip('@')}"
 
                 for u in users_list:
                     if not u:
                         continue
-
                     u_phone = getattr(u, 'phone', '') or ''
                     u_phone_clean = re.sub(r'[^\d]', '', u_phone)
                     if len(u_phone_clean) == 11 and u_phone_clean.startswith("8"):
                         u_phone_clean = "7" + u_phone_clean[1:]
 
-                    target_ph = u_phone_clean if u_phone_clean in chunk else None
-
-                    if not target_ph:
-                        for cid, uid in imported_user_ids.items():
-                            if uid == u.id and cid in client_id_to_phone:
-                                target_ph = client_id_to_phone[cid]
-                                break
-
-                    if target_ph:
-                        chunk_found_phones.add(target_ph)
-                        
-                        u_username = getattr(u, 'username', None)
-
-                        if not u_username:
+                    if u_phone_clean in chunk:
+                        chunk_found.add(u_phone_clean)
+                        username = getattr(u, 'username', None)
+                        if not username and u.id:
                             try:
                                 ent = await client.get_entity(u.id)
-                                u_username = getattr(ent, 'username', None)
+                                username = getattr(ent, 'username', None)
                             except Exception:
                                 pass
 
-                        if u_username:
-                            found_usernames[target_ph] = u_username
-                        found_user_ids[target_ph] = u.id
-
-                for ph in chunk:
-                    if ph not in chunk_found_phones:
-                        still_remaining.append(ph)
+                        if username:
+                            found_usernames[u_phone_clean] = f"@{username.lstrip('@')}"
 
                 if users_list:
                     try:
@@ -3207,14 +3194,19 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     except Exception:
                         pass
 
-            except FloodWaitError:
-                still_remaining.extend(remaining_phones[i:])
+                for ph in chunk:
+                    if ph not in chunk_found and ph not in found_usernames:
+                        still_remaining.append(ph)
+
+            except FloodWaitError as e:
+                still_remaining.extend(chunk)
+                await asyncio.sleep(2)
                 break
             except Exception as e:
-                print(f"Ошибка микро-импорта: {e}")
+                print(f"Ошибка импорта контактов: {e}")
                 still_remaining.extend(chunk)
 
-            await asyncio.sleep(random.uniform(1.2, 2.2))
+            await asyncio.sleep(random.uniform(1.5, 2.5))
 
         remaining_phones = still_remaining
 
@@ -3224,29 +3216,20 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
             pass
 
     result_lines = []
-    found_with_username_count = 0
-    found_without_username_count = 0
-
     for line in lines:
         line_str = line.rstrip()
         line_clean = line_str.strip()
 
         if not line_clean:
-            result_lines.append("") 
+            result_lines.append("")
             continue
 
         digits = normalize_phone_number(line_clean)
         if digits and digits in found_usernames:
             username = found_usernames[digits]
-            result_lines.append(f"{line_str} @{username}")
-            found_with_username_count += 1
-        elif digits and digits in found_user_ids:
-            result_lines.append(f"{line_str}")
-            found_without_username_count += 1
+            result_lines.append(f"{line_str} {username}")
         else:
             result_lines.append(line_str)
-            if digits:
-                found_without_username_count += 1
 
     output_text = "\n".join(result_lines)
     doc = BufferedInputFile(
@@ -3254,16 +3237,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         filename=f"phone_results_{user_id}.txt"
     )
 
-    caption = (
-        f"<b>Многоуровневый поиск по номерам завершен!</b>\n\n"
-        f"Всего обработано номеров: <b>{len(unique_clean_phones)}</b>\n"
-        f"Найдено юзернеймов: <b>{found_with_username_count}</b>\n"
-        f"Без юзернейма / скрыты настройками: <b>{found_without_username_count}</b>\n"
-        f"Задействовано аккаунтов для пробоя: <b>{min(len(sessions_to_use), s_idx + 1)}</b>\n\n"
-        f"<i>Исходная разметка строк сохранена в точности.</i>"
-    )
-
-    await status_msg.answer_document(doc, caption=caption, parse_mode="HTML")
+    await status_msg.answer_document(doc, caption="Готово")
     try:
         await status_msg.delete()
     except Exception:
