@@ -20,11 +20,12 @@ from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest, InviteToChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, AddChatUserRequest
-from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest, ResolveUsernameRequest
+from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest, ResolveUsernameRequest, ResetSavedRequest
+from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
-from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser
+from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser, InputUser
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -3069,7 +3070,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
-    await status_msg.edit_text(f"Начинаем поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
+    await status_msg.edit_text(f"Начинаем углубленный поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
@@ -3090,15 +3091,15 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         return
 
     found_usernames = {}
-    remaining_phones = unique_clean_phones.copy()
+    unresolved_phones = unique_clean_phones.copy()
 
     for s_idx, session_str in enumerate(sessions_to_use):
-        if not remaining_phones:
+        if not unresolved_phones:
             break
 
         await status_msg.edit_text(
             f"<b>Проход аккаунта {s_idx + 1} из {len(sessions_to_use)}...</b>\n"
-            f"Осталось проверить номеров: <b>{len(remaining_phones)}</b>\n"
+            f"Осталось проверить номеров: <b>{len(unresolved_phones)}</b>\n"
             f"Уже найдено юзернеймов: <b>{len(found_usernames)}</b>",
             parse_mode="HTML"
         )
@@ -3112,6 +3113,12 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             continue
 
+        # 1. Сброс сервеного кеша контактов Telegram
+        try:
+            await client(ResetSavedRequest())
+        except Exception:
+            pass
+
         try:
             saved = await client(GetContactsRequest(hash=0))
             if hasattr(saved, 'users') and saved.users:
@@ -3120,10 +3127,10 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
             pass
 
         chunk_size = 50
-        still_remaining = []
+        still_unresolved = []
 
-        for i in range(0, len(remaining_phones), chunk_size):
-            chunk = remaining_phones[i:i + chunk_size]
+        for i in range(0, len(unresolved_phones), chunk_size):
+            chunk = unresolved_phones[i:i + chunk_size]
 
             client_id_to_phone = {}
             contacts_to_import = []
@@ -3148,6 +3155,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                 imported_users_map = {u.id: u for u in users_list if u}
 
                 chunk_found = set()
+                found_user_objects = []
 
                 for cid, uid in imported_user_ids.items():
                     if cid in client_id_to_phone:
@@ -3155,17 +3163,8 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         chunk_found.add(ph)
 
                         u_obj = imported_users_map.get(uid)
-                        username = getattr(u_obj, 'username', None) if u_obj else None
-
-                        if not username and uid:
-                            try:
-                                ent = await client.get_entity(uid)
-                                username = getattr(ent, 'username', None)
-                            except Exception:
-                                pass
-
-                        if username:
-                            found_usernames[ph] = f"@{username.lstrip('@')}"
+                        if u_obj:
+                            found_user_objects.append((ph, u_obj))
 
                 for u in users_list:
                     if not u:
@@ -3177,16 +3176,26 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
 
                     if u_phone_clean in chunk:
                         chunk_found.add(u_phone_clean)
-                        username = getattr(u, 'username', None)
-                        if not username and u.id:
-                            try:
-                                ent = await client.get_entity(u.id)
-                                username = getattr(ent, 'username', None)
-                            except Exception:
-                                pass
+                        found_user_objects.append((u_phone_clean, u))
 
-                        if username:
-                            found_usernames[u_phone_clean] = f"@{username.lstrip('@')}"
+                # 2. Прямой глубокий запрос профиля через GetUsersRequest
+                user_inputs = []
+                for ph, u_obj in found_user_objects:
+                    username = getattr(u_obj, 'username', None)
+                    if username:
+                        found_usernames[ph] = f"@{username.lstrip('@')}"
+                    elif getattr(u_obj, 'access_hash', None):
+                        user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
+
+                if user_inputs:
+                    try:
+                        full_users = await client(GetUsersRequest(id=[inp[1] for inp in user_inputs]))
+                        for idx_inp, full_u in enumerate(full_users):
+                            ph = user_inputs[idx_inp][0]
+                            if getattr(full_u, 'username', None):
+                                found_usernames[ph] = f"@{full_u.username.lstrip('@')}"
+                    except Exception:
+                        pass
 
                 if users_list:
                     try:
@@ -3195,20 +3204,20 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         pass
 
                 for ph in chunk:
-                    if ph not in chunk_found and ph not in found_usernames:
-                        still_remaining.append(ph)
+                    if ph not in found_usernames:
+                        still_unresolved.append(ph)
 
             except FloodWaitError as e:
-                still_remaining.extend(chunk)
+                still_unresolved.extend(chunk)
                 await asyncio.sleep(2)
                 break
             except Exception as e:
                 print(f"Ошибка импорта контактов: {e}")
-                still_remaining.extend(chunk)
+                still_unresolved.extend(chunk)
 
-            await asyncio.sleep(random.uniform(1.5, 2.5))
+            await asyncio.sleep(random.uniform(1.2, 2.0))
 
-        remaining_phones = still_remaining
+        unresolved_phones = still_unresolved
 
         try:
             await client.disconnect()
