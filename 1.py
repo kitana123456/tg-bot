@@ -3070,7 +3070,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
-    await status_msg.edit_text(f"Начинаем углубленный поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
+    await status_msg.edit_text(f"Начинаем максимальный поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
@@ -3113,7 +3113,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             continue
 
-        # 1. Сброс сервеного кеша контактов Telegram
+        # Сброс сервеного кеша контактов Telegram
         try:
             await client(ResetSavedRequest())
         except Exception:
@@ -3178,7 +3178,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         chunk_found.add(u_phone_clean)
                         found_user_objects.append((u_phone_clean, u))
 
-                # 2. Прямой глубокий запрос профиля через GetUsersRequest
+                # 1. Запись юзернеймов из первичного ответа импорта
                 user_inputs = []
                 for ph, u_obj in found_user_objects:
                     username = getattr(u_obj, 'username', None)
@@ -3187,6 +3187,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     elif getattr(u_obj, 'access_hash', None):
                         user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
 
+                # 2. Глубокая гидрация через GetUsersRequest
                 if user_inputs:
                     try:
                         full_users = await client(GetUsersRequest(id=[inp[1] for inp in user_inputs]))
@@ -3196,6 +3197,22 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                                 found_usernames[ph] = f"@{full_u.username.lstrip('@')}"
                     except Exception:
                         pass
+
+                # 3. Дополнительный пробой через GetContactsRequest (Чит Телеграм)
+                try:
+                    contacts_res = await client(GetContactsRequest(hash=0))
+                    if hasattr(contacts_res, 'users') and contacts_res.users:
+                        for c_user in contacts_res.users:
+                            c_phone = getattr(c_user, 'phone', '') or ''
+                            c_phone_clean = re.sub(r'[^\d]', '', c_phone)
+                            if len(c_phone_clean) == 11 and c_phone_clean.startswith("8"):
+                                c_phone_clean = "7" + c_phone_clean[1:]
+
+                            if c_phone_clean in chunk and c_phone_clean not in found_usernames:
+                                if getattr(c_user, 'username', None):
+                                    found_usernames[c_phone_clean] = f"@{c_user.username.lstrip('@')}"
+                except Exception:
+                    pass
 
                 if users_list:
                     try:
