@@ -139,14 +139,13 @@ def get_random_proxy() -> Optional[tuple]:
 
 
 def normalize_phone_number(raw_str: str) -> Optional[str]:
-    """Универсальная нормализация номеров любых стран (E.164)"""
     digits = re.sub(r'[^\d]', '', raw_str)
     if not digits:
         return None
     if len(digits) == 11 and digits.startswith("8"):
-        digits = "7" + digits[1:]  # РФ / Казахстан
+        digits = "7" + digits[1:]
     elif len(digits) == 11 and digits.startswith("80"):
-        digits = "375" + digits[2:] # Беларусь
+        digits = "375" + digits[2:]
     
     if 7 <= len(digits) <= 15:
         return digits
@@ -172,7 +171,7 @@ async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
 
 
 # =========================================================
-# БАЗА ДАННЫХ И МИГРАЦИИ
+# БАЗА ДАННЫХ
 # =========================================================
 
 def init_db():
@@ -393,8 +392,7 @@ def get_all_managed_users():
         return [row for row in cursor.fetchall() if row[0] != ADMIN_ID]
 
 
-def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name: str = "", last_name: str = "",
-                      username: str = ""):
+def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name: str = "", last_name: str = "", username: str = ""):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -1088,14 +1086,10 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ РОБУСТНЫЙ ПОИСК СУЩНОСТИ ПО ID / USERNAME / PHONE
+# УНИВЕРСАЛЬНЫЙ РОБУСТНЫЙ ПОИСК СУЩНОСТИ И НОМЕРА
 # =========================================================
 
 async def resolve_entity_robust(owner_id: int, target_raw: str):
-    """
-    Ищет сущность (User) по всем доступным аккаунтам пользователя и системной сессии.
-    Возвращает: (User_object, acc_id, phone, session_string)
-    """
     clean_target = target_raw.strip().replace(" ", "")
     
     target_id = None
@@ -1117,7 +1111,6 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
         if re.match(r'^[a-zA-Z0-9_]{4,32}$', clean_target):
             username = clean_target
 
-    # Собираем все доступные сессии (Системная + Аккаунты юзера)
     sessions_to_check = []
     if SYSTEM_SESSION_ENV:
         sessions_to_check.append((0, "Системный", SYSTEM_SESSION_ENV))
@@ -1126,7 +1119,6 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
     for acc in user_accs:
         sessions_to_check.append((acc[0], acc[1], acc[2]))
 
-    # Поочередно проверяем аккаунты на наличие сущности в кэше/базе Telegram
     for acc_id, acc_phone, session_str in sessions_to_check:
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
@@ -1135,28 +1127,39 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
                 await client.disconnect()
                 continue
 
-            entity_arg = target_id if target_id else (username or (f"+{phone}" if phone else None))
-            if not entity_arg:
-                await client.disconnect()
-                continue
+            # 1. Сканируем контакты аккаунта
+            if target_id:
+                try:
+                    contacts_res = await client(GetContactsRequest(hash=0))
+                    if hasattr(contacts_res, 'users') and contacts_res.users:
+                        for c_user in contacts_res.users:
+                            if c_user and c_user.id == target_id:
+                                await client.disconnect()
+                                return c_user, acc_id, acc_phone, session_str
+                except Exception:
+                    pass
 
-            # Пробуем получить объект через MTProto
-            try:
-                ent = await client.get_entity(entity_arg)
-                if ent and isinstance(ent, User):
-                    await client.disconnect()
-                    return ent, acc_id, acc_phone, session_str
-            except Exception:
-                # Если get_entity по ID не нашел, пробуем вызвать GetUsersRequest
-                if target_id:
-                    try:
-                        res = await client(GetUsersRequest(id=[InputUser(user_id=target_id, access_hash=0)]))
-                        if res and isinstance(res[0], User):
-                            found_user = res[0]
-                            await client.disconnect()
-                            return found_user, acc_id, acc_phone, session_str
-                    except Exception:
-                        pass
+            # 2. Получение сущности через get_entity
+            entity_arg = target_id if target_id else (username or (f"+{phone}" if phone else None))
+            if entity_arg:
+                try:
+                    ent = await client.get_entity(entity_arg)
+                    if ent and isinstance(ent, User):
+                        await client.disconnect()
+                        return ent, acc_id, acc_phone, session_str
+                except (ValueError, RPCError, Exception):
+                    pass
+
+            # 3. Резервный запрос пользователя
+            if target_id:
+                try:
+                    res = await client(GetUsersRequest(id=[InputUser(user_id=target_id, access_hash=0)]))
+                    if res and isinstance(res[0], User):
+                        found_user = res[0]
+                        await client.disconnect()
+                        return found_user, acc_id, acc_phone, session_str
+                except Exception:
+                    pass
             
             await client.disconnect()
         except Exception:
@@ -1169,7 +1172,7 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (100% РАБОЧИЕ ССЫЛКИ И ПРЯМАЯ ОТПРАВКА В ЧАТ)
+# ДИАЛОГ ПО ID (ПОИСК И ОТОБРАЖЕНИЕ КАРТОЧКИ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1185,9 +1188,7 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
         "<b>Диалог по ID / Юзернейму / Номеру:</b>\n\n"
         "Отправьте ID пользователей, @username или номера телефонов (можно столбиком).\n"
         "Пример: <code>6746943977</code>\n\n"
-        "<i>Бот найдет пользователя через подключенные аккаунты, покажет его профиль и предложит:</i>\n"
-        "1. Написать ему напрямую прямо из бота через ваш аккаунт!\n"
-        "2. Нативно открыть чат в Telegram по ссылке.",
+        "<i>Бот проверит базы ваших аккаунтов, выведет данные пользователя и предложит варианты диалога.</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1199,7 +1200,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
     if not lines:
         return
 
-    status_msg = await message.answer("Поиск пользователя по базе Telegram...")
+    status_msg = await message.answer("Поиск пользователя в Telegram...")
 
     for target_raw in lines[:5]:
         clean_target = target_raw.strip().replace(" ", "")
@@ -1209,17 +1210,16 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         target_id = None
         username = None
         phone = None
-        full_name = "Неизвестно"
+        full_name = None
 
         if user_ent:
             target_id = str(user_ent.id)
             username = user_ent.username
-            phone = user_ent.phone
+            phone = getattr(user_ent, 'phone', None)
             fn = user_ent.first_name or ""
             ln = user_ent.last_name or ""
             full_name = f"{fn} {ln}".strip() or "Пользователь без имени"
         else:
-            # Резервный парсинг если аккаунты не видели этот ID
             if clean_target.isdigit():
                 target_id = clean_target
             elif clean_target.startswith("@"):
@@ -1232,20 +1232,39 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
 
         kb_rows = []
 
-        # Ссылка 1: Нативная диплинк-ссылка по ID
-        if target_id:
+        if user_ent:
             link1 = f"tg://user?id={target_id}"
             link2 = f"tg://openmessage?user_id={target_id}"
             
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение через бот (по ID {target_id})", callback_data=f"send_direct_prep:{target_id}")])
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать сообщение через бот (по ID {target_id})", callback_data=f"send_direct_prep:{target_id}")])
             
+            phone_disp = f"+{phone}" if phone else "Скрыт настройками приватности"
+            username_disp = f"@{username}" if username else "Отсутствует"
+
             text_content = (
-                f"👤 <b>Профиль найден!</b>\n"
+                f"👤 <b>Профиль найден в Telegram!</b>\n\n"
                 f"• <b>Имя:</b> {html.escape(full_name)}\n"
                 f"• <b>ID:</b> <code>{target_id}</code>\n"
-                f"• <b>Юзернейм:</b> @{username if username else 'Отсутствует'}\n"
-                f"• <b>Телефон:</b> +{phone if phone else 'Скрыт'}\n\n"
+                f"• <b>Юзернейм:</b> {username_disp}\n"
+                f"• <b>Телефон:</b> <code>{phone_disp}</code>\n\n"
                 f"🔗 <b>Прямые ссылки для перехода в чат:</b>\n"
+                f"1️⃣ <a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>\n"
+                f"2️⃣ <a href=\"{link2}\"><b>[ 🔵 ЗАПАСНАЯ ССЫЛКА НА ЧАТ ]</b></a>"
+            )
+
+        elif target_id:
+            link1 = f"tg://user?id={target_id}"
+            link2 = f"tg://openmessage?user_id={target_id}"
+
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Попробовать написать по ID {target_id}", callback_data=f"send_direct_prep:{target_id}")])
+
+            text_content = (
+                f"⚠️ <b>Профиль по ID {target_id}</b>\n\n"
+                f"• <b>Имя:</b> Неизвестно\n"
+                f"• <b>ID:</b> <code>{target_id}</code>\n"
+                f"• <b>Юзернейм:</b> Скрыт/Отсутствует\n"
+                f"• <b>Телефон:</b> Скрыт настройками приватности\n\n"
+                f"🔗 <b>Ссылки для перехода в чат:</b>\n"
                 f"1️⃣ <a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>\n"
                 f"2️⃣ <a href=\"{link2}\"><b>[ 🔵 ЗАПАСНАЯ ССЫЛКА НА ЧАТ ]</b></a>"
             )
@@ -1256,7 +1275,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
                 f"👤 <b>Профиль:</b> @{username}\n\n"
                 f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
             )
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение через бот (@{username})", callback_data=f"send_direct_prep:{username}")])
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение (@{username})", callback_data=f"send_direct_prep:{username}")])
             kb_rows.append([InlineKeyboardButton(text=f"Открыть @{username}", url=link)])
 
         elif phone:
@@ -1265,7 +1284,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
                 f"👤 <b>Профиль по номеру:</b> +{phone}\n\n"
                 f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
             )
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение через бот (+{phone})", callback_data=f"send_direct_prep:+{phone}")])
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение (+{phone})", callback_data=f"send_direct_prep:+{phone}")])
             kb_rows.append([InlineKeyboardButton(text=f"Написать +{phone}", url=link)])
 
         kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
@@ -1280,14 +1299,13 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
 
 
 # =========================================================
-# ОТПРАВКА СООБЩЕНИЯ ПОЛЬЗОВАТЕЛЮ ПО ID ПРЯМО ИЗ БОТА
+# ОТПРАВКА СООБЩЕНИЯ
 # =========================================================
 
 @dp.callback_query(F.data.startswith("send_direct_prep:"))
 async def process_send_direct_prep(callback: types.CallbackQuery, state: FSMContext):
     target = callback.data.split(":")[1]
     
-    # Проверяем, есть ли валидные аккаунты для отправки
     accounts = get_user_accounts(callback.from_user.id)
     if not accounts and not SYSTEM_SESSION_ENV:
         await callback.answer("У вас нет подключенных аккаунтов для отправки!", show_alert=True)
@@ -1299,7 +1317,7 @@ async def process_send_direct_prep(callback: types.CallbackQuery, state: FSMCont
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="menu:close")]])
     await callback.message.answer(
         f"<b>Отправка сообщения для <code>{html.escape(target)}</code>:</b>\n\n"
-        f"Введите текст сообщения, которое ваш аккаунт должен отправить этому пользователю:",
+        f"Введите текст сообщения:",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1312,13 +1330,11 @@ async def process_send_direct_message_execute(message: types.Message, state: FSM
     text_to_send = message.text.strip()
     user_id = message.from_user.id
 
-    status_msg = await message.answer("Подключение к аккаунту и отправка сообщения...")
+    status_msg = await message.answer("Подключение к аккаунту и отправка...")
 
-    # Ищем сущность и рабочий аккаунт
     user_ent, acc_id, acc_phone, session_str = await resolve_entity_robust(user_id, target_raw)
 
     if not session_str:
-        # Если ни один аккаунт не знал этого юзера, берем первый попавшийся рабочий аккаунт пользователя
         user_accs = get_user_accounts(user_id)
         if user_accs:
             acc_id, acc_phone, session_str = user_accs[0][0], user_accs[0][1], user_accs[0][2]
@@ -1342,14 +1358,13 @@ async def process_send_direct_message_execute(message: types.Message, state: FSM
 
         target_arg = int(target_raw) if target_raw.isdigit() else target_raw
         
-        # Динамическое добавление в контакты для гарантированного обхода приватностей
         added_to_contacts = False
         target_entity = user_ent
 
         if not target_entity:
             try:
                 target_entity = await client.get_entity(target_arg)
-            except Exception:
+            except (ValueError, RPCError, Exception):
                 pass
 
         if target_entity:
@@ -1365,13 +1380,23 @@ async def process_send_direct_message_execute(message: types.Message, state: FSM
             except Exception:
                 pass
 
-        # Отправляем сообщение
-        if target_entity:
-            await client.send_message(target_entity, text_to_send)
-        else:
-            await client.send_message(target_arg, text_to_send)
+        try:
+            if target_entity:
+                await client.send_message(target_entity, text_to_send)
+            else:
+                await client.send_message(target_arg, text_to_send)
+        except ValueError:
+            link1 = f"tg://user?id={target_raw}"
+            await status_msg.edit_text(
+                f"⚠️ <b>Не удалось отправить сообщение по ID через API</b>\n\n"
+                f"Telegram требует первичного контакта через общую группу или чат для ID <code>{html.escape(target_raw)}</code>.\n\n"
+                f"👉 <b>Вы можете открыть диалог напрямую в Telegram:</b>\n"
+                f"<a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>",
+                parse_mode="HTML",
+                disable_web_page_preview=True
+            )
+            return
 
-        # Удаляем временный контакт
         if added_to_contacts and target_entity:
             try:
                 await client(DeleteContactsRequest(id=[target_entity.id]))
@@ -1379,16 +1404,16 @@ async def process_send_direct_message_execute(message: types.Message, state: FSM
                 pass
 
         await status_msg.edit_text(
-            f"✅ <b>Сообщение успешно отправлено пользователю <code>{html.escape(target_raw)}</code>!</b>\n"
+            f"✅ <b>Сообщение отправлено пользователю <code>{html.escape(target_raw)}</code>!</b>\n"
             f"Отправлено через аккаунт: <code>{html.escape(acc_phone)}</code>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
 
     except UserPrivacyRestrictedError:
-        await status_msg.edit_text("❌ <b>Не удалось отправить:</b> Пользователь запретил получать сообщения от незнакомцев в настройках приватности.")
+        await status_msg.edit_text("❌ <b>Ошибка:</b> Пользователь ограничил получение сообщений настройками приватности.")
     except PeerFloodError:
-        await status_msg.edit_text("❌ <b>Ошибка:</b> Аккаунт получил временный спам-блок Telegram.")
+        await status_msg.edit_text("❌ <b>Ошибка:</b> Аккаунт получил временный спам-блок.")
         update_account_status_in_db(acc_id, "🟡")
     except Exception as e:
         await status_msg.edit_text(f"❌ <b>Ошибка отправки:</b>\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
@@ -3251,7 +3276,7 @@ async def process_start_inviting_now(callback: types.CallbackQuery, state: FSMCo
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ МНОГОУРОВНЕВЫЙ ПОИСК ПО НОМЕРАМ (ЛЮБЫЕ СТРАНЫ)
+# ПОИСК ПО НОМЕРАМ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:phones")
@@ -3336,7 +3361,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             continue
 
-        # Сброс серверного кэша контактов Telegram для обхода лимитов
         try:
             await client(ResetSavedRequest())
         except Exception:
@@ -3399,7 +3423,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         chunk_found.add(u_phone_clean)
                         found_user_objects.append((u_phone_clean, u))
 
-                # 1. Запись юзернеймов из первичного ответа импорта
                 user_inputs = []
                 for ph, u_obj in found_user_objects:
                     username = getattr(u_obj, 'username', None)
@@ -3408,7 +3431,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     elif getattr(u_obj, 'access_hash', None):
                         user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
 
-                # 2. Глубокая гидрация через GetUsersRequest
                 if user_inputs:
                     try:
                         full_users = await client(GetUsersRequest(id=[inp[1] for inp in user_inputs]))
@@ -3419,7 +3441,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     except Exception:
                         pass
 
-                # 3. Дополнительный пробой через GetContactsRequest
                 try:
                     contacts_res = await client(GetContactsRequest(hash=0))
                     if hasattr(contacts_res, 'users') and contacts_res.users:
@@ -3610,7 +3631,6 @@ async def process_channel(message: types.Message):
             await status_msg.edit_text("Не удалось найти канал/чат по этой ссылке.")
             return
 
-        # Парсинг подарков профиля
         if isinstance(channel, User):
             await status_msg.edit_text("Сканирование подарков пользователя...")
             usernames, user_ids = set(), set()
@@ -3660,7 +3680,6 @@ async def process_channel(message: types.Message):
             await status_msg.delete()
             return
 
-        # Парсинг комментаторов и участников канала/чата
         await status_msg.edit_text("Вступаю в канал/чат...")
         try:
             await parser_client(JoinChannelRequest(channel=channel))
