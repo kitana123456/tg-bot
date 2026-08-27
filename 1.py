@@ -16,6 +16,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.exceptions import TelegramBadRequest
 
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest, InviteToChannelRequest
@@ -1230,15 +1231,14 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         kb_rows = []
 
         if user_ent:
-            link1 = f"tg://user?id={target_id}"
-            link2 = f"tg://openmessage?user_id={target_id}"
-            
-            kb_rows.append([InlineKeyboardButton(text=f"Написать сообщение через бот (по ID {target_id})", callback_data=f"send_direct_prep:{target_id}")])
-            kb_rows.append([InlineKeyboardButton(text="Открыть чат (tg://user)", url=link1)])
-            kb_rows.append([InlineKeyboardButton(text="Запасная ссылка (tg://openmessage)", url=link2)])
-            
             phone_disp = f"+{phone}" if phone else "Скрыт настройками приватности"
             username_disp = f"@{username}" if username else "Отсутствует"
+
+            kb_rows.append([InlineKeyboardButton(text=f"Написать сообщение через бот (по ID {target_id})", callback_data=f"send_direct_prep:{target_id}")])
+            if username:
+                kb_rows.append([InlineKeyboardButton(text=f"Открыть профиль @{username}", url=f"https://t.me/{username}")])
+            if phone:
+                kb_rows.append([InlineKeyboardButton(text=f"Написать на +{phone}", url=f"https://t.me/+{phone}")])
 
             text_content = (
                 f"<b>Профиль найден в Telegram:</b>\n\n"
@@ -1246,16 +1246,11 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
                 f"• <b>ID:</b> <code>{target_id}</code>\n"
                 f"• <b>Юзернейм:</b> {username_disp}\n"
                 f"• <b>Телефон:</b> <code>{phone_disp}</code>\n\n"
-                f"Воспользуйтесь кнопками ниже для работы с профилем:"
+                f"Ссылка на профиль: <a href=\"tg://user?id={target_id}\">открыть чат</a>"
             )
 
         elif target_id:
-            link1 = f"tg://user?id={target_id}"
-            link2 = f"tg://openmessage?user_id={target_id}"
-
             kb_rows.append([InlineKeyboardButton(text=f"Попробовать написать по ID {target_id}", callback_data=f"send_direct_prep:{target_id}")])
-            kb_rows.append([InlineKeyboardButton(text="Открыть чат (tg://user)", url=link1)])
-            kb_rows.append([InlineKeyboardButton(text="Запасная ссылка (tg://openmessage)", url=link2)])
 
             text_content = (
                 f"<b>Профиль по ID {target_id}:</b>\n\n"
@@ -1263,7 +1258,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
                 f"• <b>ID:</b> <code>{target_id}</code>\n"
                 f"• <b>Юзернейм:</b> Скрыт/Отсутствует\n"
                 f"• <b>Телефон:</b> Скрыт настройками приватности\n\n"
-                f"Воспользуйтесь кнопками ниже для открытия чата:"
+                f"Ссылка на профиль: <a href=\"tg://user?id={target_id}\">открыть чат</a>"
             )
 
         elif username:
@@ -1287,7 +1282,11 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
         kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
-        await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        try:
+            await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        except TelegramBadRequest:
+            fallback_text = re.sub(r'<a href="tg://user\?id=\d+">.*?</a>', f'<code>ID: {target_id}</code>', text_content)
+            await message.answer(fallback_text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
     try:
         await status_msg.delete()
@@ -1383,19 +1382,15 @@ async def process_send_direct_message_execute(message: types.Message, state: FSM
             else:
                 await client.send_message(target_arg, text_to_send)
         except ValueError:
-            link1 = f"tg://user?id={target_raw}"
-            link2 = f"tg://openmessage?user_id={target_raw}"
-            
             kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Открыть чат (tg://user)", url=link1)],
-                [InlineKeyboardButton(text="Запасная ссылка (tg://openmessage)", url=link2)],
+                [InlineKeyboardButton(text="Отправить еще раз", callback_data=f"send_direct_prep:{target_raw}")],
                 [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
             ])
             
             await status_msg.edit_text(
                 f"<b>Не удалось отправить сообщение по ID через API</b>\n\n"
                 f"Telegram требует первичного контакта через общую группу или чат для ID <code>{html.escape(target_raw)}</code>.\n\n"
-                f"Нажмите на кнопку ниже, чтобы открыть чат напрямую в Telegram:",
+                f"Вы можете найти этого пользователя через общие группы или каналы.",
                 reply_markup=kb,
                 parse_mode="HTML"
             )
@@ -3257,23 +3252,6 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
         f"Запрещены инвайты настройками: <b>{privacy_restricted_count}</b>\n"
         f"Уже состоят в чате: <b>{already_participant_count}</b>\n"
         f"Не удалось добавить: <b>{failed_count}</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        parse_mode="HTML"
-    )
-
-
-@dp.callback_query(InvitingSG.confirm, F.data == "start_inviting_now")
-async def process_start_inviting_now(callback: types.CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    user_id = callback.from_user.id
-    target_chat = data["target_chat"]
-    users_list = data["cleaned_users"]
-
-    asyncio.create_task(run_background_inviting(user_id, target_chat, users_list))
-
-    await state.clear()
-    await callback.message.edit_text(
-        f"<b>Инвайтинг запущен в фоновом режиме!</b>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
         parse_mode="HTML"
     )
