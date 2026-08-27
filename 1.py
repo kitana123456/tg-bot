@@ -573,7 +573,6 @@ class MassEditSG(StatesGroup):
 
 class DirectDialogueSG(StatesGroup):
     waiting_for_target = State()
-    waiting_for_direct_message = State()
 
 
 class CommentsCollectSG(StatesGroup):
@@ -1087,7 +1086,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ РОБУСТНЫЙ ПОИСК СУЩНОСТИ И НОМЕРА
+# УНИВЕРСАЛЬНЫЙ ПОИСК СУЩНОСТИ
 # =========================================================
 
 async def resolve_entity_robust(owner_id: int, target_raw: str):
@@ -1197,7 +1196,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
     if not lines:
         return
 
-    status_msg = await message.answer("Поиск данных пользователя...")
+    status_msg = await message.answer("Поиск...")
 
     for target_raw in lines[:5]:
         clean_target = target_raw.strip().replace(" ", "")
@@ -1206,64 +1205,31 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
 
         target_id = None
         username = None
-        phone = None
-        full_name = None
 
         if user_ent:
             target_id = str(user_ent.id)
             username = user_ent.username
-            phone = getattr(user_ent, 'phone', None)
-            fn = user_ent.first_name or ""
-            ln = user_ent.last_name or ""
-            full_name = f"{fn} {ln}".strip() or "Неизвестно"
         else:
             if clean_target.isdigit():
                 target_id = clean_target
             elif clean_target.startswith("@"):
                 username = clean_target.lstrip("@")
-            elif clean_target.startswith("+"):
-                phone = re.sub(r'[^\d]', '', clean_target)
 
-        if not target_id and not username and not phone:
+        if not target_id and not username:
             continue
 
-        kb_rows = []
-
-        if username:
-            kb_rows.append([InlineKeyboardButton(text=f"Открыть @{username}", url=f"https://t.me/{username}")])
-        if phone:
-            kb_rows.append([InlineKeyboardButton(text=f"Открыть +{phone}", url=f"https://t.me/+{phone}")])
-
-        kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
-        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
-
-        phone_disp = f"+{phone}" if phone else "Скрыт"
-        username_disp = f"@{username}" if username else "Отсутствует"
-        name_disp = html.escape(full_name) if full_name else "Неизвестно"
-
-        if target_id:
-            link = f"tg://user?id={target_id}"
-            text_content = (
-                f"<b>ID:</b> <code>{target_id}</code>\n"
-                f"<b>Имя:</b> {name_disp}\n"
-                f"<b>Юзернейм:</b> {username_disp}\n"
-                f"<b>Телефон:</b> <code>{phone_disp}</code>\n\n"
-                f"<a href=\"{link}\">Открыть чат</a>"
-            )
-        elif username:
-            text_content = f"<b>Юзернейм:</b> @{username}"
-        elif phone:
-            text_content = f"<b>Телефон:</b> +{phone}"
+        text_content = f"ID: <code>{target_id or username}</code>"
+        
+        url_target = f"tg://user?id={target_id}" if target_id else f"https://t.me/{username}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Открыть чат", url=url_target)]
+        ])
 
         try:
-            await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+            await message.answer(text_content, reply_markup=kb, parse_mode="HTML")
         except TelegramBadRequest:
-            fallback_text = (
-                f"<b>ID:</b> <code>{target_id}</code>\n"
-                f"<b>Юзернейм:</b> {username_disp}\n"
-                f"<b>Телефон:</b> <code>{phone_disp}</code>"
-            )
-            await message.answer(fallback_text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+            fallback_text = f"ID: <code>{target_id or username}</code>\n<a href=\"tg://user?id={target_id}\">Открыть чат</a>"
+            await message.answer(fallback_text, parse_mode="HTML", disable_web_page_preview=True)
 
     try:
         await status_msg.delete()
