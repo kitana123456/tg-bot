@@ -574,6 +574,7 @@ class MassEditSG(StatesGroup):
 
 class DirectDialogueSG(StatesGroup):
     waiting_for_target = State()
+    waiting_for_direct_message = State()
 
 
 class CommentsCollectSG(StatesGroup):
@@ -1087,7 +1088,88 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (100% РАБОЧЕЕ НАИНАТИВНОЕ ОТКРЫТИЕ ЧАТА)
+# УНИВЕРСАЛЬНЫЙ РОБУСТНЫЙ ПОИСК СУЩНОСТИ ПО ID / USERNAME / PHONE
+# =========================================================
+
+async def resolve_entity_robust(owner_id: int, target_raw: str):
+    """
+    Ищет сущность (User) по всем доступным аккаунтам пользователя и системной сессии.
+    Возвращает: (User_object, acc_id, phone, session_string)
+    """
+    clean_target = target_raw.strip().replace(" ", "")
+    
+    target_id = None
+    username = None
+    phone = None
+
+    if clean_target.startswith("@"):
+        username = clean_target.lstrip("@")
+    elif "t.me/" in clean_target:
+        username = clean_target.split("t.me/")[-1].lstrip("@").split("/")[0].split("?")[0]
+    elif clean_target.startswith("+"):
+        phone = re.sub(r'[^\d]', '', clean_target)
+    elif clean_target.isdigit():
+        if len(clean_target) >= 11 and clean_target.startswith(("7", "3", "1", "8", "380", "375", "998", "992", "996")):
+            phone = clean_target
+        else:
+            target_id = int(clean_target)
+    else:
+        if re.match(r'^[a-zA-Z0-9_]{4,32}$', clean_target):
+            username = clean_target
+
+    # Собираем все доступные сессии (Системная + Аккаунты юзера)
+    sessions_to_check = []
+    if SYSTEM_SESSION_ENV:
+        sessions_to_check.append((0, "Системный", SYSTEM_SESSION_ENV))
+    
+    user_accs = get_user_accounts(owner_id)
+    for acc in user_accs:
+        sessions_to_check.append((acc[0], acc[1], acc[2]))
+
+    # Поочередно проверяем аккаунты на наличие сущности в кэше/базе Telegram
+    for acc_id, acc_phone, session_str in sessions_to_check:
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                continue
+
+            entity_arg = target_id if target_id else (username or (f"+{phone}" if phone else None))
+            if not entity_arg:
+                await client.disconnect()
+                continue
+
+            # Пробуем получить объект через MTProto
+            try:
+                ent = await client.get_entity(entity_arg)
+                if ent and isinstance(ent, User):
+                    await client.disconnect()
+                    return ent, acc_id, acc_phone, session_str
+            except Exception:
+                # Если get_entity по ID не нашел, пробуем вызвать GetUsersRequest
+                if target_id:
+                    try:
+                        res = await client(GetUsersRequest(id=[InputUser(user_id=target_id, access_hash=0)]))
+                        if res and isinstance(res[0], User):
+                            found_user = res[0]
+                            await client.disconnect()
+                            return found_user, acc_id, acc_phone, session_str
+                    except Exception:
+                        pass
+            
+            await client.disconnect()
+        except Exception:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    return None, None, None, None
+
+
+# =========================================================
+# ДИАЛОГ ПО ID (100% РАБОЧИЕ ССЫЛКИ И ПРЯМАЯ ОТПРАВКА В ЧАТ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1100,10 +1182,12 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
     await state.set_state(DirectDialogueSG.waiting_for_target)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Диалог по ID / Юзернейму:</b>\n\n"
+        "<b>Диалог по ID / Юзернейму / Номеру:</b>\n\n"
         "Отправьте ID пользователей, @username или номера телефонов (можно столбиком).\n"
         "Пример: <code>6746943977</code>\n\n"
-        "<i>Бот сразу сгенерирует гиперссылки. При клике на синюю ссылку Telegram нативно откроет диалог с этим ID!</i>",
+        "<i>Бот найдет пользователя через подключенные аккаунты, покажет его профиль и предложит:</i>\n"
+        "1. Написать ему напрямую прямо из бота через ваш аккаунт!\n"
+        "2. Нативно открыть чат в Telegram по ссылке.",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1115,96 +1199,202 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
     if not lines:
         return
 
-    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+    status_msg = await message.answer("Поиск пользователя по базе Telegram...")
 
-    for target_raw in lines[:10]:
+    for target_raw in lines[:5]:
         clean_target = target_raw.strip().replace(" ", "")
         
+        user_ent, acc_id, acc_phone, session_str = await resolve_entity_robust(message.from_user.id, clean_target)
+
         target_id = None
         username = None
         phone = None
+        full_name = "Неизвестно"
 
-        if clean_target.startswith("@"):
-            username = clean_target.lstrip("@")
-        elif clean_target.startswith("https://t.me/") or clean_target.startswith("t.me/"):
-            username = clean_target.split("t.me/")[-1].lstrip("@").split("/")[0].split("?")[0]
-        elif clean_target.startswith("+"):
-            phone = re.sub(r'[^\d]', '', clean_target)
-        elif clean_target.isdigit():
-            if len(clean_target) >= 11 and clean_target.startswith(("7", "3", "1", "8", "380", "375", "998", "992", "996")):
-                phone = clean_target
-            else:
-                target_id = clean_target
+        if user_ent:
+            target_id = str(user_ent.id)
+            username = user_ent.username
+            phone = user_ent.phone
+            fn = user_ent.first_name or ""
+            ln = user_ent.last_name or ""
+            full_name = f"{fn} {ln}".strip() or "Пользователь без имени"
         else:
-            if re.match(r'^[a-zA-Z0-9_]{4,32}$', clean_target):
-                username = clean_target
-            elif re.match(r'^\d+$', clean_target):
+            # Резервный парсинг если аккаунты не видели этот ID
+            if clean_target.isdigit():
                 target_id = clean_target
+            elif clean_target.startswith("@"):
+                username = clean_target.lstrip("@")
+            elif clean_target.startswith("+"):
+                phone = re.sub(r'[^\d]', '', clean_target)
 
-        resolved_name = ""
-
-        # Пытаемся получить расширенную информацию через MTProto сессию, если она есть
-        if parser_client and (target_id or username or phone):
-            try:
-                entity_arg = int(target_id) if target_id else (username or f"+{phone}")
-                ent = await parser_client.get_entity(entity_arg)
-                if ent and isinstance(ent, User):
-                    target_id = str(ent.id)
-                    if getattr(ent, 'username', None):
-                        username = ent.username
-                    if getattr(ent, 'phone', None):
-                        phone = ent.phone
-                    fn = getattr(ent, 'first_name', '') or ''
-                    ln = getattr(ent, 'last_name', '') or ''
-                    resolved_name = f"{fn} {ln}".strip()
-            except Exception:
-                pass  # Если аккаунт не встречал данный ID раньше — игнорируем исключение, генерация ссылок всё равно сработает!
+        if not target_id and not username and not phone:
+            continue
 
         kb_rows = []
 
-        if username:
-            link = f"https://t.me/{username}"
-            disp_title = f"@{username}" + (f" ({resolved_name})" if resolved_name else "")
+        # Ссылка 1: Нативная диплинк-ссылка по ID
+        if target_id:
+            link1 = f"tg://user?id={target_id}"
+            link2 = f"tg://openmessage?user_id={target_id}"
+            
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение через бот (по ID {target_id})", callback_data=f"send_direct_prep:{target_id}")])
+            
             text_content = (
-                f"Чат для <b>{html.escape(disp_title)}</b>:\n\n"
-                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА, ЧТОБЫ ОТКРЫТИЕ ЧАТА ]</b></a>"
+                f"👤 <b>Профиль найден!</b>\n"
+                f"• <b>Имя:</b> {html.escape(full_name)}\n"
+                f"• <b>ID:</b> <code>{target_id}</code>\n"
+                f"• <b>Юзернейм:</b> @{username if username else 'Отсутствует'}\n"
+                f"• <b>Телефон:</b> +{phone if phone else 'Скрыт'}\n\n"
+                f"🔗 <b>Прямые ссылки для перехода в чат:</b>\n"
+                f"1️⃣ <a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>\n"
+                f"2️⃣ <a href=\"{link2}\"><b>[ 🔵 ЗАПАСНАЯ ССЫЛКА НА ЧАТ ]</b></a>"
             )
-            kb_rows.append([InlineKeyboardButton(text=f"Написать @{username}", url=link)])
+
+        elif username:
+            link = f"https://t.me/{username}"
+            text_content = (
+                f"👤 <b>Профиль:</b> @{username}\n\n"
+                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+            )
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение через бот (@{username})", callback_data=f"send_direct_prep:{username}")])
+            kb_rows.append([InlineKeyboardButton(text=f"Открыть @{username}", url=link)])
 
         elif phone:
             link = f"https://t.me/+{phone}"
-            disp_title = f"+{phone}" + (f" ({resolved_name})" if resolved_name else "")
             text_content = (
-                f"Чат для номера <b>{html.escape(disp_title)}</b>:\n\n"
-                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА, ЧТОБЫ ОТКРЫТИЕ ЧАТА ]</b></a>"
+                f"👤 <b>Профиль по номеру:</b> +{phone}\n\n"
+                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
             )
+            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение через бот (+{phone})", callback_data=f"send_direct_prep:+{phone}")])
             kb_rows.append([InlineKeyboardButton(text=f"Написать +{phone}", url=link)])
 
-        elif target_id:
-            link1 = f"tg://user?id={target_id}"
-            link2 = f"tg://openmessage?user_id={target_id}"
-            disp_title = f"ID: {target_id}" + (f" ({resolved_name})" if resolved_name else "")
-            
-            text_content = (
-                f"Чат для <b>{html.escape(disp_title)}</b>:\n\n"
-                f"1️⃣ <a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>\n\n"
-                f"2️⃣ <a href=\"{link2}\"><b>[ 🔵 ЗАПАСНАЯ ССЫЛКА НА ЧАТ ]</b></a>\n\n"
-                f"<i>Нажмите на любую синюю ссылку выше — Telegram нативно откроет личный диалог!</i>"
-            )
-
-        else:
-            continue
-
-        kb_rows.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
+        kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
         kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
         await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
-    if should_disconnect and parser_client:
-        try:
-            await parser_client.disconnect()
-        except Exception:
-            pass
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+
+
+# =========================================================
+# ОТПРАВКА СООБЩЕНИЯ ПОЛЬЗОВАТЕЛЮ ПО ID ПРЯМО ИЗ БОТА
+# =========================================================
+
+@dp.callback_query(F.data.startswith("send_direct_prep:"))
+async def process_send_direct_prep(callback: types.CallbackQuery, state: FSMContext):
+    target = callback.data.split(":")[1]
+    
+    # Проверяем, есть ли валидные аккаунты для отправки
+    accounts = get_user_accounts(callback.from_user.id)
+    if not accounts and not SYSTEM_SESSION_ENV:
+        await callback.answer("У вас нет подключенных аккаунтов для отправки!", show_alert=True)
+        return
+
+    await state.update_data(direct_target=target)
+    await state.set_state(DirectDialogueSG.waiting_for_direct_message)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="menu:close")]])
+    await callback.message.answer(
+        f"<b>Отправка сообщения для <code>{html.escape(target)}</code>:</b>\n\n"
+        f"Введите текст сообщения, которое ваш аккаунт должен отправить этому пользователю:",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(DirectDialogueSG.waiting_for_direct_message, F.text)
+async def process_send_direct_message_execute(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    target_raw = data.get("direct_target")
+    text_to_send = message.text.strip()
+    user_id = message.from_user.id
+
+    status_msg = await message.answer("Подключение к аккаунту и отправка сообщения...")
+
+    # Ищем сущность и рабочий аккаунт
+    user_ent, acc_id, acc_phone, session_str = await resolve_entity_robust(user_id, target_raw)
+
+    if not session_str:
+        # Если ни один аккаунт не знал этого юзера, берем первый попавшийся рабочий аккаунт пользователя
+        user_accs = get_user_accounts(user_id)
+        if user_accs:
+            acc_id, acc_phone, session_str = user_accs[0][0], user_accs[0][1], user_accs[0][2]
+        elif SYSTEM_SESSION_ENV:
+            acc_id, acc_phone, session_str = 0, "Системный", SYSTEM_SESSION_ENV
+
+    if not session_str:
+        await status_msg.edit_text("Ошибка: Не найден доступный аккаунт для отправки.")
+        await state.clear()
+        return
+
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=2)
+    
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            await status_msg.edit_text("Сессия выбранного аккаунта недействительна.")
+            await client.disconnect()
+            await state.clear()
+            return
+
+        target_arg = int(target_raw) if target_raw.isdigit() else target_raw
+        
+        # Динамическое добавление в контакты для гарантированного обхода приватностей
+        added_to_contacts = False
+        target_entity = user_ent
+
+        if not target_entity:
+            try:
+                target_entity = await client.get_entity(target_arg)
+            except Exception:
+                pass
+
+        if target_entity:
+            try:
+                await client(AddContactRequest(
+                    id=target_entity,
+                    first_name="Contact",
+                    last_name="",
+                    phone=getattr(target_entity, 'phone', '') or '',
+                    add_phone_privacy_exception=False
+                ))
+                added_to_contacts = True
+            except Exception:
+                pass
+
+        # Отправляем сообщение
+        if target_entity:
+            await client.send_message(target_entity, text_to_send)
+        else:
+            await client.send_message(target_arg, text_to_send)
+
+        # Удаляем временный контакт
+        if added_to_contacts and target_entity:
+            try:
+                await client(DeleteContactsRequest(id=[target_entity.id]))
+            except Exception:
+                pass
+
+        await status_msg.edit_text(
+            f"✅ <b>Сообщение успешно отправлено пользователю <code>{html.escape(target_raw)}</code>!</b>\n"
+            f"Отправлено через аккаунт: <code>{html.escape(acc_phone)}</code>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML"
+        )
+
+    except UserPrivacyRestrictedError:
+        await status_msg.edit_text("❌ <b>Не удалось отправить:</b> Пользователь запретил получать сообщения от незнакомцев в настройках приватности.")
+    except PeerFloodError:
+        await status_msg.edit_text("❌ <b>Ошибка:</b> Аккаунт получил временный спам-блок Telegram.")
+        update_account_status_in_db(acc_id, "🟡")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ <b>Ошибка отправки:</b>\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+    finally:
+        await client.disconnect()
+        await state.clear()
 
 
 # =========================================================
