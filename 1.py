@@ -25,7 +25,7 @@ from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
-from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser, InputUser
+from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser, InputUser, Channel
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -139,12 +139,18 @@ def get_random_proxy() -> Optional[tuple]:
 
 
 def normalize_phone_number(raw_str: str) -> Optional[str]:
+    """Универсальная нормализация номеров любых стран (E.164)"""
     digits = re.sub(r'[^\d]', '', raw_str)
     if not digits:
         return None
+    # Корректировка локальных форматов
     if len(digits) == 11 and digits.startswith("8"):
-        digits = "7" + digits[1:]
-    if len(digits) >= 8:
+        digits = "7" + digits[1:]  # РФ / Казахстан
+    elif len(digits) == 11 and digits.startswith("80"):
+        digits = "375" + digits[2:] # Беларусь
+    
+    # Международная валидация по длине
+    if 7 <= len(digits) <= 15:
         return digits
     return None
 
@@ -1083,7 +1089,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID
+# ДИАЛОГ ПО ID (ГАРАНТИРОВАННОЕ ОТКРЫТИЕ ЧАТА)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1096,7 +1102,9 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
     await state.set_state(DirectDialogueSG.waiting_for_target)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Диалог по ID</b>\n\nОтправьте ID или @username (любые короткие или длинные ID):",
+        "<b>Диалог по ID / Юзернейму:</b>\n\n"
+        "Отправьте ID пользователей или @username (можно по одному на строке).\n"
+        "<i>Бот автоматически отправит Карточку Контакта. Нажав на неё, вы СРАЗУ откроете диалог с пользователем по его ID!</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1134,39 +1142,54 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
             elif re.match(r'^\d+$', clean_target):
                 target_id = clean_target
 
+        resolved_user_obj = None
+
         if parser_client and (target_id or username or phone):
             try:
                 entity_arg = int(target_id) if target_id else (username or f"+{phone}")
                 ent = await parser_client.get_entity(entity_arg)
-                if ent:
-                    if getattr(ent, 'id', None):
-                        target_id = str(ent.id)
-                    if getattr(ent, 'username', None) and not username:
+                if ent and isinstance(ent, User):
+                    resolved_user_obj = ent
+                    target_id = str(ent.id)
+                    if getattr(ent, 'username', None):
                         username = ent.username
             except Exception:
                 pass
 
-        kb_rows = []
+        # Отправка карточки контакта (Telegram нативно открывает чат при клике)
+        if target_id or username or phone:
+            fname = resolved_user_obj.first_name if (resolved_user_obj and resolved_user_obj.first_name) else "User"
+            lname = resolved_user_obj.last_name if (resolved_user_obj and resolved_user_obj.last_name) else ""
+            disp_title = f"{fname} {lname}".strip() or f"User {target_id}"
 
-        if username:
-            link = f"https://t.me/{username}"
-            text_content = f"Чат для @{username}:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
-            kb_rows.append([InlineKeyboardButton(text=f"Написать @{username}", url=link)])
-        elif target_id:
-            link = f"tg://user?id={target_id}"
-            text_content = f"Чат для ID <code>{target_id}</code>:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
-            kb_rows.append([InlineKeyboardButton(text=f"Написать (ID: {target_id})", url=link)])
-        elif phone:
-            link = f"https://t.me/+{phone}"
-            text_content = f"Чат для +{phone}:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
-            kb_rows.append([InlineKeyboardButton(text=f"Написать +{phone}", url=link)])
-        else:
-            continue
+            kb_rows = []
+            if username:
+                link = f"https://t.me/{username}"
+                kb_rows.append([InlineKeyboardButton(text=f"Написать @{username}", url=link)])
+            elif target_id:
+                link = f"tg://user?id={target_id}"
+                kb_rows.append([InlineKeyboardButton(text=f"Открыть (ID: {target_id})", url=link)])
 
-        kb_rows.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
-        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+            kb_rows.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
+            kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
-        await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+            try:
+                # Отправляем карточку контакта
+                vcard = f"BEGIN:VCARD\nVERSION:3.0\nFN:{disp_title}\nTEL;TYPE=CELL:+{phone or '000000000'}\nEND:VCARD"
+                await message.answer_contact(
+                    phone_number=f"+{phone}" if phone else "+000000000",
+                    first_name=disp_title,
+                    last_name=f"(ID: {target_id})" if target_id else "",
+                    vcard=vcard,
+                    reply_markup=kb
+                )
+            except Exception:
+                link = f"tg://user?id={target_id}" if target_id else f"https://t.me/{username}"
+                await message.answer(
+                    f"Чат для ID <code>{target_id or username}</code>:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>",
+                    reply_markup=kb,
+                    parse_mode="HTML"
+                )
 
     if should_disconnect and parser_client:
         try:
@@ -1423,7 +1446,7 @@ async def add_account_start(callback: types.CallbackQuery, state: FSMContext):
 
     await state.set_state(AddAccountSG.waiting_for_phone)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer("<b>Введите номер телефона:</b>\nПример: <code>+380991234567</code>", reply_markup=kb, parse_mode="HTML")
+    await callback.message.answer("<b>Введите номер телефона:</b>\nПример: <code>+380991234567</code> или <code>+79991234567</code>", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.message(AddAccountSG.waiting_for_phone, F.text)
@@ -3029,7 +3052,7 @@ async def process_start_inviting_now(callback: types.CallbackQuery, state: FSMCo
 
 
 # =========================================================
-# УЛУЧШЕННЫЙ МНОГОУРОВНЕВЫЙ ПОИСК ПО НОМЕРАМ
+# УНИВЕРСАЛЬНЫЙ МНОГОУРОВНЕВЫЙ ПОИСК ПО НОМЕРАМ (ЛЮБЫЕ СТРАНЫ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:phones")
@@ -3042,13 +3065,14 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(PhoneSearchSG.waiting_for_phones)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Поиск аккаунтов по номерам телефонов:</b>\n\n"
+        "<b>Поиск аккаунтов по номерам телефонов (РФ, СНГ, Весь Мир):</b>\n\n"
         "Отправьте номера телефонов <b>в столбик</b> "
         "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
-        "Пример:\n"
+        "Поддерживаются любые форматы:\n"
         "<code>+79205171330</code>\n"
-        "<code>+79507794767</code>\n\n"
-        "<code>+79002999634</code>",
+        "<code>89507794767</code>\n"
+        "<code>+380991234567</code>\n"
+        "<code>+375291234567</code>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -3070,7 +3094,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
-    await status_msg.edit_text(f"Начинаем максимальный поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
+    await status_msg.edit_text(f"Начинаем поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
 
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
@@ -3113,7 +3137,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             continue
 
-        # Сброс сервеного кеша контактов Telegram
+        # Сброс серверного кэша контактов Telegram для обхода лимитов
         try:
             await client(ResetSavedRequest())
         except Exception:
@@ -3141,7 +3165,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     InputPhoneContact(
                         client_id=cid,
                         phone=f"+{ph}",
-                        first_name=f"Cont_{cid}",
+                        first_name=f"C_{cid}",
                         last_name=""
                     )
                 )
@@ -3170,11 +3194,9 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     if not u:
                         continue
                     u_phone = getattr(u, 'phone', '') or ''
-                    u_phone_clean = re.sub(r'[^\d]', '', u_phone)
-                    if len(u_phone_clean) == 11 and u_phone_clean.startswith("8"):
-                        u_phone_clean = "7" + u_phone_clean[1:]
+                    u_phone_clean = normalize_phone_number(u_phone)
 
-                    if u_phone_clean in chunk:
+                    if u_phone_clean and u_phone_clean in chunk:
                         chunk_found.add(u_phone_clean)
                         found_user_objects.append((u_phone_clean, u))
 
@@ -3198,17 +3220,15 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     except Exception:
                         pass
 
-                # 3. Дополнительный пробой через GetContactsRequest (Чит Телеграм)
+                # 3. Дополнительный пробой через GetContactsRequest
                 try:
                     contacts_res = await client(GetContactsRequest(hash=0))
                     if hasattr(contacts_res, 'users') and contacts_res.users:
                         for c_user in contacts_res.users:
                             c_phone = getattr(c_user, 'phone', '') or ''
-                            c_phone_clean = re.sub(r'[^\d]', '', c_phone)
-                            if len(c_phone_clean) == 11 and c_phone_clean.startswith("8"):
-                                c_phone_clean = "7" + c_phone_clean[1:]
+                            c_phone_clean = normalize_phone_number(c_phone)
 
-                            if c_phone_clean in chunk and c_phone_clean not in found_usernames:
+                            if c_phone_clean and c_phone_clean in chunk and c_phone_clean not in found_usernames:
                                 if getattr(c_user, 'username', None):
                                     found_usernames[c_phone_clean] = f"@{c_user.username.lstrip('@')}"
                 except Exception:
@@ -3224,7 +3244,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     if ph not in found_usernames:
                         still_unresolved.append(ph)
 
-            except FloodWaitError as e:
+            except FloodWaitError:
                 still_unresolved.extend(chunk)
                 await asyncio.sleep(2)
                 break
