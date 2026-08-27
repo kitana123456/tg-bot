@@ -143,13 +143,11 @@ def normalize_phone_number(raw_str: str) -> Optional[str]:
     digits = re.sub(r'[^\d]', '', raw_str)
     if not digits:
         return None
-    # Корректировка локальных форматов
     if len(digits) == 11 and digits.startswith("8"):
         digits = "7" + digits[1:]  # РФ / Казахстан
     elif len(digits) == 11 and digits.startswith("80"):
         digits = "375" + digits[2:] # Беларусь
     
-    # Международная валидация по длине
     if 7 <= len(digits) <= 15:
         return digits
     return None
@@ -1089,7 +1087,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (ГАРАНТИРОВАННОЕ ОТКРЫТИЕ ЧАТА)
+# ДИАЛОГ ПО ID (100% РАБОЧЕЕ НАИНАТИВНОЕ ОТКРЫТИЕ ЧАТА)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1103,8 +1101,9 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]])
     await callback.message.answer(
         "<b>Диалог по ID / Юзернейму:</b>\n\n"
-        "Отправьте ID пользователей или @username (можно по одному на строке).\n"
-        "<i>Бот автоматически отправит Карточку Контакта. Нажав на неё, вы СРАЗУ откроете диалог с пользователем по его ID!</i>",
+        "Отправьте ID пользователей, @username или номера телефонов (можно столбиком).\n"
+        "Пример: <code>6746943977</code>\n\n"
+        "<i>Бот сразу сгенерирует гиперссылки. При клике на синюю ссылку Telegram нативно откроет диалог с этим ID!</i>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1132,7 +1131,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         elif clean_target.startswith("+"):
             phone = re.sub(r'[^\d]', '', clean_target)
         elif clean_target.isdigit():
-            if len(clean_target) >= 11 and clean_target.startswith(("7", "3", "1", "8", "380", "375")):
+            if len(clean_target) >= 11 and clean_target.startswith(("7", "3", "1", "8", "380", "375", "998", "992", "996")):
                 phone = clean_target
             else:
                 target_id = clean_target
@@ -1142,54 +1141,64 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
             elif re.match(r'^\d+$', clean_target):
                 target_id = clean_target
 
-        resolved_user_obj = None
+        resolved_name = ""
 
+        # Пытаемся получить расширенную информацию через MTProto сессию, если она есть
         if parser_client and (target_id or username or phone):
             try:
                 entity_arg = int(target_id) if target_id else (username or f"+{phone}")
                 ent = await parser_client.get_entity(entity_arg)
                 if ent and isinstance(ent, User):
-                    resolved_user_obj = ent
                     target_id = str(ent.id)
                     if getattr(ent, 'username', None):
                         username = ent.username
+                    if getattr(ent, 'phone', None):
+                        phone = ent.phone
+                    fn = getattr(ent, 'first_name', '') or ''
+                    ln = getattr(ent, 'last_name', '') or ''
+                    resolved_name = f"{fn} {ln}".strip()
             except Exception:
-                pass
+                pass  # Если аккаунт не встречал данный ID раньше — игнорируем исключение, генерация ссылок всё равно сработает!
 
-        # Отправка карточки контакта (Telegram нативно открывает чат при клике)
-        if target_id or username or phone:
-            fname = resolved_user_obj.first_name if (resolved_user_obj and resolved_user_obj.first_name) else "User"
-            lname = resolved_user_obj.last_name if (resolved_user_obj and resolved_user_obj.last_name) else ""
-            disp_title = f"{fname} {lname}".strip() or f"User {target_id}"
+        kb_rows = []
 
-            kb_rows = []
-            if username:
-                link = f"https://t.me/{username}"
-                kb_rows.append([InlineKeyboardButton(text=f"Написать @{username}", url=link)])
-            elif target_id:
-                link = f"tg://user?id={target_id}"
-                kb_rows.append([InlineKeyboardButton(text=f"Открыть (ID: {target_id})", url=link)])
+        if username:
+            link = f"https://t.me/{username}"
+            disp_title = f"@{username}" + (f" ({resolved_name})" if resolved_name else "")
+            text_content = (
+                f"Чат для <b>{html.escape(disp_title)}</b>:\n\n"
+                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА, ЧТОБЫ ОТКРЫТИЕ ЧАТА ]</b></a>"
+            )
+            kb_rows.append([InlineKeyboardButton(text=f"Написать @{username}", url=link)])
 
-            kb_rows.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
-            kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+        elif phone:
+            link = f"https://t.me/+{phone}"
+            disp_title = f"+{phone}" + (f" ({resolved_name})" if resolved_name else "")
+            text_content = (
+                f"Чат для номера <b>{html.escape(disp_title)}</b>:\n\n"
+                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА, ЧТОБЫ ОТКРЫТИЕ ЧАТА ]</b></a>"
+            )
+            kb_rows.append([InlineKeyboardButton(text=f"Написать +{phone}", url=link)])
 
-            try:
-                # Отправляем карточку контакта
-                vcard = f"BEGIN:VCARD\nVERSION:3.0\nFN:{disp_title}\nTEL;TYPE=CELL:+{phone or '000000000'}\nEND:VCARD"
-                await message.answer_contact(
-                    phone_number=f"+{phone}" if phone else "+000000000",
-                    first_name=disp_title,
-                    last_name=f"(ID: {target_id})" if target_id else "",
-                    vcard=vcard,
-                    reply_markup=kb
-                )
-            except Exception:
-                link = f"tg://user?id={target_id}" if target_id else f"https://t.me/{username}"
-                await message.answer(
-                    f"Чат для ID <code>{target_id or username}</code>:\n <a href=\"{link}\"><b>[ НАЖМИТЕ ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>",
-                    reply_markup=kb,
-                    parse_mode="HTML"
-                )
+        elif target_id:
+            link1 = f"tg://user?id={target_id}"
+            link2 = f"tg://openmessage?user_id={target_id}"
+            disp_title = f"ID: {target_id}" + (f" ({resolved_name})" if resolved_name else "")
+            
+            text_content = (
+                f"Чат для <b>{html.escape(disp_title)}</b>:\n\n"
+                f"1️⃣ <a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>\n\n"
+                f"2️⃣ <a href=\"{link2}\"><b>[ 🔵 ЗАПАСНАЯ ССЫЛКА НА ЧАТ ]</b></a>\n\n"
+                f"<i>Нажмите на любую синюю ссылку выше — Telegram нативно откроет личный диалог!</i>"
+            )
+
+        else:
+            continue
+
+        kb_rows.append([InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")])
+        kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+        await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
     if should_disconnect and parser_client:
         try:
