@@ -765,7 +765,7 @@ async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, st
         text_lower = resp.text.lower()
 
         if any(p in text_lower for p in clean_phrases):
-            return 'clean', "🟢 <b>Ограничений нет! Аккаунт полностью свободен.</b>", None
+            return 'clean', "<b>Ограничений нет! Аккаунт полностью свободен.</b>", None
 
         if any(p in text_lower for p in completion_phrases):
             final_text = resp.text[:350] if resp.text else "Заявка передана поддержке."
@@ -1127,7 +1127,6 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
                 await client.disconnect()
                 continue
 
-            # 1. Сканируем контакты аккаунта
             if target_id:
                 try:
                     contacts_res = await client(GetContactsRequest(hash=0))
@@ -1139,7 +1138,6 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
                 except Exception:
                     pass
 
-            # 2. Получение сущности через get_entity
             entity_arg = target_id if target_id else (username or (f"+{phone}" if phone else None))
             if entity_arg:
                 try:
@@ -1150,7 +1148,6 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
                 except (ValueError, RPCError, Exception):
                     pass
 
-            # 3. Резервный запрос пользователя
             if target_id:
                 try:
                     res = await client(GetUsersRequest(id=[InputUser(user_id=target_id, access_hash=0)]))
@@ -1236,55 +1233,55 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
             link1 = f"tg://user?id={target_id}"
             link2 = f"tg://openmessage?user_id={target_id}"
             
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Написать сообщение через бот (по ID {target_id})", callback_data=f"send_direct_prep:{target_id}")])
+            kb_rows.append([InlineKeyboardButton(text=f"Написать сообщение через бот (по ID {target_id})", callback_data=f"send_direct_prep:{target_id}")])
+            kb_rows.append([InlineKeyboardButton(text="Открыть чат (tg://user)", url=link1)])
+            kb_rows.append([InlineKeyboardButton(text="Запасная ссылка (tg://openmessage)", url=link2)])
             
             phone_disp = f"+{phone}" if phone else "Скрыт настройками приватности"
             username_disp = f"@{username}" if username else "Отсутствует"
 
             text_content = (
-                f"👤 <b>Профиль найден в Telegram!</b>\n\n"
+                f"<b>Профиль найден в Telegram:</b>\n\n"
                 f"• <b>Имя:</b> {html.escape(full_name)}\n"
                 f"• <b>ID:</b> <code>{target_id}</code>\n"
                 f"• <b>Юзернейм:</b> {username_disp}\n"
                 f"• <b>Телефон:</b> <code>{phone_disp}</code>\n\n"
-                f"🔗 <b>Прямые ссылки для перехода в чат:</b>\n"
-                f"1️⃣ <a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>\n"
-                f"2️⃣ <a href=\"{link2}\"><b>[ 🔵 ЗАПАСНАЯ ССЫЛКА НА ЧАТ ]</b></a>"
+                f"Воспользуйтесь кнопками ниже для работы с профилем:"
             )
 
         elif target_id:
             link1 = f"tg://user?id={target_id}"
             link2 = f"tg://openmessage?user_id={target_id}"
 
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Попробовать написать по ID {target_id}", callback_data=f"send_direct_prep:{target_id}")])
+            kb_rows.append([InlineKeyboardButton(text=f"Попробовать написать по ID {target_id}", callback_data=f"send_direct_prep:{target_id}")])
+            kb_rows.append([InlineKeyboardButton(text="Открыть чат (tg://user)", url=link1)])
+            kb_rows.append([InlineKeyboardButton(text="Запасная ссылка (tg://openmessage)", url=link2)])
 
             text_content = (
-                f"⚠️ <b>Профиль по ID {target_id}</b>\n\n"
+                f"<b>Профиль по ID {target_id}:</b>\n\n"
                 f"• <b>Имя:</b> Неизвестно\n"
                 f"• <b>ID:</b> <code>{target_id}</code>\n"
                 f"• <b>Юзернейм:</b> Скрыт/Отсутствует\n"
                 f"• <b>Телефон:</b> Скрыт настройками приватности\n\n"
-                f"🔗 <b>Ссылки для перехода в чат:</b>\n"
-                f"1️⃣ <a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>\n"
-                f"2️⃣ <a href=\"{link2}\"><b>[ 🔵 ЗАПАСНАЯ ССЫЛКА НА ЧАТ ]</b></a>"
+                f"Воспользуйтесь кнопками ниже для открытия чата:"
             )
 
         elif username:
             link = f"https://t.me/{username}"
             text_content = (
-                f"👤 <b>Профиль:</b> @{username}\n\n"
-                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+                f"<b>Профиль:</b> @{username}\n\n"
+                f"Нажмите кнопку ниже для открытия чата:"
             )
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение (@{username})", callback_data=f"send_direct_prep:{username}")])
+            kb_rows.append([InlineKeyboardButton(text=f"Отправить сообщение (@{username})", callback_data=f"send_direct_prep:{username}")])
             kb_rows.append([InlineKeyboardButton(text=f"Открыть @{username}", url=link)])
 
         elif phone:
             link = f"https://t.me/+{phone}"
             text_content = (
-                f"👤 <b>Профиль по номеру:</b> +{phone}\n\n"
-                f"👉 <a href=\"{link}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>"
+                f"<b>Профиль по номеру:</b> +{phone}\n\n"
+                f"Нажмите кнопку ниже для открытия чата:"
             )
-            kb_rows.append([InlineKeyboardButton(text=f"💬 Отправить сообщение (+{phone})", callback_data=f"send_direct_prep:+{phone}")])
+            kb_rows.append([InlineKeyboardButton(text=f"Отправить сообщение (+{phone})", callback_data=f"send_direct_prep:+{phone}")])
             kb_rows.append([InlineKeyboardButton(text=f"Написать +{phone}", url=link)])
 
         kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
@@ -1387,13 +1384,20 @@ async def process_send_direct_message_execute(message: types.Message, state: FSM
                 await client.send_message(target_arg, text_to_send)
         except ValueError:
             link1 = f"tg://user?id={target_raw}"
+            link2 = f"tg://openmessage?user_id={target_raw}"
+            
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Открыть чат (tg://user)", url=link1)],
+                [InlineKeyboardButton(text="Запасная ссылка (tg://openmessage)", url=link2)],
+                [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+            ])
+            
             await status_msg.edit_text(
-                f"⚠️ <b>Не удалось отправить сообщение по ID через API</b>\n\n"
+                f"<b>Не удалось отправить сообщение по ID через API</b>\n\n"
                 f"Telegram требует первичного контакта через общую группу или чат для ID <code>{html.escape(target_raw)}</code>.\n\n"
-                f"👉 <b>Вы можете открыть диалог напрямую в Telegram:</b>\n"
-                f"<a href=\"{link1}\"><b>[ 🟢 НАЖМИТЕ СЮДА ДЛЯ ОТКРЫТИЯ ЧАТА ]</b></a>",
-                parse_mode="HTML",
-                disable_web_page_preview=True
+                f"Нажмите на кнопку ниже, чтобы открыть чат напрямую в Telegram:",
+                reply_markup=kb,
+                parse_mode="HTML"
             )
             return
 
@@ -1404,19 +1408,19 @@ async def process_send_direct_message_execute(message: types.Message, state: FSM
                 pass
 
         await status_msg.edit_text(
-            f"✅ <b>Сообщение отправлено пользователю <code>{html.escape(target_raw)}</code>!</b>\n"
+            f"<b>Сообщение отправлено пользователю <code>{html.escape(target_raw)}</code>!</b>\n"
             f"Отправлено через аккаунт: <code>{html.escape(acc_phone)}</code>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
 
     except UserPrivacyRestrictedError:
-        await status_msg.edit_text("❌ <b>Ошибка:</b> Пользователь ограничил получение сообщений настройками приватности.")
+        await status_msg.edit_text("<b>Ошибка:</b> Пользователь ограничил получение сообщений настройками приватности.")
     except PeerFloodError:
-        await status_msg.edit_text("❌ <b>Ошибка:</b> Аккаунт получил временный спам-блок.")
+        await status_msg.edit_text("<b>Ошибка:</b> Аккаунт получил временный спам-блок.")
         update_account_status_in_db(acc_id, "🟡")
     except Exception as e:
-        await status_msg.edit_text(f"❌ <b>Ошибка отправки:</b>\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        await status_msg.edit_text(f"<b>Ошибка отправки:</b>\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
         await client.disconnect()
         await state.clear()
