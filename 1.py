@@ -11,11 +11,11 @@ from typing import List, Optional, Dict, Union
 from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, Command, StateFilter
+from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BufferedInputFile, FSInputFile, InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.exceptions import TelegramBadRequest
 
 from telethon import TelegramClient
@@ -56,11 +56,12 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", 0))
 SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
+VK_TOKEN = os.getenv("VK_TOKEN", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
-    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в .env!")
+    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в Variables!")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -79,7 +80,7 @@ media_lock = asyncio.Lock()
 
 
 # =========================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ПРОКСИ И ТЕКСТА
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # =========================================================
 
 def apply_spintax(text: str) -> str:
@@ -107,14 +108,7 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
         return None
 
     proto, user, password, ip, port = match.groups()
-    return (
-        proto.lower(),
-        ip,
-        int(port),
-        True,
-        user or None,
-        password or None
-    )
+    return (proto.lower(), ip, int(port), True, user or None, password or None)
 
 
 def get_random_proxy() -> Optional[tuple]:
@@ -237,13 +231,7 @@ def format_datetime(dt_str: Optional[str]) -> str:
         return dt_str
 
 
-def format_account_display_name(
-        phone: str,
-        first_name: Optional[str] = None,
-        last_name: Optional[str] = None,
-        username: Optional[str] = None,
-        emoji: Optional[str] = None
-) -> str:
+def format_account_display_name(phone: str, first_name: Optional[str] = None, last_name: Optional[str] = None, username: Optional[str] = None, emoji: Optional[str] = None) -> str:
     name_parts = [p for p in [first_name, last_name] if p]
     full_name = " ".join(name_parts).strip()
 
@@ -534,6 +522,129 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
+# =========================================================
+
+async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
+    clean = target_raw.strip().rstrip('/')
+    if "vk.com/" in clean:
+        clean = clean.split("vk.com/")[-1].split("?")[0].split("#")[0]
+    
+    async with aiohttp.ClientSession() as session:
+        params_user = {
+            'user_ids': clean,
+            'fields': 'last_name',
+            'access_token': vk_token,
+            'v': '5.131'
+        }
+        async with session.get('https://api.vk.com/method/users.get', params=params_user) as resp:
+            data = await resp.json()
+            if 'error' in data:
+                err_msg = data['error'].get('error_msg', 'Неизвестная ошибка VK API')
+                return False, f"Ошибка VK API: {err_msg}"
+            if not data.get('response'):
+                return False, "Пользователь VK не найден."
+            
+            target_user = data['response'][0]
+            target_id = target_user['id']
+            target_last_name = target_user.get('last_name', '').strip().lower()
+
+        params_friends = {
+            'user_id': target_id,
+            'fields': 'last_seen,can_write_private_message,counters,domain,last_name,first_name',
+            'access_token': vk_token,
+            'v': '5.131'
+        }
+        async with session.get('https://api.vk.com/method/friends.get', params=params_friends) as resp:
+            data = await resp.json()
+            if 'error' in data:
+                err_msg = data['error'].get('error_msg', 'Неизвестная ошибка VK API')
+                return False, f"Ошибка VK API: {err_msg}"
+            
+            friends_data = data.get('response', {}).get('items', [])
+            if not friends_data:
+                return False, "Друзья не найдены или профиль скрыт настройками приватности."
+
+    now_ts = datetime.now().timestamp()
+    
+    recent_online = []
+    open_pms = []
+    closed_pms = []
+    same_surname = []
+
+    for f in friends_data:
+        f_id = f.get('id')
+        first_name = f.get('first_name', '')
+        last_name = f.get('last_name', '')
+        domain = f.get('domain') or f"id{f_id}"
+        url = f"https://vk.com/{domain}"
+        
+        pms_open = f.get('can_write_private_message', 0) == 1
+        
+        counters = f.get('counters', {})
+        friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
+
+        last_seen_obj = f.get('last_seen', {})
+        last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
+        is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
+
+        item = {
+            'url': url,
+            'name': f"{first_name} {last_name}".strip(),
+            'friends_cnt': friends_cnt
+        }
+
+        if is_recent_online:
+            recent_online.append(item)
+        
+        if pms_open:
+            open_pms.append(item)
+        else:
+            closed_pms.append(item)
+
+        if target_last_name and last_name.strip().lower() == target_last_name:
+            same_surname.append(item)
+
+    # Сортировка каждого списка по возрастанию количества друзей
+    recent_online.sort(key=lambda x: x['friends_cnt'])
+    open_pms.sort(key=lambda x: x['friends_cnt'])
+    closed_pms.sort(key=lambda x: x['friends_cnt'])
+    same_surname.sort(key=lambda x: x['friends_cnt'])
+
+    lines = []
+    
+    lines.append("=== В СЕТИ ПОСЛЕДНИЕ 15 МИНУТ ===")
+    if recent_online:
+        for x in recent_online:
+            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\n=== С ОТКРЫТЫМ ЛС ===")
+    if open_pms:
+        for x in open_pms:
+            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\n=== С ЗАКРЫТЫМ ЛС ===")
+    if closed_pms:
+        for x in closed_pms:
+            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\n=== ОДНОФАМИЛЬЦЫ ===")
+    if same_surname:
+        for x in same_surname:
+            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
+    else:
+        lines.append("Нет пользователей")
+
+    return True, "\n".join(lines)
+
+
+# =========================================================
 # FSM
 # =========================================================
 
@@ -571,8 +682,16 @@ class MassEditSG(StatesGroup):
     waiting_for_2fa = State()
 
 
+class DirectDialogueSG(StatesGroup):
+    waiting_for_target = State()
+
+
 class CommentsCollectSG(StatesGroup):
     waiting_for_link = State()
+
+
+class VKFriendsSG(StatesGroup):
+    waiting_for_vk_target = State()
 
 
 # =========================================================
@@ -902,16 +1021,19 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Поиск по номерам", callback_data="menu:phones")
         ],
         [
-            InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing"),
+            InlineKeyboardButton(text="Собрать друзей VK", callback_data="menu:vk_friends"),
             InlineKeyboardButton(text="Инвайтинг в Канал/Группу", callback_data="menu:inviting")
         ],
         [
-            InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts"),
+            InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing"),
             InlineKeyboardButton(text="Управление профилями", callback_data="menu:profiles")
         ],
         [
-            InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker"),
+            InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts"),
             InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
+        ],
+        [
+            InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker")
         ]
     ]
     if user_id == ADMIN_ID:
@@ -1075,6 +1197,54 @@ async def process_adm_grant(callback: types.CallbackQuery):
     set_user_access_status(target_user_id, "approved")
     await callback.answer("Разрешен", show_alert=True)
     await process_adm_user_manage(callback)
+
+
+# =========================================================
+# ВКОНТАКТЕ ХЕНДЛЕРЫ
+# =========================================================
+
+@dp.callback_query(F.data == "menu:vk_friends")
+async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+
+    if not VK_TOKEN:
+        await callback.message.answer(
+            "VK_TOKEN не указан в файле .env или в настройках Variables на Railway.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+        )
+        return
+
+    await state.set_state(VKFriendsSG.waiting_for_vk_target)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Собрать друзей ВКонтакте:</b>\n\n"
+        "Отправьте ссылку на аккаунт VK, юзернейм или ID:\n"
+        "Примеры: <code>https://vk.com/durov</code> или <code>id1</code> или <code>durov</code>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(VKFriendsSG.waiting_for_vk_target, F.text)
+async def process_vk_target(message: types.Message, state: FSMContext):
+    target = message.text.strip()
+    status_msg = await message.answer("Запрос данных из ВКонтакте...")
+    await state.clear()
+
+    ok, result = await fetch_vk_friends(VK_TOKEN, target)
+    if not ok:
+        await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
+        return
+
+    doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_friends_{message.from_user.id}.txt")
+    await message.answer_document(doc, caption="Список друзей ВКонтакте собран и отсортирован.")
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 # =========================================================
