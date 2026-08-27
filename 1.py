@@ -1170,7 +1170,7 @@ async def resolve_entity_robust(owner_id: int, target_raw: str):
 
 
 # =========================================================
-# ДИАЛОГ ПО ID (ПРЯМОЕ ОТКРЫТИЕ ЧАТА С ЛИЧНОГО АККАУНТА)
+# ДИАЛОГ ПО ID (МИНИМАЛИСТИЧНЫЙ ФОРМАТ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:dialogue_by_id")
@@ -1185,8 +1185,7 @@ async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FS
     await callback.message.answer(
         "<b>Диалог по ID / Юзернейму / Номеру:</b>\n\n"
         "Отправьте ID пользователей, @username или номера телефонов (можно столбиком).\n"
-        "Пример: <code>6746943977</code>\n\n"
-        "<i>Бот найдет данные профиля и предоставит ссылки для открытия чата с вашего личного аккаунта.</i>",
+        "Пример: <code>6746943977</code>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1216,7 +1215,7 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
             phone = getattr(user_ent, 'phone', None)
             fn = user_ent.first_name or ""
             ln = user_ent.last_name or ""
-            full_name = f"{fn} {ln}".strip() or "Пользователь без имени"
+            full_name = f"{fn} {ln}".strip() or "Неизвестно"
         else:
             if clean_target.isdigit():
                 target_id = clean_target
@@ -1231,52 +1230,38 @@ async def process_dialogue_target_input(message: types.Message, state: FSMContex
         kb_rows = []
 
         if username:
-            kb_rows.append([InlineKeyboardButton(text=f"Открыть профиль @{username}", url=f"https://t.me/{username}")])
+            kb_rows.append([InlineKeyboardButton(text=f"Открыть @{username}", url=f"https://t.me/{username}")])
         if phone:
-            kb_rows.append([InlineKeyboardButton(text=f"Открыть по номеру +{phone}", url=f"https://t.me/+{phone}")])
+            kb_rows.append([InlineKeyboardButton(text=f"Открыть +{phone}", url=f"https://t.me/+{phone}")])
 
         kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
         kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
-        phone_disp = f"+{phone}" if phone else "Скрыт настройками приватности"
+        phone_disp = f"+{phone}" if phone else "Скрыт"
         username_disp = f"@{username}" if username else "Отсутствует"
         name_disp = html.escape(full_name) if full_name else "Неизвестно"
 
         if target_id:
-            link1 = f"tg://user?id={target_id}"
-            link2 = f"tg://openmessage?user_id={target_id}"
-
+            link = f"tg://user?id={target_id}"
             text_content = (
-                f"<b>Информация о пользователе:</b>\n\n"
-                f"• <b>Имя:</b> {name_disp}\n"
-                f"• <b>ID:</b> <code>{target_id}</code>\n"
-                f"• <b>Юзернейм:</b> {username_disp}\n"
-                f"• <b>Телефон:</b> <code>{phone_disp}</code>\n\n"
-                f"<b>Для перехода в личный диалог с вашего аккаунта нажмите на ссылку:</b>\n"
-                f"1. <a href=\"{link1}\">Открыть чат с вашего аккаунта</a>\n"
-                f"2. <a href=\"{link2}\">Запасная ссылка на чат</a>\n\n"
-                f"<i>При нажатии на синюю ссылку выше Telegram с вашего личного аккаунта откроет чат с этим ID.</i>"
+                f"<b>ID:</b> <code>{target_id}</code>\n"
+                f"<b>Имя:</b> {name_disp}\n"
+                f"<b>Юзернейм:</b> {username_disp}\n"
+                f"<b>Телефон:</b> <code>{phone_disp}</code>\n\n"
+                f"<a href=\"{link}\">Открыть чат</a>"
             )
         elif username:
-            text_content = (
-                f"<b>Профиль:</b> @{username}\n\n"
-                f"Нажмите кнопку ниже, чтобы написать пользователю с вашего аккаунта:"
-            )
+            text_content = f"<b>Юзернейм:</b> @{username}"
         elif phone:
-            text_content = (
-                f"<b>Профиль по номеру:</b> +{phone}\n\n"
-                f"Нажмите кнопку ниже, чтобы написать пользователю с вашего аккаунта:"
-            )
+            text_content = f"<b>Телефон:</b> +{phone}"
 
         try:
             await message.answer(text_content, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
         except TelegramBadRequest:
             fallback_text = (
-                f"<b>Информация о пользователе:</b>\n\n"
-                f"• <b>ID:</b> <code>{target_id}</code>\n"
-                f"• <b>Юзернейм:</b> {username_disp}\n"
-                f"• <b>Телефон:</b> <code>{phone_disp}</code>\n\n"
-                f"Telegram скрывает профиль для ID <code>{target_id}</code>."
+                f"<b>ID:</b> <code>{target_id}</code>\n"
+                f"<b>Юзернейм:</b> {username_disp}\n"
+                f"<b>Телефон:</b> <code>{phone_disp}</code>"
             )
             await message.answer(fallback_text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
