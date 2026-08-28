@@ -522,35 +522,44 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (УЛЬТРА-НАДЕЖНЫЙ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (ПОДДЕРЖКА ВСЕХ ССЫЛОК)
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
     s = target_raw.strip()
 
-    # 1. Если есть параметры в query string (?id=123 или ?sel=123)
-    q_match = re.search(r'[?&](?:id|uid|sel)=([0-9]+)', s, re.IGNORECASE)
+    # 1. Извлечение ID из GET-параметров (?id=123, ?sel=123, &uid=123, ?peer=123)
+    q_match = re.search(r'[?&](?:id|uid|sel|peer)=([0-9]+)', s, re.IGNORECASE)
     if q_match:
         uid = q_match.group(1)
         return [uid, f"id{uid}"]
 
-    # 2. Очищаем доменные имена
-    s = re.sub(r'^https?://(?:[a-zA-Z0-9-]+\.)?(?:vk\.com|vk\.ru)/', '', s, flags=re.IGNORECASE)
+    # 2. Извлечение ID из медиа-ссылок (wall123_456, photo123_456, video123_456 и т.д.)
+    m_match = re.search(r'(?:wall|photo|video|audio|album|story|clip)([0-9]+)_[0-9]+', s, re.IGNORECASE)
+    if m_match:
+        uid = m_match.group(1)
+        return [uid, f"id{uid}"]
+
+    # 3. Очистка схемы (http, https, vk) и любых доменов VK (vk.com, m.vk.com, vk.ru, vk.me, vkontakte.ru)
+    s = re.sub(r'^(?:[a-zA-Z0-9]+://)?(?:[a-zA-Z0-9-]+\.)*(?:vk\.com|vk\.ru|vk\.me|vkontakte\.ru)/', '', s, flags=re.IGNORECASE)
     s = s.lstrip('@').strip('/')
     s = s.split('?')[0].split('#')[0].strip()
 
-    # 3. Если ссылка вида write12345, id12345
-    p_match = re.match(r'^(?:id|write|sel)([0-9]+)$', s, re.IGNORECASE)
+    # 4. Проверка системных префиксов (id123, write123, sel123, fan123, gifts123 и т.д.)
+    p_match = re.match(r'^(?:id|write|sel|fan|gifts|friends|wall|audios|videos|albums|tag|app|user)([0-9]+)$', s, re.IGNORECASE)
     if p_match:
         uid = p_match.group(1)
         return [uid, f"id{uid}"]
 
-    # 4. Если введены только цифры
+    # 5. Если остались только цифры
     if s.isdigit():
         return [s, f"id{s}"]
 
-    # 5. Кастомный юзернейм (например, durov)
-    return [s]
+    # 6. Произвольный юзернейм / screen_name (например, durov или pavel.durov)
+    if s:
+        return [s]
+
+    return []
 
 
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
@@ -566,7 +575,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         target_user = None
         last_api_error = None
 
-        # Шаг 1: Пробуем найти профиль по всем сгенерированным кандидатам
+        # Шаг 1: Пробуем найти профиль через users.get по всем сгенерированным кандидатам
         for cand in candidates:
             params = {
                 'user_ids': cand,
@@ -574,21 +583,24 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                 'access_token': token,
                 'v': '5.131'
             }
-            async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-                data = await resp.json()
-                if 'error' in data:
-                    err = data['error']
-                    code = err.get('error_code')
-                    msg = err.get('error_msg')
-                    last_api_error = f"VK API Error ({code}): {msg}"
-                    continue
+            try:
+                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                    data = await resp.json()
+                    if 'error' in data:
+                        err = data['error']
+                        code = err.get('error_code')
+                        msg = err.get('error_msg')
+                        last_api_error = f"VK API Error ({code}): {msg}"
+                        continue
 
-                res_list = data.get('response', [])
-                if res_list and isinstance(res_list, list) and len(res_list) > 0:
-                    target_user = res_list[0]
-                    break
+                    res_list = data.get('response', [])
+                    if res_list and isinstance(res_list, list) and len(res_list) > 0:
+                        target_user = res_list[0]
+                        break
+            except Exception as e:
+                last_api_error = f"Ошибка сети при запросе к VK API: {e}"
 
-        # Шаг 2: Если не нашли напрямую, пробуем через resolveScreenName
+        # Шаг 2: Если не нашли напрямую через users.get, распознаем через utils.resolveScreenName
         if not target_user:
             for cand in candidates:
                 params_res = {
@@ -596,29 +608,43 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                     'access_token': token,
                     'v': '5.131'
                 }
-                async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_res) as resp:
-                    data = await resp.json()
-                    if 'response' in data and isinstance(data['response'], dict):
-                        obj = data['response']
-                        if obj.get('type') == 'user':
-                            obj_id = str(obj.get('object_id'))
-                            params_u = {
-                                'user_ids': obj_id,
-                                'fields': 'last_name,first_name,deactivated',
-                                'access_token': token,
-                                'v': '5.131'
-                            }
-                            async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
-                                data_u = await resp_u.json()
-                                res_list = data_u.get('response', [])
-                                if res_list:
-                                    target_user = res_list[0]
-                                    break
+                try:
+                    async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_res) as resp:
+                        data = await resp.json()
+                        if 'error' in data:
+                            err = data['error']
+                            code = err.get('error_code')
+                            msg = err.get('error_msg')
+                            last_api_error = f"VK API Error ({code}): {msg}"
+                            continue
+
+                        if 'response' in data and isinstance(data['response'], dict):
+                            obj = data['response']
+                            obj_type = obj.get('type')
+
+                            if obj_type == 'user':
+                                obj_id = str(obj.get('object_id'))
+                                params_u = {
+                                    'user_ids': obj_id,
+                                    'fields': 'last_name,first_name,deactivated',
+                                    'access_token': token,
+                                    'v': '5.131'
+                                }
+                                async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
+                                    data_u = await resp_u.json()
+                                    res_list = data_u.get('response', [])
+                                    if res_list and isinstance(res_list, list) and len(res_list) > 0:
+                                        target_user = res_list[0]
+                                        break
+                            elif obj_type in ['group', 'page', 'event']:
+                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на личный профиль пользователя."
+                except Exception as e:
+                    last_api_error = f"Ошибка сети при запросе к VK API: {e}"
 
         if not target_user:
             if last_api_error:
                 return False, f"Ошибка от VK API: {last_api_error}. Проверьте правильность токена VK_TOKEN."
-            return False, f"Пользователь VK '{target_raw}' не найден. Проверьте правильность ссылки или ID."
+            return False, f"Пользователь VK по запросу '{target_raw}' не найден. Проверьте ссылку или ID."
 
         if 'deactivated' in target_user:
             return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален."
@@ -1301,8 +1327,12 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
         "<b>Собрать друзей ВКонтакте:</b>\n\n"
-        "Отправьте ссылку на аккаунт VK, юзернейм или ID:\n"
-        "Примеры: <code>https://vk.com/durov</code> или <code>id260782122</code> или <code>260782122</code>",
+        "Отправьте ссылку на аккаунт VK, запись, диалог или ID:\n"
+        "Примеры:\n"
+        "• <code>https://vk.com/id260782122</code>\n"
+        "• <code>https://vk.com/durov</code>\n"
+        "• <code>id260782122</code> или <code>260782122</code>\n"
+        "• <code>https://vk.com/wall260782122_1054</code>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -2995,6 +3025,22 @@ async def process_inviting_users_input(message: types.Message, state: FSMContext
         f"Участников для инвайта: <b>{len(cleaned_users)}</b>\n"
         f"Использовать аккаунтов: <b>Все доступные валидные</b>",
         reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(InvitingSG.confirm, F.data == "start_inviting_now")
+async def process_start_inviting(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    target_chat = data.get("target_chat")
+    cleaned_users = data.get("cleaned_users", [])
+
+    asyncio.create_task(run_background_inviting(callback.from_user.id, target_chat, cleaned_users))
+
+    await state.clear()
+    await callback.message.edit_text(
+        "<b>Инвайтинг запущен в фоновом режиме!</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
         parse_mode="HTML"
     )
 
