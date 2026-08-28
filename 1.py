@@ -26,7 +26,8 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.functions.contacts import (
     ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, 
-    AddContactRequest, ResolveUsernameRequest, ResetSavedRequest
+    AddContactRequest, ResolveUsernameRequest, ResetSavedRequest,
+    SearchRequest as SearchContactsRequest
 )
 from telethon.tl.functions.users import GetUsersRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
@@ -218,6 +219,17 @@ def init_db():
                 auto_rotate INTEGER DEFAULT 0
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS indexed_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                username TEXT,
+                chat_title TEXT,
+                msg_link TEXT NOT NULL,
+                msg_text TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         
         cursor.execute("PRAGMA table_info(user_accounts)")
         acc_cols = [c[1] for c in cursor.fetchall()]
@@ -225,6 +237,40 @@ def init_db():
             cursor.execute("ALTER TABLE user_accounts ADD COLUMN status_emoji TEXT DEFAULT '[OK]'")
 
         conn.commit()
+
+
+def save_indexed_message(user_id: int, username: str, chat_title: str, msg_link: str, msg_text: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO indexed_messages (user_id, username, chat_title, msg_link, msg_text)
+            VALUES (?, ?, ?, ?, ?)
+        """, (user_id, username.lower() if username else "", chat_title, msg_link, msg_text))
+        conn.commit()
+
+
+def search_user_messages_in_db(target_user_id: int, target_username: str) -> list:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        clean_un = target_username.lstrip("@").lower() if target_username else ""
+        cursor.execute("""
+            SELECT chat_title, msg_link, created_at, msg_text
+            FROM indexed_messages
+            WHERE user_id = ? OR (username = ? AND username != '')
+            ORDER BY id DESC
+            LIMIT 300
+        """, (target_user_id, clean_un))
+        rows = cursor.fetchall()
+        
+        results = []
+        for row in rows:
+            results.append({
+                'chat_title': row[0],
+                'msg_link': row[1],
+                'date': row[2],
+                'text': row[3]
+            })
+        return results
 
 
 def format_datetime(dt_str: Optional[str]) -> str:
@@ -927,7 +973,7 @@ class VKFriendsSG(StatesGroup):
     waiting_for_vk_target = State()
 
 
-class AutoUserSearchSG(StatesGroup):
+class FunStatSearchSG(StatesGroup):
     waiting_for_target_user = State()
 
 
@@ -1262,7 +1308,7 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Инвайтинг в Канал/Группу", callback_data="menu:inviting")
         ],
         [
-            InlineKeyboardButton(text="Найти сообщения юзера (Auto)", callback_data="menu:search_user_history"),
+            InlineKeyboardButton(text="Найти сообщения юзера (FunStat)", callback_data="menu:search_user_history"),
             InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing")
         ],
         [
@@ -1499,12 +1545,63 @@ async def process_vk_target(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# АВТО-ПОИСК СООБЩЕНИЙ ПОЛЬЗОВАТЕЛЯ (БЕЗ TXT И БЕЗ ЭМОДЗИ)
+# FUNSTAT МОДУЛЬ ПОИСКА И ДОСЬЕ (БЕЗ TXT И БЕЗ ЭМОДЗИ)
 # =========================================================
+
+def estimate_account_creation_date(user_id: int) -> str:
+    if user_id < 100000000:
+        return "2013 - 2015 г."
+    elif user_id < 300000000:
+        return "2015 - 2016 г."
+    elif user_id < 600000000:
+        return "2017 - 2018 г."
+    elif user_id < 1000000000:
+        return "2019 - 2020 г."
+    elif user_id < 1500000000:
+        return "2020 - 2021 г."
+    elif user_id < 2000000000:
+        return "2021 - 2022 г."
+    elif user_id < 5000000000:
+        return "2022 - 2024 г."
+    else:
+        return "2024 - 2026 г."
+
+
+def render_funstat_profile_card(data: dict) -> tuple[str, InlineKeyboardMarkup]:
+    target_name = data.get('target_name', 'Неизвестно')
+    target_id = data.get('target_id', 0)
+    target_username = data.get('target_username', 'Нет')
+    results = data.get('search_results', [])
+    chats_stats = data.get('chats_stats', {})
+    reg_date = estimate_account_creation_date(target_id) if target_id > 0 else "Неизвестно"
+
+    text_lines = [
+        "<b>Досье пользователя (FunStat):</b>\n",
+        f"Имя: <b>{html.escape(target_name)}</b>",
+        f"ID: <code>{target_id}</code>",
+        f"Юзернейм: {target_username}",
+        f"Регистрация аккаунта: <b>{reg_date}</b>\n",
+        "----------------------------------------",
+        "<b>Статистика активности:</b>",
+        f"Найдено сообщений: <b>{len(results)}</b>",
+        f"Чатов с активностью: <b>{len(chats_stats)}</b>",
+        "----------------------------------------",
+        "Выберите действие в меню ниже:"
+    ]
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Сообщения", callback_data="fs_view_msgs:0")],
+        [InlineKeyboardButton(text="Список чатов", callback_data="fs_view_chats")],
+        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+    ])
+
+    return "\n".join(text_lines), kb
+
 
 PAGE_SIZE = 3
 
-def render_auto_search_page(results: list, page: int, target_name: str, target_id: int, target_username: str) -> tuple[str, InlineKeyboardMarkup]:
+def render_funstat_messages_page(data: dict, page: int) -> tuple[str, InlineKeyboardMarkup]:
+    results = data.get('search_results', [])
     total_items = len(results)
     total_pages = (total_items + PAGE_SIZE - 1) // PAGE_SIZE
     if total_pages == 0:
@@ -1515,10 +1612,8 @@ def render_auto_search_page(results: list, page: int, target_name: str, target_i
     page_items = results[start_idx:end_idx]
 
     text_lines = [
-        "<b>Результаты авто-поиска сообщений:</b>",
-        f"Пользователь: <b>{html.escape(target_name)}</b>",
-        f"ID: <code>{target_id}</code> | Юзернейм: {target_username}",
-        f"Всего найдено сообщений: <b>{total_items}</b> | Страница: <b>{page + 1} из {total_pages}</b>\n",
+        f"<b>Сообщения пользователя {html.escape(data.get('target_name', ''))}:</b>",
+        f"Всего найдено: <b>{total_items}</b> | Страница: <b>{page + 1} из {total_pages}</b>\n",
         "----------------------------------------"
     ]
 
@@ -1529,143 +1624,176 @@ def render_auto_search_page(results: list, page: int, target_name: str, target_i
         text_lines.append(f"Ссылка: <a href='{item['msg_link']}'>Перейти к сообщению</a>")
         text_lines.append("----------------------------------------")
 
-    body_text = "\n".join(text_lines)
-
     prev_page = page - 1 if page > 0 else total_pages - 1
     next_page = page + 1 if page < total_pages - 1 else 0
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="< Назад", callback_data=f"auto_usr_page:{prev_page}"),
+            InlineKeyboardButton(text="< Назад", callback_data=f"fs_view_msgs:{prev_page}"),
             InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="usr_nop"),
-            InlineKeyboardButton(text="Вперед >", callback_data=f"auto_usr_page:{next_page}")
+            InlineKeyboardButton(text="Вперед >", callback_data=f"fs_view_msgs:{next_page}")
         ],
+        [InlineKeyboardButton(text="К досье", callback_data="fs_view_profile")],
         [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
     ])
 
-    return body_text, kb
+    return "\n".join(text_lines), kb
+
+
+def render_funstat_chats_summary(data: dict) -> tuple[str, InlineKeyboardMarkup]:
+    chats_stats = data.get('chats_stats', {})
+    target_name = data.get('target_name', '')
+
+    text_lines = [
+        f"<b>Активность по чатам пользователя {html.escape(target_name)}:</b>\n",
+        "----------------------------------------"
+    ]
+
+    top_chats = sorted(chats_stats.items(), key=lambda x: x[1], reverse=True)
+    for chat_name, count in top_chats:
+        text_lines.append(f"• {html.escape(chat_name)}: <b>{count}</b> сообщ.")
+
+    text_lines.append("----------------------------------------")
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="К сообщениям", callback_data="fs_view_msgs:0")],
+        [InlineKeyboardButton(text="К досье", callback_data="fs_view_profile")],
+        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+    ])
+
+    return "\n".join(text_lines), kb
 
 
 @dp.callback_query(F.data == "menu:search_user_history")
-async def ask_target_user_for_auto_search(callback: types.CallbackQuery, state: FSMContext):
+async def ask_target_user_for_funstat(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
     if not await check_access(callback):
         return
 
-    await state.set_state(AutoUserSearchSG.waiting_for_target_user)
+    await state.set_state(FunStatSearchSG.waiting_for_target_user)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Автоматический поиск сообщений пользователя:</b>\n\n"
+        "<b>Поиск пользователя (FunStat):</b>\n\n"
         "Введите @username или ID пользователя:\n"
-        "Пример: <code>@durov</code> или <code>123456789</code>\n\n"
-        "<i>Бот автоматически найдет чаты пользователя через глобальный поиск Telegram и списки общих чатов.</i>",
+        "Пример: <code>@durov</code> или <code>4783543</code>",
         reply_markup=kb,
         parse_mode="HTML"
     )
 
 
-@dp.message(AutoUserSearchSG.waiting_for_target_user, F.text)
-async def process_auto_user_search(message: types.Message, state: FSMContext):
+@dp.message(FunStatSearchSG.waiting_for_target_user, F.text)
+async def process_funstat_search(message: types.Message, state: FSMContext):
     target_raw = message.text.strip()
-    status_msg = await message.answer("Автоматический поиск чатов и сообщений...")
+    status_msg = await message.answer("Сбор информации и сканирование чатов...")
 
     client, should_disconnect = await get_parser_client(message.from_user.id)
     if not client:
-        await status_msg.edit_text("Ошибка: Нет подключенных аккаунтов для поиска.")
+        await status_msg.edit_text("Ошибка: Нет подключенных аккаунтов.")
         await state.clear()
         return
 
     try:
         clean_target = target_raw.lstrip("@")
-        if clean_target.isdigit():
-            target_user = await client.get_entity(PeerUser(int(clean_target)))
-        else:
-            target_user = await client.get_entity(clean_target)
-
-        target_id = target_user.id
-        target_name = f"{getattr(target_user, 'first_name', '') or ''} {getattr(target_user, 'last_name', '') or ''}".strip() or "Пользователь"
-        target_username = f"@{target_user.username}" if getattr(target_user, 'username', None) else "Нет"
-
-        found_chats = set()
+        target_user = None
 
         try:
-            res_common = await client(GetCommonChatsRequest(user_id=target_user, max_id=0, limit=100))
-            if hasattr(res_common, 'chats'):
-                for c in res_common.chats:
-                    found_chats.add(c)
+            if clean_target.isdigit():
+                target_user = await client.get_entity(PeerUser(int(clean_target)))
+            else:
+                target_user = await client.get_entity(clean_target)
         except Exception:
             pass
 
-        if getattr(target_user, 'username', None):
+        target_id = target_user.id if target_user else (int(clean_target) if clean_target.isdigit() else 0)
+        target_name = f"{getattr(target_user, 'first_name', '') or ''} {getattr(target_user, 'last_name', '') or ''}".strip() if target_user else target_raw
+        target_username = f"@{target_user.username}" if (target_user and getattr(target_user, 'username', None)) else target_raw
+
+        found_messages = search_user_messages_in_db(target_id, target_username)
+        chats_stats = {}
+        for m in found_messages:
+            chats_stats[m['chat_title']] = chats_stats.get(m['chat_title'], 0) + 1
+
+        found_chats = set()
+
+        if target_user:
             try:
-                res_global = await client(SearchGlobalRequest(
-                    q=target_user.username,
-                    filter=InputPeerEmpty(),
-                    min_date=0,
-                    max_date=0,
-                    offset_rate=0,
-                    offset_peer=InputPeerEmpty(),
-                    offset_id=0,
-                    limit=50
-                ))
-                if hasattr(res_global, 'chats'):
-                    for c in res_global.chats:
+                res_common = await client(GetCommonChatsRequest(user_id=target_user, max_id=0, limit=100))
+                if hasattr(res_common, 'chats'):
+                    for c in res_common.chats:
                         found_chats.add(c)
             except Exception:
                 pass
 
+        search_keywords = ["чат", "обсуждение", "chat", "group", "forum", "talk"]
+        for kw in search_keywords:
+            try:
+                res_search = await client(SearchContactsRequest(q=kw, limit=20))
+                if hasattr(res_search, 'chats'):
+                    for c in res_search.chats:
+                        if getattr(c, 'broadcast', False) is False:
+                            found_chats.add(c)
+            except Exception:
+                pass
+
         try:
-            dialogs = await client.get_dialogs(limit=100)
+            dialogs = await client.get_dialogs(limit=50)
             for d in dialogs:
-                if d.is_group or d.is_channel:
+                if (d.is_group or d.is_channel) and getattr(d.entity, 'broadcast', False) is False:
                     found_chats.add(d.entity)
         except Exception:
             pass
 
-        found_messages = []
+        if target_user:
+            for chat_entity in found_chats:
+                try:
+                    chat_title = getattr(chat_entity, 'title', 'Чат')
+                    chat_un = getattr(chat_entity, 'username', None)
 
-        for chat_entity in found_chats:
-            try:
-                chat_title = getattr(chat_entity, 'title', 'Чат')
-                chat_username = getattr(chat_entity, 'username', None)
+                    async for msg in client.iter_messages(chat_entity, from_user=target_user, limit=30):
+                        if not msg or not msg.text:
+                            continue
 
-                async for msg in client.iter_messages(chat_entity, from_user=target_user, limit=50):
-                    if not msg or not msg.text:
-                        continue
+                        if chat_un:
+                            msg_link = f"https://t.me/{chat_un}/{msg.id}"
+                        else:
+                            clean_cid = str(chat_entity.id).replace("-100", "")
+                            msg_link = f"https://t.me/c/{clean_cid}/{msg.id}"
 
-                    if chat_username:
-                        msg_link = f"https://t.me/{chat_username}/{msg.id}"
-                    else:
-                        clean_cid = str(chat_entity.id).replace("-100", "")
-                        msg_link = f"https://t.me/c/{clean_cid}/{msg.id}"
+                        dt_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else "Неизвестно"
+                        
+                        item = {
+                            'chat_title': chat_title,
+                            'msg_link': msg_link,
+                            'date': dt_str,
+                            'text': msg.text.replace("\n", " ")
+                        }
 
-                    dt_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else "Неизвестно"
+                        if item not in found_messages:
+                            found_messages.append(item)
+                            chats_stats[chat_title] = chats_stats.get(chat_title, 0) + 1
+                            save_indexed_message(target_id, target_username, chat_title, msg_link, msg.text)
+                except Exception:
+                    continue
 
-                    found_messages.append({
-                        'chat_title': chat_title,
-                        'msg_link': msg_link,
-                        'date': dt_str,
-                        'text': msg.text.replace("\n", " ")
-                    })
-            except Exception:
-                continue
-
-        if not found_messages:
-            await status_msg.edit_text(f"Сообщений пользователя {html.escape(target_name)} в найденных чатах не обнаружено.")
+        if not found_messages and target_id == 0:
+            await status_msg.edit_text("Пользователь не найден.")
             await state.clear()
             return
 
-        await state.update_data(
-            search_results=found_messages,
-            target_name=target_name,
-            target_id=target_id,
-            target_username=target_username,
-            current_page=0
-        )
+        session_data = {
+            'search_results': found_messages,
+            'chats_stats': chats_stats,
+            'target_name': target_name,
+            'target_id': target_id,
+            'target_username': target_username,
+            'current_page': 0
+        }
 
-        body_text, kb = render_auto_search_page(found_messages, 0, target_name, target_id, target_username)
-        await status_msg.edit_text(body_text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        await state.update_data(**session_data)
+
+        body_text, kb = render_funstat_profile_card(session_data)
+        await status_msg.edit_text(body_text, reply_markup=kb, parse_mode="HTML")
 
     except Exception as e:
         await status_msg.edit_text(f"Ошибка: {html.escape(str(e))}")
@@ -1675,31 +1803,44 @@ async def process_auto_user_search(message: types.Message, state: FSMContext):
             await client.disconnect()
 
 
-@dp.callback_query(F.data.startswith("auto_usr_page:"))
-async def process_auto_search_pagination(callback: types.CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data == "fs_view_profile")
+async def process_funstat_profile_view(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    data = await state.get_data()
+    if not data.get('target_name'):
+        await callback.message.edit_text("Сессия истекла. Запустите поиск снова.")
+        return
+
+    body_text, kb = render_funstat_profile_card(data)
+    await callback.message.edit_text(body_text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("fs_view_msgs:"))
+async def process_funstat_msgs_view(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     page = int(callback.data.split(":")[1])
-
     data = await state.get_data()
-    results = data.get("search_results")
 
-    if not results:
-        await callback.message.edit_text("Сессия поиска истекла. Запустите поиск снова.")
+    if not data.get('search_results'):
+        await callback.message.edit_text("Сообщения не найдены или сессия истекла.")
         return
 
     await state.update_data(current_page=page)
-    body_text, kb = render_auto_search_page(
-        results,
-        page,
-        data.get("target_name"),
-        data.get("target_id"),
-        data.get("target_username")
-    )
+    body_text, kb = render_funstat_messages_page(data, page)
+    await callback.message.edit_text(body_text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
 
-    try:
-        await callback.message.edit_text(body_text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
-    except Exception:
-        pass
+
+@dp.callback_query(F.data == "fs_view_chats")
+async def process_funstat_chats_view(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    data = await state.get_data()
+
+    if not data.get('chats_stats'):
+        await callback.message.edit_text("Список чатов пуст или сессия истекла.")
+        return
+
+    body_text, kb = render_funstat_chats_summary(data)
+    await callback.message.edit_text(body_text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data == "usr_nop")
