@@ -182,7 +182,7 @@ def init_db():
                 first_name TEXT,
                 last_name TEXT,
                 username TEXT,
-                status_emoji TEXT DEFAULT '🟢',
+                status_emoji TEXT DEFAULT '[OK]',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -216,7 +216,7 @@ def init_db():
         cursor.execute("PRAGMA table_info(user_accounts)")
         acc_cols = [c[1] for c in cursor.fetchall()]
         if 'status_emoji' not in acc_cols:
-            cursor.execute("ALTER TABLE user_accounts ADD COLUMN status_emoji TEXT DEFAULT '🟢'")
+            cursor.execute("ALTER TABLE user_accounts ADD COLUMN status_emoji TEXT DEFAULT '[OK]'")
 
         conn.commit()
 
@@ -443,7 +443,7 @@ def get_user_accounts(owner_id: int):
 
 def get_account_by_id(acc_id: int, owner_id: int):
     if acc_id == 0 and SYSTEM_SESSION_ENV:
-        return (0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "🟢")
+        return (0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")
 
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -522,7 +522,7 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (С ДИАГНОСТИКОЙ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -562,15 +562,15 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     return []
 
 
-async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
+async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
     token = vk_token.strip().strip('"').strip("'") if vk_token else ""
 
     if not token:
-        return False, "Не указан VK_TOKEN в настройках Variables на Railway."
+        return False, "Не указан VK_TOKEN в настройках Variables на Railway.", None
 
     candidates = extract_vk_candidates(target_raw)
     if not candidates or not candidates[0]:
-        return False, "Введен пустой запрос VK."
+        return False, "Введен пустой запрос VK.", None
 
     async with aiohttp.ClientSession() as session:
         target_user = None
@@ -604,7 +604,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
             except Exception as e:
                 last_api_error = f"Ошибка сети: {e}"
 
-        # Шаг 2: Если не нашли напрямую, пробуем через utils.resolveScreenName
+        # Шаг 2: Пробуем через utils.resolveScreenName
         if not target_user:
             for cand in candidates:
                 params_res = {
@@ -643,27 +643,30 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                                         target_user = res_list[0]
                                         break
                             elif obj_type in ['group', 'page', 'event']:
-                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека."
+                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
                 except Exception as e:
                     last_api_error = f"Ошибка сети: {e}"
 
         if not target_user:
             debug_str = "\n".join(api_debug_logs[:3])
             if last_api_error:
-                return False, f"Ошибка от VK API: {last_api_error}.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>"
+                return False, f"Ошибка от VK API: {last_api_error}.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>", None
             
-            return False, f"Пользователь VK по запросу '{target_raw}' не найден.\n\n<b>Ответ от VK API:</b>\n<code>{html.escape(debug_str)}</code>"
+            return False, f"Пользователь VK по запросу '{target_raw}' не найден.\n\n<b>Ответ от VK API:</b>\n<code>{html.escape(debug_str)}</code>", None
 
         if 'deactivated' in target_user:
-            return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален."
+            return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
 
         target_id = target_user['id']
-        target_last_name = target_user.get('last_name', '').strip().lower()
+        target_first_name = target_user.get('first_name', '')
+        target_last_name = target_user.get('last_name', '')
+        target_full_name = f"{target_first_name} {target_last_name}".strip()
+        target_last_name_lower = target_last_name.strip().lower()
 
         # Шаг 3: Запрос списка друзей
         params_friends = {
             'user_id': target_id,
-            'fields': 'last_seen,can_write_private_message,counters,domain,last_name,first_name',
+            'fields': 'last_seen,can_write_private_message,counters,last_name,first_name',
             'access_token': token,
             'v': '5.131'
         }
@@ -674,25 +677,27 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                 code = err.get('error_code')
                 msg = err.get('error_msg')
                 if code in [15, 30]:
-                    return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK."
+                    return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK.", None
                 if code in [5, 28]:
-                    return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'."
-                return False, f"Ошибка VK API ({code}): {msg}"
+                    return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'.", None
+                return False, f"Ошибка VK API ({code}): {msg}", None
 
             friends_data = data.get('response', {}).get('items', [])
             if not friends_data:
-                return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт."
+                return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
 
     now_ts = datetime.now().timestamp()
 
-    recent_online, open_pms, closed_pms, same_surname = [], [], [], []
+    recent_online_open, open_pms, closed_pms, same_surname = [], [], [], []
 
     for f in friends_data:
         f_id = f.get('id')
-        first_name = f.get('first_name', '')
-        last_name = f.get('last_name', '')
-        domain = f.get('domain') or f"id{f_id}"
-        url = f"https://vk.com/{domain}"
+        first_name = f.get('first_name', '').strip()
+        last_name = f.get('last_name', '').strip()
+        full_name = f"{first_name} {last_name}".strip()
+
+        # Строго числовая ссылка для ровности текста
+        url = f"https://vk.com/id{f_id}"
 
         pms_open = f.get('can_write_private_message', 0) == 1
         counters = f.get('counters', {})
@@ -702,35 +707,73 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
         is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
 
-        item = {'url': url, 'name': f"{first_name} {last_name}".strip(), 'friends_cnt': friends_cnt}
+        item = {'url': url, 'name': full_name, 'friends_cnt': friends_cnt}
 
-        if is_recent_online:
-            recent_online.append(item)
+        # Только пользователи одновременно онлайн и с открытым ЛС
+        if is_recent_online and pms_open:
+            recent_online_open.append(item)
+
         if pms_open:
             open_pms.append(item)
         else:
             closed_pms.append(item)
-        if target_last_name and last_name.strip().lower() == target_last_name:
+
+        if target_last_name_lower and last_name.lower() == target_last_name_lower:
             same_surname.append(item)
 
-    recent_online.sort(key=lambda x: x['friends_cnt'])
+    # Сортировка по возрастанию количества друзей (от меньшего к большему)
+    recent_online_open.sort(key=lambda x: x['friends_cnt'])
     open_pms.sort(key=lambda x: x['friends_cnt'])
     closed_pms.sort(key=lambda x: x['friends_cnt'])
     same_surname.sort(key=lambda x: x['friends_cnt'])
 
-    lines = ["=== В СЕТИ ПОСЛЕДНИЕ 15 МИНУТ ==="]
-    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in recent_online] or ["Нет пользователей"])
+    lines = [
+        "==================================================",
+        "ПАРСИНГ ДРУЗЕЙ ВКОНТАКТЕ",
+        f"Целевой профиль: {target_full_name} (https://vk.com/id{target_id})",
+        f"Всего друзей в списке: {len(friends_data)}",
+        "==================================================\n"
+    ]
 
-    lines.append("\n=== С ОТКРЫТЫМ ЛС ===")
-    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in open_pms] or ["Нет пользователей"])
+    lines.append(f"Пользователи онлайн с открытыми ЛС и были в сети в течение последних 15 минут ({len(recent_online_open)} чел):")
+    if recent_online_open:
+        for x in recent_online_open:
+            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
 
-    lines.append("\n=== С ЗАКРЫТЫМ ЛС ===")
-    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in closed_pms] or ["Нет пользователей"])
+    lines.append(f"\nПользователи с открытым ЛС ({len(open_pms)} чел):")
+    if open_pms:
+        for x in open_pms:
+            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
 
-    lines.append("\n=== ОДНОФАМИЛЬЦЫ ===")
-    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in same_surname] or ["Нет пользователей"])
+    lines.append(f"\nПользователи с закрытым ЛС ({len(closed_pms)} чел):")
+    if closed_pms:
+        for x in closed_pms:
+            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
 
-    return True, "\n".join(lines)
+    lines.append(f"\nОднофамильцы ({len(same_surname)} чел):")
+    if same_surname:
+        for x in same_surname:
+            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    stats = {
+        'target_name': target_full_name,
+        'target_id': target_id,
+        'total': len(friends_data),
+        'recent_open': len(recent_online_open),
+        'open_pms': len(open_pms),
+        'closed_pms': len(closed_pms),
+        'same_surname': len(same_surname)
+    }
+
+    return True, "\n".join(lines), stats
 
 
 # =========================================================
@@ -882,7 +925,7 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
         proxy=get_random_proxy(),
         timeout=5, connection_retries=1
     )
-    res_emoji, res_desc = "🔴", "Ошибка подключения"
+    res_emoji, res_desc = "[ERR]", "Ошибка подключения"
 
     try:
         await client.connect()
@@ -895,19 +938,19 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
         try:
             await client.connect()
         except Exception:
-            if acc_id: update_account_status_in_db(acc_id, "🔴")
-            return "🔴", "Ошибка подключения"
+            if acc_id: update_account_status_in_db(acc_id, "[ERR]")
+            return "[ERR]", "Ошибка подключения"
 
     try:
         if not await client.is_user_authorized():
-            res_emoji, res_desc = "🔴", "Недействительна"
-            if acc_id: update_account_status_in_db(acc_id, "🔴")
+            res_emoji, res_desc = "[ERR]", "Недействительна"
+            if acc_id: update_account_status_in_db(acc_id, "[ERR]")
             return res_emoji, res_desc
 
         me = await client.get_me()
         if not me or getattr(me, 'restricted', False):
-            res_emoji, res_desc = "🔴", "Заблокирован"
-            if acc_id: update_account_status_in_db(acc_id, "🔴")
+            res_emoji, res_desc = "[ERR]", "Заблокирован"
+            if acc_id: update_account_status_in_db(acc_id, "[ERR]")
             return res_emoji, res_desc
 
         if acc_id and me:
@@ -924,17 +967,17 @@ async def check_account_full_status(session_str: str, acc_id: Optional[int] = No
                 block_phrases = ["ограничен", "limited", "жалоб", "наложены ограничения", "пока не можете", "к сожалению", "dura lex"]
 
                 if any(phrase in text for phrase in clean_phrases):
-                    res_emoji, res_desc = "🟢", "Активен"
+                    res_emoji, res_desc = "[OK]", "Активен"
                 elif any(phrase in text for phrase in block_phrases):
                     res_desc = parse_spambot_expiration(raw_text)
-                    res_emoji = "🟡"
+                    res_emoji = "[WARN]"
                 else:
-                    res_emoji, res_desc = "🟢", "Активен"
+                    res_emoji, res_desc = "[OK]", "Активен"
         except Exception:
-            res_emoji, res_desc = "🟢", "Активен"
+            res_emoji, res_desc = "[OK]", "Активен"
 
     except Exception:
-        res_emoji, res_desc = "🔴", "Ошибка / Удален"
+        res_emoji, res_desc = "[ERR]", "Ошибка / Удален"
     finally:
         if acc_id: update_account_status_in_db(acc_id, res_emoji)
         await client.disconnect()
@@ -1319,13 +1362,22 @@ async def process_vk_target(message: types.Message, state: FSMContext):
     status_msg = await message.answer("Запрос данных из ВКонтакте...")
     await state.clear()
 
-    ok, result = await fetch_vk_friends(VK_TOKEN, target)
+    ok, result, stats = await fetch_vk_friends(VK_TOKEN, target)
     if not ok:
         await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
         return
 
-    doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_friends_{message.from_user.id}.txt")
-    await message.answer_document(doc, caption="Список друзей ВКонтакте собран и отсортирован.")
+    doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_friends_{stats['target_id']}.txt")
+    caption_text = (
+        f"<b>Результаты парсинга друзей VK:</b>\n\n"
+        f"Профиль: <b>{html.escape(stats['target_name'])}</b> (https://vk.com/id{stats['target_id']})\n"
+        f"- Всего друзей: <b>{stats['total']}</b>\n"
+        f"- Онлайн с открытым ЛС (15 мин): <b>{stats['recent_open']}</b>\n"
+        f"- С открытым ЛС: <b>{stats['open_pms']}</b>\n"
+        f"- С закрытым ЛС: <b>{stats['closed_pms']}</b>\n"
+        f"- Однофамильцы: <b>{stats['same_surname']}</b>"
+    )
+    await message.answer_document(doc, caption=caption_text, parse_mode="HTML")
     try:
         await status_msg.delete()
     except Exception:
@@ -1469,17 +1521,17 @@ async def run_account_checker(callback: types.CallbackQuery, state: FSMContext):
     for acc_id, phone, emoji, desc, first_name, last_name, username in results:
         disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
         report_lines.append(f"<code>{html.escape(disp_name)}</code> — {desc}")
-        if emoji == "🟡":
+        if emoji == "[WARN]":
             has_yellow = True
-        elif emoji == "🔴":
+        elif emoji == "[ERR]":
             has_red = True
 
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if has_yellow:
         kb.inline_keyboard.append(
-            [InlineKeyboardButton(text="Апелляция для всех 🟡", callback_data="appeal_all_yellow")])
+            [InlineKeyboardButton(text="Апелляция для ограниченных [WARN]", callback_data="appeal_all_yellow")])
     if has_red:
-        kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить невалид 🔴", callback_data="clean_dead_accs")])
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить невалид [ERR]", callback_data="clean_dead_accs")])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
 
@@ -1502,7 +1554,7 @@ async def appeal_all_yellow_callback(callback: types.CallbackQuery):
         acc_id, phone, session_str, _, first_name, last_name, username, _ = acc
         async with semaphore:
             emoji, _ = await check_account_full_status(session_str, acc_id=acc_id)
-            if emoji == "🟡":
+            if emoji == "[WARN]":
                 status, text, verification_url = await run_spambot_dialog_phase1(session_str)
                 disp = format_account_display_name(phone, first_name, last_name, username, emoji=emoji)
                 return acc_id, disp, status, text, verification_url
@@ -1553,7 +1605,7 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
     deleted = 0
     for acc in accounts:
         emoji, _ = await check_account_full_status(acc[2], acc_id=acc[0])
-        if emoji == "🔴":
+        if emoji == "[ERR]":
             delete_account_from_db(acc[0], callback.from_user.id)
             deleted += 1
 
@@ -1803,8 +1855,8 @@ async def process_account_info(callback: types.CallbackQuery):
 
     try:
         if not await client.is_user_authorized():
-            update_account_status_in_db(acc_id, "🔴")
-            await callback.message.edit_text(f"🔴 Неактивен <code>{html.escape(phone)}</code>",
+            update_account_status_in_db(acc_id, "[ERR]")
+            await callback.message.edit_text(f"[ERR] Неактивен <code>{html.escape(phone)}</code>",
                                              reply_markup=InlineKeyboardMarkup(inline_keyboard=[
                                                  [InlineKeyboardButton(text="Удалить", callback_data=f"acc_del:{acc_id}")],
                                                  [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
@@ -1867,7 +1919,7 @@ async def process_get_login_code(callback: types.CallbackQuery):
 
     try:
         if not await client.is_user_authorized():
-            update_account_status_in_db(acc_id, "🔴")
+            update_account_status_in_db(acc_id, "[ERR]")
             await callback.message.edit_text("Сессия аккаунта недействительна.", parse_mode="HTML")
             return
 
@@ -2159,7 +2211,7 @@ async def process_names_bio_input(message: types.Message, state: FSMContext):
                 update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
                 success += 1
             else:
-                update_account_status_in_db(acc_id, "🔴")
+                update_account_status_in_db(acc_id, "[ERR]")
                 failed += 1
         except Exception as e:
             print(f"Ошибка при обновлении профиля {phone}: {e}")
@@ -2231,7 +2283,7 @@ async def run_mass_avatars_upload(callback: types.CallbackQuery, state: FSMConte
                 await client(UploadProfilePhotoRequest(file=file))
                 success += 1
             else:
-                update_account_status_in_db(acc_id, "🔴")
+                update_account_status_in_db(acc_id, "[ERR]")
                 failed += 1
         except Exception as e:
             print(f"Ошибка при загрузке аватарки {phone}: {e}")
@@ -2292,7 +2344,7 @@ async def process_usernames_input(message: types.Message, state: FSMContext):
                 update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
                 success += 1
             else:
-                update_account_status_in_db(acc_id, "🔴")
+                update_account_status_in_db(acc_id, "[ERR]")
                 failed += 1
         except (UsernameOccupiedError, UsernameInvalidError):
             print(f"Юзернейм @{target_username} занят или некорректен.")
@@ -2340,7 +2392,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
                 await client.edit_2fa_password(new_password=new_password, hint=hint)
                 success += 1
             else:
-                update_account_status_in_db(acc_id, "🔴")
+                update_account_status_in_db(acc_id, "[ERR]")
                 failed += 1
         except Exception as e:
             print(f"Ошибка смены 2FA для {phone}: {e}")
@@ -2425,7 +2477,7 @@ async def select_account_for_mail(callback: types.CallbackQuery, state: FSMConte
 
     if acc_data:
         emoji, desc = await check_account_full_status(acc_data[2], acc_id=acc_id)
-        if emoji != "🟢":
+        if emoji != "[OK]":
             await callback.answer(f"Внимание: Аккаунт имеет статус {desc}!", show_alert=True)
 
     await state.update_data(acc_id=acc_id)
@@ -2591,7 +2643,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
         try:
             await client.connect()
         except Exception:
-            update_account_status_in_db(acc_id, "🔴")
+            update_account_status_in_db(acc_id, "[ERR]")
             finish_mailing_record(mailing_id, success, failed, 'error')
             active_mailing_tasks.pop(mailing_id, None)
             return
@@ -2713,7 +2765,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 if isinstance(e, PeerFloodError) or "PEER_FLOOD" in err_msg or "USER_BANNED_IN_CHANNEL" in err_msg:
                     print(f"Срабатывание СПАМ-БЛОКА на аккаунте {phone}!")
                     hit_spamblock = True
-                    update_account_status_in_db(acc_id, "🟡")
+                    update_account_status_in_db(acc_id, "[WARN]")
                     failed += 1
                     break
                 else:
@@ -2739,7 +2791,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
 
     if hit_spamblock:
         update_mailing_progress(mailing_id, success, failed, current_index, 'paused_block')
-        update_account_status_in_db(acc_id, "🟡")
+        update_account_status_in_db(acc_id, "[WARN]")
 
         spambot_status, spambot_text, captcha_url = await run_spambot_dialog_phase1(session_str)
 
@@ -2749,7 +2801,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
             for candidate in all_user_accs:
                 if candidate[0] != acc_id:
                     cand_emoji, _ = await check_account_full_status(candidate[2], acc_id=candidate[0])
-                    if cand_emoji == "🟢":
+                    if cand_emoji == "[OK]":
                         next_acc = candidate
                         break
 
@@ -2757,7 +2809,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                 try:
                     await bot.send_message(
                         user_id,
-                        f"<b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b> (Статус в БД обновлен 🟡)\n"
+                        f"<b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b> (Статус в БД обновлен [WARN])\n"
                         f"SpamBot запущена ИИ-апелляция.\n"
                         f"<b>Режим Авто-Смены:</b> Переключаемся на {html.escape(next_acc[1])} и продолжаем рассылку!",
                         parse_mode="HTML"
@@ -2785,7 +2837,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
             await bot.send_message(
                 user_id,
                 f"<b>РАССЫЛКА #{mailing_id} ОСТАНОВЛЕНА ИЗ-ЗА СПАМ-БЛОКА!</b>\n\n"
-                f"Аккаунт: <code>{html.escape(disp_name)}</code> (Статус в БД: 🟡)\n"
+                f"Аккаунт: <code>{html.escape(disp_name)}</code> (Статус в БД: [WARN])\n"
                 f"Осталось адресатов: <b>{len(targets) - current_index}</b> из <b>{len(targets)}</b>\n\n"
                 f"<b>Ответ ИИ SpamBot:</b>\n<i>{spambot_text}</i>{captcha_info}\n\n"
                 f"Выберите действие:",
@@ -2866,7 +2918,7 @@ async def process_resume_mailing(callback: types.CallbackQuery):
             return
 
         emoji, desc = await check_account_full_status(target_acc[2], acc_id=target_acc[0])
-        if emoji != "🟢":
+        if emoji != "[OK]":
             await callback.answer(f"Аккаунт всё ещё ограничен ({desc})!", show_alert=True)
             return
 
@@ -3024,7 +3076,7 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
     accounts = get_user_accounts(user_id)
     
     if not accounts and SYSTEM_SESSION_ENV:
-        accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "🟢")]
+        accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")]
 
     if not accounts:
         return
@@ -3171,7 +3223,7 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
         except (UserNotMutualContactError, UserChannelsTooMuchError):
             failed_count += 1
         except (PeerFloodError, FloodWaitError):
-            update_account_status_in_db(acc_id, "🟡")
+            update_account_status_in_db(acc_id, "[WARN]")
             invites_per_account = MAX_INVITES_PER_ACC
             failed_count += 1
         except Exception as e:
