@@ -522,33 +522,92 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (РОБУСТНЫЙ)
 # =========================================================
 
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
-    clean = target_raw.strip().rstrip('/')
-    if "vk.com/" in clean:
-        clean = clean.split("vk.com/")[-1].split("?")[0].split("#")[0]
-    
-    async with aiohttp.ClientSession() as session:
-        params_user = {
-            'user_ids': clean,
-            'fields': 'last_name',
-            'access_token': vk_token,
-            'v': '5.131'
-        }
-        async with session.get('https://api.vk.com/method/users.get', params=params_user) as resp:
-            data = await resp.json()
-            if 'error' in data:
-                err_msg = data['error'].get('error_msg', 'Неизвестная ошибка VK API')
-                return False, f"Ошибка VK API: {err_msg}"
-            if not data.get('response'):
-                return False, "Пользователь VK не найден."
-            
-            target_user = data['response'][0]
-            target_id = target_user['id']
-            target_last_name = target_user.get('last_name', '').strip().lower()
+    # Очистка входной ссылки
+    s = target_raw.strip()
+    s = re.sub(r'^https?://(?:m\.)?vk\.com/', '', s, flags=re.IGNORECASE)
+    s = s.lstrip('@').split('/')[0].split('?')[0].split('#')[0].strip()
 
+    if not s:
+        return False, "Введен пустой запрос VK."
+
+    target_id = None
+    target_last_name = ""
+
+    async with aiohttp.ClientSession() as session:
+        # Проверяем чистый цифровой ID или id12345
+        candidate_id = None
+        if s.isdigit():
+            candidate_id = s
+        elif s.lower().startswith("id") and s[2:].isdigit():
+            candidate_id = s[2:]
+
+        if candidate_id:
+            params = {
+                'user_ids': candidate_id,
+                'fields': 'last_name',
+                'access_token': vk_token,
+                'v': '5.131'
+            }
+            async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                data = await resp.json()
+                if 'error' in data:
+                    err = data['error']
+                    return False, f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
+                users = data.get('response', [])
+                if users and isinstance(users, list):
+                    target_id = users[0]['id']
+                    target_last_name = users[0].get('last_name', '').strip().lower()
+        else:
+            # Презолв короткого имени (screen_name)
+            params_resolve = {
+                'screen_name': s,
+                'access_token': vk_token,
+                'v': '5.131'
+            }
+            async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_resolve) as resp:
+                data = await resp.json()
+                if 'error' in data:
+                    err = data['error']
+                    return False, f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
+                r_obj = data.get('response')
+                if r_obj and isinstance(r_obj, dict) and r_obj.get('type') == 'user':
+                    target_id = r_obj.get('object_id')
+                
+            if target_id:
+                params = {
+                    'user_ids': str(target_id),
+                    'fields': 'last_name',
+                    'access_token': vk_token,
+                    'v': '5.131'
+                }
+                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                    data = await resp.json()
+                    users = data.get('response', [])
+                    if users and isinstance(users, list):
+                        target_last_name = users[0].get('last_name', '').strip().lower()
+
+        if not target_id:
+            # Последняя попытка сделать users.get напрямую
+            params = {
+                'user_ids': s,
+                'fields': 'last_name',
+                'access_token': vk_token,
+                'v': '5.131'
+            }
+            async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                data = await resp.json()
+                if 'response' in data and len(data['response']) > 0:
+                    target_id = data['response'][0]['id']
+                    target_last_name = data['response'][0].get('last_name', '').strip().lower()
+
+        if not target_id:
+            return False, f"Пользователь VK '{s}' не найден. Проверьте правильность ссылки или ID."
+
+        # Запрос списка друзей
         params_friends = {
             'user_id': target_id,
             'fields': 'last_seen,can_write_private_message,counters,domain,last_name,first_name',
@@ -558,12 +617,15 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         async with session.get('https://api.vk.com/method/friends.get', params=params_friends) as resp:
             data = await resp.json()
             if 'error' in data:
-                err_msg = data['error'].get('error_msg', 'Неизвестная ошибка VK API')
-                return False, f"Ошибка VK API: {err_msg}"
+                err = data['error']
+                code = err.get('error_code')
+                if code in [15, 30]:
+                    return False, "Список друзей у этого пользователя скрыт настройками приватности VK."
+                return False, f"Ошибка VK API ({code}): {err.get('error_msg')}"
             
             friends_data = data.get('response', {}).get('items', [])
             if not friends_data:
-                return False, "Друзья не найдены или профиль скрыт настройками приватности."
+                return False, "У этого пользователя нет друзей или список скрыт."
 
     now_ts = datetime.now().timestamp()
     
@@ -605,7 +667,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         if target_last_name and last_name.strip().lower() == target_last_name:
             same_surname.append(item)
 
-    # Сортировка каждого списка по возрастанию количества друзей
+    # Сортировка каждого списка по возрастанию количества друзей (от меньшего к большему)
     recent_online.sort(key=lambda x: x['friends_cnt'])
     open_pms.sort(key=lambda x: x['friends_cnt'])
     closed_pms.sort(key=lambda x: x['friends_cnt'])
