@@ -528,34 +528,28 @@ async def get_parser_client(owner_id: int):
 def extract_vk_candidates(target_raw: str) -> List[str]:
     s = target_raw.strip()
 
-    # 1. Извлечение ID из GET-параметров (?id=123, ?sel=123, &uid=123, ?peer=123)
     q_match = re.search(r'[?&](?:id|uid|sel|peer)=([0-9]+)', s, re.IGNORECASE)
     if q_match:
         uid = q_match.group(1)
         return [uid, f"id{uid}"]
 
-    # 2. Извлечение ID из медиа-ссылок (wall123_456, photo123_456, video123_456 и т.д.)
     m_match = re.search(r'(?:wall|photo|video|audio|album|story|clip)([0-9]+)_[0-9]+', s, re.IGNORECASE)
     if m_match:
         uid = m_match.group(1)
         return [uid, f"id{uid}"]
 
-    # 3. Очистка схемы (http, https, vk) и любых доменов VK (vk.com, m.vk.com, vk.ru, vk.me, vkontakte.ru)
     s = re.sub(r'^(?:[a-zA-Z0-9]+://)?(?:[a-zA-Z0-9-]+\.)*(?:vk\.com|vk\.ru|vk\.me|vkontakte\.ru)/', '', s, flags=re.IGNORECASE)
     s = s.lstrip('@').strip('/')
     s = s.split('?')[0].split('#')[0].strip()
 
-    # 4. Проверка системных префиксов (id123, write123, sel123, fan123, gifts123 и т.д.)
     p_match = re.match(r'^(?:id|write|sel|fan|gifts|friends|wall|audios|videos|albums|tag|app|user)([0-9]+)$', s, re.IGNORECASE)
     if p_match:
         uid = p_match.group(1)
         return [uid, f"id{uid}"]
 
-    # 5. Если остались только цифры
     if s.isdigit():
         return [s, f"id{s}"]
 
-    # 6. Произвольный юзернейм / screen_name (например, durov или pavel.durov)
     if s:
         return [s]
 
@@ -563,7 +557,6 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
 
 async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
-    """Выполняет VKScript execute для получения точных счетчиков counters у каждого пользователя"""
     code = f"""
     var ids = {json.dumps(user_ids_chunk)};
     var i = 0;
@@ -606,7 +599,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         last_api_error = None
         api_debug_logs = []
 
-        # Шаг 1: Пробуем найти профиль через users.get
         for cand in candidates:
             params = {
                 'user_ids': cand,
@@ -633,7 +625,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             except Exception as e:
                 last_api_error = f"Ошибка сети: {e}"
 
-        # Шаг 2: Пробуем через utils.resolveScreenName
         if not target_user:
             for cand in candidates:
                 params_res = {
@@ -692,7 +683,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         target_full_name = f"{target_first_name} {target_last_name}".strip()
         target_last_name_lower = target_last_name.strip().lower()
 
-        # Шаг 3: Получение списка ID друзей целевого пользователя
         params_friends = {
             'user_id': target_id,
             'access_token': token,
@@ -715,7 +705,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             if not friend_ids:
                 return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
 
-        # Шаг 4: Получаем информацию о каждом друге через VKScript execute
         friends_data = []
         chunk_size = 25
         
@@ -762,7 +751,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             'last_name': last_name
         })
 
-    # Динамический расчет максимальной длины ссылки и имени для идеально ровной вертикальной таблицы
     max_url_len = max([len(x['url']) for x in all_items], default=25)
     max_name_len = max([len(x['name']) for x in all_items], default=20)
 
@@ -773,13 +761,11 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
     seen_ids = set()
 
-    # Проход 1: Сбор всех, кто онлайн за последние 15 минут (с открытым и закрытым ЛС)
     for x in all_items:
         if x['is_recent_online']:
             recent_online.append(x)
             seen_ids.add(x['id'])
 
-    # Проход 2: Сбор оставшихся пользователей (чтобы не повторялись с теми, кто уже в Онлайн)
     for x in all_items:
         if x['id'] not in seen_ids:
             if x['pms_open']:
@@ -790,13 +776,11 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         if target_last_name_lower and x['last_name'].lower() == target_last_name_lower:
             same_surname.append(x)
 
-    # Сортировка по возрастанию количества друзей (от меньшего к большему)
     recent_online.sort(key=lambda x: x['friends_cnt'])
     open_pms.sort(key=lambda x: x['friends_cnt'])
     closed_pms.sort(key=lambda x: x['friends_cnt'])
     same_surname.sort(key=lambda x: x['friends_cnt'])
 
-    # Шапка: Имя и Ссылка
     lines = [f"{target_full_name} https://vk.com/id{target_id}\n"]
 
     lines.append("Пользователи онлайн в течение последних 15 минут:")
@@ -1217,15 +1201,7 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Инвайтинг в Канал/Группу", callback_data="menu:inviting")
         ],
         [
-            InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing"),
             InlineKeyboardButton(text="Управление профилями", callback_data="menu:profiles")
-        ],
-        [
-            InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts"),
-            InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
-        ],
-        [
-            InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker")
         ]
     ]
     if user_id == ADMIN_ID:
@@ -1597,6 +1573,7 @@ async def run_account_checker(callback: types.CallbackQuery, state: FSMContext):
     if has_red:
         kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить невалид [ERR]", callback_data="clean_dead_accs")])
 
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в управление", callback_data="menu:profiles")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
 
     await status_msg.edit_text(
@@ -1890,6 +1867,7 @@ async def show_my_accounts(event: Union[types.Message, types.CallbackQuery]):
         return [InlineKeyboardButton(text=disp_name, callback_data=f"acc_info:{acc_id}")]
 
     buttons = await asyncio.gather(*[get_acc_btn(acc) for acc in accounts])
+    buttons.append([InlineKeyboardButton(text="Назад в управление", callback_data="menu:profiles")])
     buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
     kb = InlineKeyboardMarkup(inline_keyboard=list(buttons))
 
@@ -2120,10 +2098,41 @@ async def process_account_delete(callback: types.CallbackQuery):
 
 
 # =========================================================
-# МАССОВОЕ УПРАВЛЕНИЕ ПРОФИЛЯМИ (MASS PROFILE EDIT)
+# УПРАВЛЕНИЕ ПРОФИЛЯМИ И АККАУНТАМИ (ХАБ МЕНЮ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:profiles")
+async def profiles_hub_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts"),
+            InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
+        ],
+        [
+            InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker"),
+            InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing")
+        ],
+        [
+            InlineKeyboardButton(text="Массовое редактирование", callback_data="menu:mass_edit_start")
+        ],
+        [
+            InlineKeyboardButton(text="Закрыть", callback_data="menu:close")
+        ]
+    ])
+
+    await callback.message.answer(
+        "<b>Управление профилями и аккаунтами:</b>\n\nВыберите нужное действие:",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data == "menu:mass_edit_start")
 async def mass_edit_start(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
@@ -2149,10 +2158,11 @@ async def mass_edit_start(callback: types.CallbackQuery, state: FSMContext):
         disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=status_emoji)
         kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"mass_scope:{acc_id}")])
 
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в управление", callback_data="menu:profiles")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
 
     await callback.message.answer(
-        "<b>Управление профилями:</b>\n\n"
+        "<b>Массовое редактирование профилей:</b>\n\n"
         "Выберите, к каким аккаунтам вы хотите применить изменения:",
         reply_markup=kb,
         parse_mode="HTML"
@@ -2491,6 +2501,7 @@ async def start_mailing_flow(callback: types.CallbackQuery, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Запустить рассылку", callback_data="mail_sub:new")],
         [InlineKeyboardButton(text="Список рассылок", callback_data="menu:mailings_list")],
+        [InlineKeyboardButton(text="Назад в управление", callback_data="menu:profiles")],
         [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
     ])
     await callback.message.answer(
@@ -3340,14 +3351,7 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(PhoneSearchSG.waiting_for_phones)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Поиск аккаунтов по номерам телефонов (РФ, СНГ, Весь Мир):</b>\n\n"
-        "Отправьте номера телефонов <b>в столбик</b> "
-        "или загрузите <b>.txt файл</b> со списком номеров.\n\n"
-        "Поддерживаются любые форматы:\n"
-        "<code>+79205171330</code>\n"
-        "<code>89507794767</code>\n"
-        "<code>+380991234567</code>\n"
-        "<code>+375291234567</code>",
+        "Отправьте номера телефонов в столбик или загрузите .txt файл со списком номеров.",
         reply_markup=kb,
         parse_mode="HTML"
     )
