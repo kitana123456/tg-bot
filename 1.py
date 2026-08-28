@@ -57,8 +57,6 @@ SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 VK_TOKEN = os.getenv("VK_TOKEN", "")
-VK_LOGIN = os.getenv("VK_LOGIN", "")
-VK_PASSWORD = os.getenv("VK_PASSWORD", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
@@ -524,7 +522,7 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (С АВТО-ВХОДОМ ПО ЛОГИНУ И ПАРОЛЮ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -564,61 +562,11 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     return []
 
 
-async def get_vk_token_by_password(login: str, password: str) -> tuple[bool, str]:
-    """Автоматическая авторизация ВКонтакте по логину и паролю"""
-    url = "https://oauth.vk.com/token"
-
-    # Список ключей официальных клиентов VK (Android, iPhone, iPad, Windows)
-    clients = [
-        {"client_id": "2274003", "client_secret": "hHbZxrka2uZ6jB1inYsH"},  # VK Android
-        {"client_id": "3140623", "client_secret": "VeWdmVclDCtn6ihuP1nt"},  # VK iPhone
-        {"client_id": "3682744", "client_secret": "mY6CDUswIVdJLCD3j15n"},  # VK iPad
-        {"client_id": "3697615", "client_secret": "AlVXZFMUqyrnABp8ncuU"},  # VK Windows
-    ]
-
-    async with aiohttp.ClientSession() as session:
-        last_err = ""
-        for client in clients:
-            params = {
-                "grant_type": "password",
-                "client_id": client["client_id"],
-                "client_secret": client["client_secret"],
-                "username": login.strip(),
-                "password": password.strip(),
-                "scope": "friends,offline",
-                "2fa_supported": "1",
-                "v": "5.131"
-            }
-            try:
-                async with session.get(url, params=params) as resp:
-                    data = await resp.json()
-                    if "access_token" in data:
-                        return True, data["access_token"]
-
-                    if "error" in data:
-                        err = data.get("error")
-                        err_desc = data.get("error_description", "")
-                        if err == "need_validation":
-                            return False, "На аккаунте ВК включена двухфакторка (2FA). Для авто-входа отключите 2FA в ВК или укажите токен вручную."
-                        last_err = err_desc or err
-            except Exception as e:
-                last_err = str(e)
-
-        return False, f"Ошибка входа ВК: {last_err or 'Не удалось войти по логину и паролю.'}"
-
-
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
     token = vk_token.strip().strip('"').strip("'") if vk_token else ""
 
-    # Если токен не указан, но есть логин и пароль — заходим автоматически!
     if not token:
-        if VK_LOGIN and VK_PASSWORD:
-            ok, token_or_err = await get_vk_token_by_password(VK_LOGIN, VK_PASSWORD)
-            if not ok:
-                return False, token_or_err
-            token = token_or_err
-        else:
-            return False, "Не указан VK_TOKEN или VK_LOGIN/VK_PASSWORD в файле .env!"
+        return False, "Не указан VK_TOKEN в файле .env или Variables на Railway."
 
     candidates = extract_vk_candidates(target_raw)
     if not candidates or not candidates[0]:
@@ -1341,10 +1289,9 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     if not await check_access(callback):
         return
 
-    # Проверяем либо наличие VK_TOKEN, либо наличие VK_LOGIN и VK_PASSWORD
-    if not VK_TOKEN and not (VK_LOGIN and VK_PASSWORD):
+    if not VK_TOKEN:
         await callback.message.answer(
-            "Не указаны данные авторизации ВКонтакте.\nУкажите `VK_TOKEN` или комбинацию `VK_LOGIN` и `VK_PASSWORD` в настройках Variables на Railway.",
+            "Не указан VK_TOKEN.\nУкажите `VK_TOKEN` в настройках Variables на Railway.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="Markdown"
         )
