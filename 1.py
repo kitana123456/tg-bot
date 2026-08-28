@@ -522,7 +522,7 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (С ДИАГНОСТИКОЙ)
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -566,7 +566,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
     token = vk_token.strip().strip('"').strip("'") if vk_token else ""
 
     if not token:
-        return False, "Не указан VK_TOKEN в файле .env или Variables на Railway."
+        return False, "Не указан VK_TOKEN в настройках Variables на Railway."
 
     candidates = extract_vk_candidates(target_raw)
     if not candidates or not candidates[0]:
@@ -575,34 +575,34 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
     async with aiohttp.ClientSession() as session:
         target_user = None
         last_api_error = None
+        api_debug_logs = []
 
         # Шаг 1: Пробуем найти профиль через users.get
         for cand in candidates:
-            for param_name in ['user_ids', 'user_id']:
-                params = {
-                    param_name: cand,
-                    'fields': 'last_name,first_name,deactivated',
-                    'access_token': token,
-                    'v': '5.131'
-                }
-                try:
-                    async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-                        data = await resp.json()
-                        if 'error' in data:
-                            err = data['error']
-                            code = err.get('error_code')
-                            msg = err.get('error_msg')
-                            last_api_error = f"VK API Error ({code}): {msg}"
-                            continue
+            params = {
+                'user_ids': cand,
+                'fields': 'last_name,first_name,deactivated',
+                'access_token': token,
+                'v': '5.131'
+            }
+            try:
+                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                    data = await resp.json()
+                    api_debug_logs.append(f"users.get({cand}): {json.dumps(data, ensure_ascii=False)}")
 
-                        res_list = data.get('response', [])
-                        if isinstance(res_list, list) and len(res_list) > 0:
-                            target_user = res_list[0]
-                            break
-                except Exception as e:
-                    last_api_error = f"Ошибка сети: {e}"
-            if target_user:
-                break
+                    if 'error' in data:
+                        err = data['error']
+                        code = err.get('error_code')
+                        msg = err.get('error_msg')
+                        last_api_error = f"VK API Error ({code}): {msg}"
+                        continue
+
+                    res_list = data.get('response', [])
+                    if isinstance(res_list, list) and len(res_list) > 0:
+                        target_user = res_list[0]
+                        break
+            except Exception as e:
+                last_api_error = f"Ошибка сети: {e}"
 
         # Шаг 2: Если не нашли напрямую, пробуем через utils.resolveScreenName
         if not target_user:
@@ -615,6 +615,8 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                 try:
                     async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_res) as resp:
                         data = await resp.json()
+                        api_debug_logs.append(f"resolveScreenName({cand}): {json.dumps(data, ensure_ascii=False)}")
+
                         if 'error' in data:
                             err = data['error']
                             code = err.get('error_code')
@@ -641,14 +643,16 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                                         target_user = res_list[0]
                                         break
                             elif obj_type in ['group', 'page', 'event']:
-                                return False, f"Ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека."
+                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека."
                 except Exception as e:
                     last_api_error = f"Ошибка сети: {e}"
 
         if not target_user:
+            debug_str = "\n".join(api_debug_logs[:3])
             if last_api_error:
-                return False, f"Ошибка от VK API: {last_api_error}."
-            return False, f"Пользователь VK по запросу '{target_raw}' не найден. Проверьте ссылку или ID."
+                return False, f"Ошибка от VK API: {last_api_error}.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>"
+            
+            return False, f"Пользователь VK по запросу '{target_raw}' не найден.\n\n<b>Ответ от VK API:</b>\n<code>{html.escape(debug_str)}</code>"
 
         if 'deactivated' in target_user:
             return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален."
@@ -671,6 +675,8 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                 msg = err.get('error_msg')
                 if code in [15, 30]:
                     return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK."
+                if code in [5, 28]:
+                    return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'."
                 return False, f"Ошибка VK API ({code}): {msg}"
 
             friends_data = data.get('response', {}).get('items', [])
