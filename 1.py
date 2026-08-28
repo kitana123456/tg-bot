@@ -567,33 +567,44 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 async def get_vk_token_by_password(login: str, password: str) -> tuple[bool, str]:
     """Автоматическая авторизация ВКонтакте по логину и паролю"""
     url = "https://oauth.vk.com/token"
-    params = {
-        "grant_type": "password",
-        "client_id": "2685278",                  # Kate Mobile App ID
-        "client_secret": "lxhP2A2idW1A93td31F2",  # Kate Mobile Secret
-        "username": login.strip(),
-        "password": password.strip(),
-        "scope": "friends,offline",
-        "v": "5.131"
-    }
+
+    # Список ключей официальных клиентов VK (Android, iPhone, iPad, Windows)
+    clients = [
+        {"client_id": "2274003", "client_secret": "hHbZxrka2uZ6jB1inYsH"},  # VK Android
+        {"client_id": "3140623", "client_secret": "VeWdmVclDCtn6ihuP1nt"},  # VK iPhone
+        {"client_id": "3682744", "client_secret": "mY6CDUswIVdJLCD3j15n"},  # VK iPad
+        {"client_id": "3697615", "client_secret": "AlVXZFMUqyrnABp8ncuU"},  # VK Windows
+    ]
 
     async with aiohttp.ClientSession() as session:
-        try:
-            async with session.get(url, params=params) as resp:
-                data = await resp.json()
-                if "access_token" in data:
-                    return True, data["access_token"]
+        last_err = ""
+        for client in clients:
+            params = {
+                "grant_type": "password",
+                "client_id": client["client_id"],
+                "client_secret": client["client_secret"],
+                "username": login.strip(),
+                "password": password.strip(),
+                "scope": "friends,offline",
+                "2fa_supported": "1",
+                "v": "5.131"
+            }
+            try:
+                async with session.get(url, params=params) as resp:
+                    data = await resp.json()
+                    if "access_token" in data:
+                        return True, data["access_token"]
 
-                if "error" in data:
-                    err = data.get("error")
-                    err_desc = data.get("error_description", "")
-                    if err == "need_validation":
-                        return False, "На аккаунте ВК включена двухфакторка (2FA). Для авто-входа отключите 2FA в ВК или укажите токен вручную."
-                    return False, f"Ошибка входа ВК: {err_desc or err}"
+                    if "error" in data:
+                        err = data.get("error")
+                        err_desc = data.get("error_description", "")
+                        if err == "need_validation":
+                            return False, "На аккаунте ВК включена двухфакторка (2FA). Для авто-входа отключите 2FA в ВК или укажите токен вручную."
+                        last_err = err_desc or err
+            except Exception as e:
+                last_err = str(e)
 
-                return False, "Не удалось войти в ВК по логину и паролю."
-        except Exception as e:
-            return False, f"Ошибка подключения при входе в ВК: {e}"
+        return False, f"Ошибка входа ВК: {last_err or 'Не удалось войти по логину и паролю.'}"
 
 
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
@@ -682,7 +693,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                                         target_user = res_list[0]
                                         break
                             elif obj_type in ['group', 'page', 'event']:
-                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека."
+                                return False, f"Ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека."
                 except Exception as e:
                     last_api_error = f"Ошибка сети: {e}"
 
@@ -1343,12 +1354,7 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
         "<b>Собрать друзей ВКонтакте:</b>\n\n"
-        "Отправьте ссылку на аккаунт VK, запись, диалог или ID:\n"
-        "Примеры:\n"
-        "• <code>https://vk.com/id260782122</code>\n"
-        "• <code>https://vk.com/durov</code>\n"
-        "• <code>id260782122</code> или <code>260782122</code>\n"
-        "• <code>https://vk.com/wall260782122_1054</code>",
+        "Отправьте ссылку на аккаунт VK, запись, диалог или ID:",
         reply_markup=kb,
         parse_mode="HTML"
     )
