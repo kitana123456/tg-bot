@@ -522,90 +522,84 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (РОБУСТНЫЙ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (100% НАДЕЖНЫЙ)
 # =========================================================
 
+async def get_vk_user_from_api(session: aiohttp.ClientSession, vk_token: str, query: str):
+    params = {
+        'user_ids': query,
+        'fields': 'last_name,first_name',
+        'access_token': vk_token,
+        'v': '5.131'
+    }
+    async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+        data = await resp.json()
+        if 'error' in data:
+            return None, data['error']
+        res = data.get('response', [])
+        if res and isinstance(res, list) and len(res) > 0 and 'id' in res[0]:
+            return res[0], None
+    return None, None
+
+
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
-    # Очистка входной ссылки
-    s = target_raw.strip()
-    s = re.sub(r'^https?://(?:m\.)?vk\.com/', '', s, flags=re.IGNORECASE)
+    raw = target_raw.strip()
+    s = re.sub(r'^https?://(?:m\.)?vk\.com/', '', raw, flags=re.IGNORECASE)
     s = s.lstrip('@').split('/')[0].split('?')[0].split('#')[0].strip()
 
     if not s:
         return False, "Введен пустой запрос VK."
 
-    target_id = None
-    target_last_name = ""
+    candidates = [s]
+    digits_match = re.search(r'\d+', s)
+    if digits_match:
+        digits = digits_match.group(0)
+        if digits not in candidates:
+            candidates.append(digits)
+        if f"id{digits}" not in candidates:
+            candidates.append(f"id{digits}")
+
+    target_user = None
+    last_error = None
 
     async with aiohttp.ClientSession() as session:
-        # Проверяем чистый цифровой ID или id12345
-        candidate_id = None
-        if s.isdigit():
-            candidate_id = s
-        elif s.lower().startswith("id") and s[2:].isdigit():
-            candidate_id = s[2:]
+        # Попытка 1: Запрос через users.get
+        for cand in candidates:
+            u, err = await get_vk_user_from_api(session, vk_token, cand)
+            if err:
+                last_error = f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
+            if u:
+                target_user = u
+                break
 
-        if candidate_id:
-            params = {
-                'user_ids': candidate_id,
-                'fields': 'last_name',
-                'access_token': vk_token,
-                'v': '5.131'
-            }
-            async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-                data = await resp.json()
-                if 'error' in data:
-                    err = data['error']
-                    return False, f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
-                users = data.get('response', [])
-                if users and isinstance(users, list):
-                    target_id = users[0]['id']
-                    target_last_name = users[0].get('last_name', '').strip().lower()
-        else:
-            # Презолв короткого имени (screen_name)
-            params_resolve = {
-                'screen_name': s,
-                'access_token': vk_token,
-                'v': '5.131'
-            }
-            async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_resolve) as resp:
-                data = await resp.json()
-                if 'error' in data:
-                    err = data['error']
-                    return False, f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
-                r_obj = data.get('response')
-                if r_obj and isinstance(r_obj, dict) and r_obj.get('type') == 'user':
-                    target_id = r_obj.get('object_id')
-                
-            if target_id:
-                params = {
-                    'user_ids': str(target_id),
-                    'fields': 'last_name',
+        # Попытка 2: Запрос через utils.resolveScreenName
+        if not target_user:
+            for cand in candidates:
+                params_resolve = {
+                    'screen_name': cand,
                     'access_token': vk_token,
                     'v': '5.131'
                 }
-                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-                    data = await resp.json()
-                    users = data.get('response', [])
-                    if users and isinstance(users, list):
-                        target_last_name = users[0].get('last_name', '').strip().lower()
+                async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_resolve) as r_resp:
+                    r_data = await r_resp.json()
+                    if 'error' in r_data:
+                        err = r_data['error']
+                        last_error = f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
+                    r_obj = r_data.get('response')
+                    if r_obj and isinstance(r_obj, dict) and r_obj.get('type') == 'user':
+                        resolved_id = str(r_obj.get('object_id'))
+                        u, _ = await get_vk_user_from_api(session, vk_token, resolved_id)
+                        if u:
+                            target_user = u
+                            break
 
-        if not target_id:
-            # Последняя попытка сделать users.get напрямую
-            params = {
-                'user_ids': s,
-                'fields': 'last_name',
-                'access_token': vk_token,
-                'v': '5.131'
-            }
-            async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-                data = await resp.json()
-                if 'response' in data and len(data['response']) > 0:
-                    target_id = data['response'][0]['id']
-                    target_last_name = data['response'][0].get('last_name', '').strip().lower()
+        if not target_user:
+            if last_error:
+                return False, last_error
+            return False, f"Пользователь VK '{target_raw}' не найден. Проверьте правильность ссылки или ID."
 
-        if not target_id:
-            return False, f"Пользователь VK '{s}' не найден. Проверьте правильность ссылки или ID."
+        target_id = target_user['id']
+        target_last_name = target_user.get('last_name', '').strip().lower()
 
         # Запрос списка друзей
         params_friends = {
@@ -620,7 +614,9 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                 err = data['error']
                 code = err.get('error_code')
                 if code in [15, 30]:
-                    return False, "Список друзей у этого пользователя скрыт настройками приватности VK."
+                    return False, "У этого пользователя закрытый профиль или список друзей скрыт настройками приватности VK."
+                if code in [5, 28]:
+                    return False, "Ошибка авторизации VK_TOKEN. Для выгрузки друзей нужен Пользовательский токен (User Access Token) с правами 'friends'."
                 return False, f"Ошибка VK API ({code}): {err.get('error_msg')}"
             
             friends_data = data.get('response', {}).get('items', [])
@@ -1095,6 +1091,7 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
         ],
         [
+            InlineKeyboardButton(text="Диалог по ID", callback_data="menu:dialogue_by_id"),
             InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker")
         ]
     ]
@@ -1284,7 +1281,7 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer(
         "<b>Собрать друзей ВКонтакте:</b>\n\n"
         "Отправьте ссылку на аккаунт VK, юзернейм или ID:\n"
-        "Примеры: <code>https://vk.com/durov</code> или <code>id1</code> или <code>durov</code>",
+        "Примеры: <code>https://vk.com/durov</code> или <code>id613020578</code> или <code>613020578</code>",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1303,6 +1300,158 @@ async def process_vk_target(message: types.Message, state: FSMContext):
 
     doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_friends_{message.from_user.id}.txt")
     await message.answer_document(doc, caption="Список друзей ВКонтакте собран и отсортирован.")
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
+
+
+# =========================================================
+# УНИВЕРСАЛЬНЫЙ ПОИСК СУЩНОСТИ TELEGRAM
+# =========================================================
+
+async def resolve_entity_robust(owner_id: int, target_raw: str):
+    clean_target = target_raw.strip().replace(" ", "")
+    
+    target_id = None
+    username = None
+    phone = None
+
+    if clean_target.startswith("@"):
+        username = clean_target.lstrip("@")
+    elif "t.me/" in clean_target:
+        username = clean_target.split("t.me/")[-1].lstrip("@").split("/")[0].split("?")[0]
+    elif clean_target.startswith("+"):
+        phone = re.sub(r'[^\d]', '', clean_target)
+    elif clean_target.isdigit():
+        if len(clean_target) >= 11 and clean_target.startswith(("7", "3", "1", "8", "380", "375", "998", "992", "996")):
+            phone = clean_target
+        else:
+            target_id = int(clean_target)
+    else:
+        if re.match(r'^[a-zA-Z0-9_]{4,32}$', clean_target):
+            username = clean_target
+
+    sessions_to_check = []
+    if SYSTEM_SESSION_ENV:
+        sessions_to_check.append((0, "Системный", SYSTEM_SESSION_ENV))
+    
+    user_accs = get_user_accounts(owner_id)
+    for acc in user_accs:
+        sessions_to_check.append((acc[0], acc[1], acc[2]))
+
+    for acc_id, acc_phone, session_str in sessions_to_check:
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                await client.disconnect()
+                continue
+
+            if target_id:
+                try:
+                    contacts_res = await client(GetContactsRequest(hash=0))
+                    if hasattr(contacts_res, 'users') and contacts_res.users:
+                        for c_user in contacts_res.users:
+                            if c_user and c_user.id == target_id:
+                                await client.disconnect()
+                                return c_user, acc_id, acc_phone, session_str
+                except Exception:
+                    pass
+
+            entity_arg = target_id if target_id else (username or (f"+{phone}" if phone else None))
+            if entity_arg:
+                try:
+                    ent = await client.get_entity(entity_arg)
+                    if ent and isinstance(ent, User):
+                        await client.disconnect()
+                        return ent, acc_id, acc_phone, session_str
+                except (ValueError, RPCError, Exception):
+                    pass
+
+            if target_id:
+                try:
+                    res = await client(GetUsersRequest(id=[InputUser(user_id=target_id, access_hash=0)]))
+                    if res and isinstance(res[0], User):
+                        found_user = res[0]
+                        await client.disconnect()
+                        return found_user, acc_id, acc_phone, session_str
+                except Exception:
+                    pass
+            
+            await client.disconnect()
+        except Exception:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+    return None, None, None, None
+
+
+# =========================================================
+# ДИАЛОГ ПО ID
+# =========================================================
+
+@dp.callback_query(F.data == "menu:dialogue_by_id")
+async def start_dialogue_by_id_callback(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+
+    await state.set_state(DirectDialogueSG.waiting_for_target)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть режим", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Диалог по ID / Юзернейму / Номеру:</b>\n\n"
+        "Отправьте ID пользователей, @username или номера телефонов (можно столбиком).\n"
+        "Пример: <code>6746943977</code>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(DirectDialogueSG.waiting_for_target, F.text)
+async def process_dialogue_target_input(message: types.Message, state: FSMContext):
+    lines = [line.strip() for line in message.text.strip().split("\n") if line.strip()]
+    if not lines:
+        return
+
+    status_msg = await message.answer("Поиск...")
+
+    for target_raw in lines[:5]:
+        clean_target = target_raw.strip().replace(" ", "")
+        
+        user_ent, acc_id, acc_phone, session_str = await resolve_entity_robust(message.from_user.id, clean_target)
+
+        target_id = None
+        username = None
+
+        if user_ent:
+            target_id = str(user_ent.id)
+            username = user_ent.username
+        else:
+            if clean_target.isdigit():
+                target_id = clean_target
+            elif clean_target.startswith("@"):
+                username = clean_target.lstrip("@")
+
+        if not target_id and not username:
+            continue
+
+        text_content = f"ID: <code>{target_id or username}</code>"
+        
+        url_target = f"tg://user?id={target_id}" if target_id else f"https://t.me/{username}"
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="Открыть чат", url=url_target)]
+        ])
+
+        try:
+            await message.answer(text_content, reply_markup=kb, parse_mode="HTML")
+        except TelegramBadRequest:
+            fallback_text = f"ID: <code>{target_id or username}</code>\n<a href=\"tg://user?id={target_id}\">Открыть чат</a>"
+            await message.answer(fallback_text, parse_mode="HTML", disable_web_page_preview=True)
+
     try:
         await status_msg.delete()
     except Exception:
