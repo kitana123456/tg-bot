@@ -562,6 +562,35 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     return []
 
 
+async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
+    """Выполняет VKScript execute для получения точных счетчиков counters у списка пользователей"""
+    code = f"""
+    var ids = {json.dumps(user_ids_chunk)};
+    var i = 0;
+    var res = [];
+    while (i < ids.length) {{
+        var u = API.users.get({{"user_id": ids[i], "fields": "counters,can_write_private_message,last_seen,first_name,last_name"}});
+        if (u.length > 0) {{
+            res.push(u[0]);
+        }}
+        i = i + 1;
+    }}
+    return res;
+    """
+    params = {
+        'code': code,
+        'access_token': token,
+        'v': '5.131'
+    }
+    try:
+        async with session.post('https://api.vk.com/method/execute', data=params) as resp:
+            data = await resp.json()
+            return data.get('response', []) or []
+    except Exception as e:
+        print(f"Ошибка выполнения execute VK: {e}")
+        return []
+
+
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
     token = vk_token.strip().strip('"').strip("'") if vk_token else ""
 
@@ -686,29 +715,21 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             if not friend_ids:
                 return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
 
-        # Шаг 4: Получаем информацию о каждом друге (включая counters.friends) через users.get пакетами
+        # Шаг 4: Получаем информацию о каждом друге (включая counters.friends) через VKScript execute
         friends_data = []
-        chunk_size = 300
-        for i in range(0, len(friend_ids), chunk_size):
-            chunk = friend_ids[i:i + chunk_size]
-            chunk_str = ",".join(str(uid) for uid in chunk if isinstance(uid, (int, str)))
-            if not chunk_str:
-                continue
-
-            params_u = {
-                'user_ids': chunk_str,
-                'fields': 'last_seen,can_write_private_message,counters,last_name,first_name',
-                'access_token': token,
-                'v': '5.131'
-            }
-            try:
-                async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
-                    data_u = await resp_u.json()
-                    res_items = data_u.get('response', [])
-                    if isinstance(res_items, list):
-                        friends_data.extend(res_items)
-            except Exception as e:
-                print(f"Ошибка получения пакета друзей: {e}")
+        chunk_size = 25
+        
+        # Получаем данные пакетами по 25 друзей за раз через execute
+        for i in range(0, len(friend_ids), chunk_size * 3):
+            sub_chunks = [friend_ids[j:j + chunk_size] for j in range(i, min(i + chunk_size * 3, len(friend_ids)), chunk_size)]
+            tasks = [fetch_vk_user_details_via_execute(session, token, sub_c) for sub_c in sub_chunks]
+            
+            results = await asyncio.gather(*tasks)
+            for res_item in results:
+                if isinstance(res_item, list):
+                    friends_data.extend(res_item)
+            
+            await asyncio.sleep(0.3)
 
     now_ts = datetime.now().timestamp()
 
@@ -723,7 +744,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         last_name = f.get('last_name', '').strip()
         full_name = f"{first_name} {last_name}".strip()
 
-        # Числовая ссылка
+        # Строго числовая ссылка
         url = f"https://vk.com/id{f_id}"
 
         pms_open = f.get('can_write_private_message', 0) == 1
@@ -736,7 +757,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
         item = {'url': url, 'name': full_name, 'friends_cnt': friends_cnt}
 
-        # Пользователи одновременно онлайн и с открытым ЛС
+        # Только пользователи одновременно онлайн и с открытым ЛС
         if is_recent_online and pms_open:
             recent_online_open.append(item)
 
