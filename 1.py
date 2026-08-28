@@ -563,7 +563,7 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
 
 async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
-    """Выполняет VKScript execute для получения точных счетчиков counters у списка пользователей"""
+    """Выполняет VKScript execute для получения точных счетчиков counters у каждого пользователя"""
     code = f"""
     var ids = {json.dumps(user_ids_chunk)};
     var i = 0;
@@ -715,11 +715,10 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             if not friend_ids:
                 return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
 
-        # Шаг 4: Получаем информацию о каждом друге (включая counters.friends) через VKScript execute
+        # Шаг 4: Получаем информацию о каждом друге через VKScript execute
         friends_data = []
         chunk_size = 25
         
-        # Получаем данные пакетами по 25 друзей за раз через execute
         for i in range(0, len(friend_ids), chunk_size * 3):
             sub_chunks = [friend_ids[j:j + chunk_size] for j in range(i, min(i + chunk_size * 3, len(friend_ids)), chunk_size)]
             tasks = [fetch_vk_user_details_via_execute(session, token, sub_c) for sub_c in sub_chunks]
@@ -733,8 +732,19 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
     now_ts = datetime.now().timestamp()
 
-    recent_online_open, open_pms, closed_pms, same_surname = [], [], [], []
+    recent_online = []
+    open_pms = []
+    closed_pms = []
+    same_surname = []
 
+    # Расчет максимальной длины имени для идеального выравнивания столбцов
+    all_names = [f"{f.get('first_name', '').strip()} {f.get('last_name', '').strip()}".strip() for f in friends_data if isinstance(f, dict)]
+    max_name_len = max([len(n) for n in all_names], default=20)
+
+    # Запоминаем ID, кто попал в «Онлайн», чтобы не дублировать их ниже
+    seen_ids = set()
+
+    # Проход 1: Сбор онлайн (за последние 15 минут)
     for f in friends_data:
         if not isinstance(f, dict):
             continue
@@ -744,7 +754,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         last_name = f.get('last_name', '').strip()
         full_name = f"{first_name} {last_name}".strip()
 
-        # Строго числовая ссылка
         url = f"https://vk.com/id{f_id}"
 
         pms_open = f.get('can_write_private_message', 0) == 1
@@ -755,59 +764,72 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
         is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
 
-        item = {'url': url, 'name': full_name, 'friends_cnt': friends_cnt}
+        item = {'id': f_id, 'url': url, 'name': full_name, 'friends_cnt': friends_cnt, 'pms_open': pms_open}
 
-        # Только пользователи одновременно онлайн и с открытым ЛС
-        if is_recent_online and pms_open:
-            recent_online_open.append(item)
+        if is_recent_online:
+            recent_online.append(item)
+            seen_ids.add(f_id)
 
-        if pms_open:
-            open_pms.append(item)
-        else:
-            closed_pms.append(item)
+    # Проход 2: Сбор открытых/закрытых ЛС (исключая тех, кто уже в онлайн)
+    for f in friends_data:
+        if not isinstance(f, dict):
+            continue
+
+        f_id = f.get('id')
+        first_name = f.get('first_name', '').strip()
+        last_name = f.get('last_name', '').strip()
+        full_name = f"{first_name} {last_name}".strip()
+
+        url = f"https://vk.com/id{f_id}"
+        pms_open = f.get('can_write_private_message', 0) == 1
+        counters = f.get('counters', {})
+        friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
+
+        item = {'id': f_id, 'url': url, 'name': full_name, 'friends_cnt': friends_cnt, 'pms_open': pms_open}
+
+        if f_id not in seen_ids:
+            if pms_open:
+                open_pms.append(item)
+            else:
+                closed_pms.append(item)
 
         if target_last_name_lower and last_name.lower() == target_last_name_lower:
             same_surname.append(item)
 
     # Сортировка по возрастанию количества друзей (от меньшего к большему)
-    recent_online_open.sort(key=lambda x: x['friends_cnt'])
+    recent_online.sort(key=lambda x: x['friends_cnt'])
     open_pms.sort(key=lambda x: x['friends_cnt'])
     closed_pms.sort(key=lambda x: x['friends_cnt'])
     same_surname.sort(key=lambda x: x['friends_cnt'])
 
-    lines = [
-        "==================================================",
-        "ПАРСИНГ ДРУЗЕЙ ВКОНТАКТЕ",
-        f"Целевой профиль: {target_full_name} (https://vk.com/id{target_id})",
-        f"Всего друзей в списке: {len(friends_data)}",
-        "==================================================\n"
-    ]
+    # Чистая шапка: Имя Фамилия и ссылка
+    lines = [f"{target_full_name} https://vk.com/id{target_id}\n"]
 
-    lines.append(f"Пользователи онлайн с открытыми ЛС и были в сети в течение последних 15 минут ({len(recent_online_open)} чел):")
-    if recent_online_open:
-        for x in recent_online_open:
-            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+    lines.append("Пользователи онлайн с открытыми ЛС в течение последних 15 минут:")
+    if recent_online:
+        for x in recent_online:
+            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
-    lines.append(f"\nПользователи с открытым ЛС ({len(open_pms)} чел):")
+    lines.append("\nПользователи с открытым ЛС:")
     if open_pms:
         for x in open_pms:
-            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
-    lines.append(f"\nПользователи с закрытым ЛС ({len(closed_pms)} чел):")
+    lines.append("\nПользователи с закрытым ЛС:")
     if closed_pms:
         for x in closed_pms:
-            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
-    lines.append(f"\nОднофамильцы ({len(same_surname)} чел):")
+    lines.append("\nОднофамильцы:")
     if same_surname:
         for x in same_surname:
-            lines.append(f"{x['url']} | {x['name']} | {x['friends_cnt']} |")
+            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
@@ -815,7 +837,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         'target_name': target_full_name,
         'target_id': target_id,
         'total': len(friends_data),
-        'recent_open': len(recent_online_open),
+        'recent_open': len(recent_online),
         'open_pms': len(open_pms),
         'closed_pms': len(closed_pms),
         'same_surname': len(same_surname)
