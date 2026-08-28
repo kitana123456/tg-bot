@@ -732,19 +732,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
     now_ts = datetime.now().timestamp()
 
-    recent_online = []
-    open_pms = []
-    closed_pms = []
-    same_surname = []
-
-    # Расчет максимальной длины имени для идеального выравнивания столбцов
-    all_names = [f"{f.get('first_name', '').strip()} {f.get('last_name', '').strip()}".strip() for f in friends_data if isinstance(f, dict)]
-    max_name_len = max([len(n) for n in all_names], default=20)
-
-    # Запоминаем ID, кто попал в «Онлайн», чтобы не дублировать их ниже
-    seen_ids = set()
-
-    # Проход 1: Сбор онлайн (за последние 15 минут)
+    all_items = []
     for f in friends_data:
         if not isinstance(f, dict):
             continue
@@ -764,37 +752,43 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
         is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
 
-        item = {'id': f_id, 'url': url, 'name': full_name, 'friends_cnt': friends_cnt, 'pms_open': pms_open}
+        all_items.append({
+            'id': f_id,
+            'url': url,
+            'name': full_name,
+            'friends_cnt': friends_cnt,
+            'pms_open': pms_open,
+            'is_recent_online': is_recent_online,
+            'last_name': last_name
+        })
 
-        if is_recent_online:
-            recent_online.append(item)
-            seen_ids.add(f_id)
+    # Динамический расчет максимальной длины ссылки и имени для идеально ровной вертикальной таблицы
+    max_url_len = max([len(x['url']) for x in all_items], default=25)
+    max_name_len = max([len(x['name']) for x in all_items], default=20)
 
-    # Проход 2: Сбор открытых/закрытых ЛС (исключая тех, кто уже в онлайн)
-    for f in friends_data:
-        if not isinstance(f, dict):
-            continue
+    recent_online = []
+    open_pms = []
+    closed_pms = []
+    same_surname = []
 
-        f_id = f.get('id')
-        first_name = f.get('first_name', '').strip()
-        last_name = f.get('last_name', '').strip()
-        full_name = f"{first_name} {last_name}".strip()
+    seen_ids = set()
 
-        url = f"https://vk.com/id{f_id}"
-        pms_open = f.get('can_write_private_message', 0) == 1
-        counters = f.get('counters', {})
-        friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
+    # Проход 1: Сбор всех, кто онлайн за последние 15 минут (с открытым и закрытым ЛС)
+    for x in all_items:
+        if x['is_recent_online']:
+            recent_online.append(x)
+            seen_ids.add(x['id'])
 
-        item = {'id': f_id, 'url': url, 'name': full_name, 'friends_cnt': friends_cnt, 'pms_open': pms_open}
-
-        if f_id not in seen_ids:
-            if pms_open:
-                open_pms.append(item)
+    # Проход 2: Сбор оставшихся пользователей (чтобы не повторялись с теми, кто уже в Онлайн)
+    for x in all_items:
+        if x['id'] not in seen_ids:
+            if x['pms_open']:
+                open_pms.append(x)
             else:
-                closed_pms.append(item)
+                closed_pms.append(x)
 
-        if target_last_name_lower and last_name.lower() == target_last_name_lower:
-            same_surname.append(item)
+        if target_last_name_lower and x['last_name'].lower() == target_last_name_lower:
+            same_surname.append(x)
 
     # Сортировка по возрастанию количества друзей (от меньшего к большему)
     recent_online.sort(key=lambda x: x['friends_cnt'])
@@ -802,34 +796,34 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     closed_pms.sort(key=lambda x: x['friends_cnt'])
     same_surname.sort(key=lambda x: x['friends_cnt'])
 
-    # Чистая шапка: Имя Фамилия и ссылка
+    # Шапка: Имя и Ссылка
     lines = [f"{target_full_name} https://vk.com/id{target_id}\n"]
 
-    lines.append("Пользователи онлайн с открытыми ЛС в течение последних 15 минут:")
+    lines.append("Пользователи онлайн в течение последних 15 минут:")
     if recent_online:
         for x in recent_online:
-            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
     lines.append("\nПользователи с открытым ЛС:")
     if open_pms:
         for x in open_pms:
-            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
     lines.append("\nПользователи с закрытым ЛС:")
     if closed_pms:
         for x in closed_pms:
-            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
     lines.append("\nОднофамильцы:")
     if same_surname:
         for x in same_surname:
-            lines.append(f"{x['url']} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
     else:
         lines.append("Нет пользователей")
 
@@ -1442,7 +1436,7 @@ async def process_vk_target(message: types.Message, state: FSMContext):
         f"<b>Результаты парсинга друзей VK:</b>\n\n"
         f"Профиль: <b>{html.escape(stats['target_name'])}</b> (https://vk.com/id{stats['target_id']})\n"
         f"- Всего друзей: <b>{stats['total']}</b>\n"
-        f"- Онлайн с открытым ЛС (15 мин): <b>{stats['recent_open']}</b>\n"
+        f"- Онлайн (15 мин): <b>{stats['recent_open']}</b>\n"
         f"- С открытым ЛС: <b>{stats['open_pms']}</b>\n"
         f"- С закрытым ЛС: <b>{stats['closed_pms']}</b>\n"
         f"- Однофамильцы: <b>{stats['same_surname']}</b>"
