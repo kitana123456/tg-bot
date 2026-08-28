@@ -663,10 +663,9 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         target_full_name = f"{target_first_name} {target_last_name}".strip()
         target_last_name_lower = target_last_name.strip().lower()
 
-        # Шаг 3: Запрос списка друзей
+        # Шаг 3: Получение списка ID друзей целевого пользователя
         params_friends = {
             'user_id': target_id,
-            'fields': 'last_seen,can_write_private_message,counters,last_name,first_name',
             'access_token': token,
             'v': '5.131'
         }
@@ -682,21 +681,49 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                     return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'.", None
                 return False, f"Ошибка VK API ({code}): {msg}", None
 
-            friends_data = data.get('response', {}).get('items', [])
-            if not friends_data:
+            friends_response = data.get('response', {})
+            friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
+            if not friend_ids:
                 return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
+
+        # Шаг 4: Получаем информацию о каждом друге (включая counters.friends) через users.get пакетами
+        friends_data = []
+        chunk_size = 300
+        for i in range(0, len(friend_ids), chunk_size):
+            chunk = friend_ids[i:i + chunk_size]
+            chunk_str = ",".join(str(uid) for uid in chunk if isinstance(uid, (int, str)))
+            if not chunk_str:
+                continue
+
+            params_u = {
+                'user_ids': chunk_str,
+                'fields': 'last_seen,can_write_private_message,counters,last_name,first_name',
+                'access_token': token,
+                'v': '5.131'
+            }
+            try:
+                async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
+                    data_u = await resp_u.json()
+                    res_items = data_u.get('response', [])
+                    if isinstance(res_items, list):
+                        friends_data.extend(res_items)
+            except Exception as e:
+                print(f"Ошибка получения пакета друзей: {e}")
 
     now_ts = datetime.now().timestamp()
 
     recent_online_open, open_pms, closed_pms, same_surname = [], [], [], []
 
     for f in friends_data:
+        if not isinstance(f, dict):
+            continue
+
         f_id = f.get('id')
         first_name = f.get('first_name', '').strip()
         last_name = f.get('last_name', '').strip()
         full_name = f"{first_name} {last_name}".strip()
 
-        # Строго числовая ссылка для ровности текста
+        # Числовая ссылка
         url = f"https://vk.com/id{f_id}"
 
         pms_open = f.get('can_write_private_message', 0) == 1
@@ -709,7 +736,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
         item = {'url': url, 'name': full_name, 'friends_cnt': friends_cnt}
 
-        # Только пользователи одновременно онлайн и с открытым ЛС
+        # Пользователи одновременно онлайн и с открытым ЛС
         if is_recent_online and pms_open:
             recent_online_open.append(item)
 
@@ -1529,7 +1556,7 @@ async def run_account_checker(callback: types.CallbackQuery, state: FSMContext):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if has_yellow:
         kb.inline_keyboard.append(
-            [InlineKeyboardButton(text="Апелляция для ограниченных [WARN]", callback_data="appeal_all_yellow")])
+            [InlineKeyboardButton(text="Апелляция для всех [WARN]", callback_data="appeal_all_yellow")])
     if has_red:
         kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить невалид [ERR]", callback_data="clean_dead_accs")])
 
