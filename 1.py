@@ -57,6 +57,8 @@ SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 VK_TOKEN = os.getenv("VK_TOKEN", "")
+VK_LOGIN = os.getenv("VK_LOGIN", "")
+VK_PASSWORD = os.getenv("VK_PASSWORD", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
@@ -522,7 +524,7 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (ПОДДЕРЖКА ВСЕХ ССЫЛОК)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (С АВТО-ВХОДОМ ПО ЛОГИНУ И ПАРОЛЮ)
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -562,10 +564,50 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     return []
 
 
+async def get_vk_token_by_password(login: str, password: str) -> tuple[bool, str]:
+    """Автоматическая авторизация ВКонтакте по логину и паролю"""
+    url = "https://oauth.vk.com/token"
+    params = {
+        "grant_type": "password",
+        "client_id": "2685278",                  # Kate Mobile App ID
+        "client_secret": "lxhP2A2idW1A93td31F2",  # Kate Mobile Secret
+        "username": login.strip(),
+        "password": password.strip(),
+        "scope": "friends,offline",
+        "v": "5.131"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.get(url, params=params) as resp:
+                data = await resp.json()
+                if "access_token" in data:
+                    return True, data["access_token"]
+
+                if "error" in data:
+                    err = data.get("error")
+                    err_desc = data.get("error_description", "")
+                    if err == "need_validation":
+                        return False, "На аккаунте ВК включена двухфакторка (2FA). Для авто-входа отключите 2FA в ВК или укажите токен вручную."
+                    return False, f"Ошибка входа ВК: {err_desc or err}"
+
+                return False, "Не удалось войти в ВК по логину и паролю."
+        except Exception as e:
+            return False, f"Ошибка подключения при входе в ВК: {e}"
+
+
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
-    token = vk_token.strip().strip('"').strip("'")
+    token = vk_token.strip().strip('"').strip("'") if vk_token else ""
+
+    # Если токен не указан, но есть логин и пароль — заходим автоматически!
     if not token:
-        return False, "VK_TOKEN не указан. Укажите VK_TOKEN в файле .env или Variables."
+        if VK_LOGIN and VK_PASSWORD:
+            ok, token_or_err = await get_vk_token_by_password(VK_LOGIN, VK_PASSWORD)
+            if not ok:
+                return False, token_or_err
+            token = token_or_err
+        else:
+            return False, "Не указан VK_TOKEN или VK_LOGIN/VK_PASSWORD в файле .env!"
 
     candidates = extract_vk_candidates(target_raw)
     if not candidates or not candidates[0]:
@@ -575,32 +617,35 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         target_user = None
         last_api_error = None
 
-        # Шаг 1: Пробуем найти профиль через users.get по всем сгенерированным кандидатам
+        # Шаг 1: Пробуем найти профиль через users.get
         for cand in candidates:
-            params = {
-                'user_ids': cand,
-                'fields': 'last_name,first_name,deactivated',
-                'access_token': token,
-                'v': '5.131'
-            }
-            try:
-                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-                    data = await resp.json()
-                    if 'error' in data:
-                        err = data['error']
-                        code = err.get('error_code')
-                        msg = err.get('error_msg')
-                        last_api_error = f"VK API Error ({code}): {msg}"
-                        continue
+            for param_name in ['user_ids', 'user_id']:
+                params = {
+                    param_name: cand,
+                    'fields': 'last_name,first_name,deactivated',
+                    'access_token': token,
+                    'v': '5.131'
+                }
+                try:
+                    async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                        data = await resp.json()
+                        if 'error' in data:
+                            err = data['error']
+                            code = err.get('error_code')
+                            msg = err.get('error_msg')
+                            last_api_error = f"VK API Error ({code}): {msg}"
+                            continue
 
-                    res_list = data.get('response', [])
-                    if res_list and isinstance(res_list, list) and len(res_list) > 0:
-                        target_user = res_list[0]
-                        break
-            except Exception as e:
-                last_api_error = f"Ошибка сети при запросе к VK API: {e}"
+                        res_list = data.get('response', [])
+                        if isinstance(res_list, list) and len(res_list) > 0:
+                            target_user = res_list[0]
+                            break
+                except Exception as e:
+                    last_api_error = f"Ошибка сети: {e}"
+            if target_user:
+                break
 
-        # Шаг 2: Если не нашли напрямую через users.get, распознаем через utils.resolveScreenName
+        # Шаг 2: Если не нашли напрямую, пробуем через utils.resolveScreenName
         if not target_user:
             for cand in candidates:
                 params_res = {
@@ -633,17 +678,17 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                                 async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
                                     data_u = await resp_u.json()
                                     res_list = data_u.get('response', [])
-                                    if res_list and isinstance(res_list, list) and len(res_list) > 0:
+                                    if isinstance(res_list, list) and len(res_list) > 0:
                                         target_user = res_list[0]
                                         break
                             elif obj_type in ['group', 'page', 'event']:
-                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на личный профиль пользователя."
+                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека."
                 except Exception as e:
-                    last_api_error = f"Ошибка сети при запросе к VK API: {e}"
+                    last_api_error = f"Ошибка сети: {e}"
 
         if not target_user:
             if last_api_error:
-                return False, f"Ошибка от VK API: {last_api_error}. Проверьте правильность токена VK_TOKEN."
+                return False, f"Ошибка от VK API: {last_api_error}."
             return False, f"Пользователь VK по запросу '{target_raw}' не найден. Проверьте ссылку или ID."
 
         if 'deactivated' in target_user:
@@ -652,7 +697,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         target_id = target_user['id']
         target_last_name = target_user.get('last_name', '').strip().lower()
 
-        # Шаг 3: Запрос списка друзей пользователя
+        # Шаг 3: Запрос списка друзей
         params_friends = {
             'user_id': target_id,
             'fields': 'last_seen,can_write_private_message,counters,domain,last_name,first_name',
@@ -667,8 +712,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
                 msg = err.get('error_msg')
                 if code in [15, 30]:
                     return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK."
-                if code in [5, 28]:
-                    return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'."
                 return False, f"Ошибка VK API ({code}): {msg}"
 
             friends_data = data.get('response', {}).get('items', [])
@@ -677,10 +720,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
 
     now_ts = datetime.now().timestamp()
 
-    recent_online = []
-    open_pms = []
-    closed_pms = []
-    same_surname = []
+    recent_online, open_pms, closed_pms, same_surname = [], [], [], []
 
     for f in friends_data:
         f_id = f.get('id')
@@ -690,7 +730,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         url = f"https://vk.com/{domain}"
 
         pms_open = f.get('can_write_private_message', 0) == 1
-
         counters = f.get('counters', {})
         friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
 
@@ -698,58 +737,33 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
         last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
         is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
 
-        item = {
-            'url': url,
-            'name': f"{first_name} {last_name}".strip(),
-            'friends_cnt': friends_cnt
-        }
+        item = {'url': url, 'name': f"{first_name} {last_name}".strip(), 'friends_cnt': friends_cnt}
 
         if is_recent_online:
             recent_online.append(item)
-
         if pms_open:
             open_pms.append(item)
         else:
             closed_pms.append(item)
-
         if target_last_name and last_name.strip().lower() == target_last_name:
             same_surname.append(item)
 
-    # Сортировка по возрастанию количества друзей (от меньшего к большему)
     recent_online.sort(key=lambda x: x['friends_cnt'])
     open_pms.sort(key=lambda x: x['friends_cnt'])
     closed_pms.sort(key=lambda x: x['friends_cnt'])
     same_surname.sort(key=lambda x: x['friends_cnt'])
 
-    lines = []
-
-    lines.append("=== В СЕТИ ПОСЛЕДНИЕ 15 МИНУТ ===")
-    if recent_online:
-        for x in recent_online:
-            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
-    else:
-        lines.append("Нет пользователей")
+    lines = ["=== В СЕТИ ПОСЛЕДНИЕ 15 МИНУТ ==="]
+    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in recent_online] or ["Нет пользователей"])
 
     lines.append("\n=== С ОТКРЫТЫМ ЛС ===")
-    if open_pms:
-        for x in open_pms:
-            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
-    else:
-        lines.append("Нет пользователей")
+    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in open_pms] or ["Нет пользователей"])
 
     lines.append("\n=== С ЗАКРЫТЫМ ЛС ===")
-    if closed_pms:
-        for x in closed_pms:
-            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
-    else:
-        lines.append("Нет пользователей")
+    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in closed_pms] or ["Нет пользователей"])
 
     lines.append("\n=== ОДНОФАМИЛЬЦЫ ===")
-    if same_surname:
-        for x in same_surname:
-            lines.append(f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}")
-    else:
-        lines.append("Нет пользователей")
+    lines.extend([f"{x['url']} | {x['name']} | Друзей: {x['friends_cnt']}" for x in same_surname] or ["Нет пользователей"])
 
     return True, "\n".join(lines)
 
@@ -1316,10 +1330,12 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     if not await check_access(callback):
         return
 
-    if not VK_TOKEN:
+    # Проверяем либо наличие VK_TOKEN, либо наличие VK_LOGIN и VK_PASSWORD
+    if not VK_TOKEN and not (VK_LOGIN and VK_PASSWORD):
         await callback.message.answer(
-            "VK_TOKEN не указан в файле .env или в настройках Variables на Railway.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+            "Не указаны данные авторизации ВКонтакте.\nУкажите `VK_TOKEN` или комбинацию `VK_LOGIN` и `VK_PASSWORD` в настройках Variables на Railway.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="Markdown"
         )
         return
 
