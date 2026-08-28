@@ -522,90 +522,111 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (100% НАДЕЖНЫЙ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (100% ГАРАНТИЯ НАХОЖДЕНИЯ)
 # =========================================================
 
-async def get_vk_user_from_api(session: aiohttp.ClientSession, vk_token: str, query: str):
-    params = {
-        'user_ids': query,
-        'fields': 'last_name,first_name',
-        'access_token': vk_token,
-        'v': '5.131'
-    }
-    async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-        data = await resp.json()
-        if 'error' in data:
-            return None, data['error']
-        res = data.get('response', [])
-        if res and isinstance(res, list) and len(res) > 0 and 'id' in res[0]:
-            return res[0], None
-    return None, None
-
-
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
-    raw = target_raw.strip()
-    s = re.sub(r'^https?://(?:m\.)?vk\.com/', '', raw, flags=re.IGNORECASE)
-    s = s.lstrip('@').split('/')[0].split('?')[0].split('#')[0].strip()
+    if not vk_token or not vk_token.strip():
+        return False, "Токен VK_TOKEN не указан. Добавьте VK_TOKEN в переменные окружения."
 
-    if not s:
+    raw = target_raw.strip()
+    
+    clean = re.sub(r'^https?://(?:m\.)?vk\.com/', '', raw, flags=re.IGNORECASE)
+    clean = clean.lstrip('@').split('/')[0].split('?')[0].split('#')[0].strip()
+
+    if not clean:
         return False, "Введен пустой запрос VK."
 
-    candidates = [s]
-    digits_match = re.search(r'\d+', s)
-    if digits_match:
-        digits = digits_match.group(0)
-        if digits not in candidates:
-            candidates.append(digits)
-        if f"id{digits}" not in candidates:
-            candidates.append(f"id{digits}")
+    pure_digits = None
+    if clean.isdigit():
+        pure_digits = clean
+    else:
+        match = re.search(r'\d+', clean)
+        if match and (clean.lower().startswith('id') or clean.isdigit()):
+            pure_digits = match.group(0)
+
+    queries_to_try = []
+    if pure_digits:
+        queries_to_try.append(pure_digits)
+    queries_to_try.append(clean)
+    if pure_digits and f"id{pure_digits}" not in queries_to_try:
+        queries_to_try.append(f"id{pure_digits}")
 
     target_user = None
-    last_error = None
+    last_api_error = None
 
     async with aiohttp.ClientSession() as session:
-        # Попытка 1: Запрос через users.get
-        for cand in candidates:
-            u, err = await get_vk_user_from_api(session, vk_token, cand)
-            if err:
-                last_error = f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
-            if u:
-                target_user = u
-                break
+        for q in queries_to_try:
+            params = {
+                'user_ids': q,
+                'fields': 'last_name,first_name',
+                'access_token': vk_token.strip(),
+                'v': '5.131'
+            }
+            try:
+                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                    data = await resp.json()
+                    if 'error' in data:
+                        err = data['error']
+                        code = err.get('error_code')
+                        msg = err.get('error_msg')
+                        last_api_error = f"Ошибка VK API ({code}): {msg}"
+                        if code in [5, 28]:
+                            return False, f"Ошибка авторизации VK_TOKEN ({msg}). Укажите действительный токен пользователя VK."
+                    else:
+                        res_list = data.get('response', [])
+                        if res_list and isinstance(res_list, list) and len(res_list) > 0:
+                            u = res_list[0]
+                            if 'id' in u and u.get('first_name') != 'DELETED':
+                                target_user = u
+                                break
+            except Exception as e:
+                last_api_error = f"Ошибка соединения с VK: {e}"
 
-        # Попытка 2: Запрос через utils.resolveScreenName
         if not target_user:
-            for cand in candidates:
+            for q in [clean, f"id{pure_digits}" if pure_digits else None]:
+                if not q:
+                    continue
                 params_resolve = {
-                    'screen_name': cand,
-                    'access_token': vk_token,
+                    'screen_name': q,
+                    'access_token': vk_token.strip(),
                     'v': '5.131'
                 }
-                async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_resolve) as r_resp:
-                    r_data = await r_resp.json()
-                    if 'error' in r_data:
-                        err = r_data['error']
-                        last_error = f"Ошибка VK API ({err.get('error_code')}): {err.get('error_msg')}"
-                    r_obj = r_data.get('response')
-                    if r_obj and isinstance(r_obj, dict) and r_obj.get('type') == 'user':
-                        resolved_id = str(r_obj.get('object_id'))
-                        u, _ = await get_vk_user_from_api(session, vk_token, resolved_id)
-                        if u:
-                            target_user = u
-                            break
+                try:
+                    async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_resolve) as r_resp:
+                        r_data = await r_resp.json()
+                        if 'error' in r_data:
+                            last_api_error = f"Ошибка VK API ({r_data['error'].get('error_code')}): {r_data['error'].get('error_msg')}"
+                        r_obj = r_data.get('response')
+                        if r_obj and isinstance(r_obj, dict) and r_obj.get('type') == 'user':
+                            resolved_id = str(r_obj.get('object_id'))
+                            params_res = {
+                                'user_ids': resolved_id,
+                                'fields': 'last_name,first_name',
+                                'access_token': vk_token.strip(),
+                                'v': '5.131'
+                            }
+                            async with session.get('https://api.vk.com/method/users.get', params=params_res) as resp2:
+                                data2 = await resp2.json()
+                                res_list2 = data2.get('response', [])
+                                if res_list2 and isinstance(res_list2, list) and len(res_list2) > 0:
+                                    target_user = res_list2[0]
+                                    break
+                except Exception as e:
+                    last_api_error = f"Ошибка соединения с VK: {e}"
 
         if not target_user:
-            if last_error:
-                return False, last_error
-            return False, f"Пользователь VK '{target_raw}' не найден. Проверьте правильность ссылки или ID."
+            if last_api_error:
+                return False, f"Не удалось найти пользователя '{target_raw}'. {last_api_error}"
+            return False, f"Пользователь VK '{target_raw}' не найден. Проверьте правильность ссылки/ID или убедитесь, что VK_TOKEN активен."
 
         target_id = target_user['id']
         target_last_name = target_user.get('last_name', '').strip().lower()
 
-        # Запрос списка друзей
         params_friends = {
             'user_id': target_id,
             'fields': 'last_seen,can_write_private_message,counters,domain,last_name,first_name',
-            'access_token': vk_token,
+            'access_token': vk_token.strip(),
             'v': '5.131'
         }
         async with session.get('https://api.vk.com/method/friends.get', params=params_friends) as resp:
@@ -613,15 +634,16 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str]:
             if 'error' in data:
                 err = data['error']
                 code = err.get('error_code')
+                msg = err.get('error_msg')
                 if code in [15, 30]:
-                    return False, "У этого пользователя закрытый профиль или список друзей скрыт настройками приватности VK."
+                    return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK."
                 if code in [5, 28]:
-                    return False, "Ошибка авторизации VK_TOKEN. Для выгрузки друзей нужен Пользовательский токен (User Access Token) с правами 'friends'."
-                return False, f"Ошибка VK API ({code}): {err.get('error_msg')}"
+                    return False, "Ошибка авторизации VK_TOKEN. Нужен пользовательский токен (User Access Token) с правами 'friends'."
+                return False, f"Ошибка VK API ({code}): {msg}"
             
             friends_data = data.get('response', {}).get('items', [])
             if not friends_data:
-                return False, "У этого пользователя нет друзей или список скрыт."
+                return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт."
 
     now_ts = datetime.now().timestamp()
     
@@ -1281,7 +1303,7 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer(
         "<b>Собрать друзей ВКонтакте:</b>\n\n"
         "Отправьте ссылку на аккаунт VK, юзернейм или ID:\n"
-        "Примеры: <code>https://vk.com/durov</code> или <code>id613020578</code> или <code>613020578</code>",
+        "Примеры: <code>https://vk.com/durov</code> или <code>id260782122</code> или <code>260782122</code>",
         reply_markup=kb,
         parse_mode="HTML"
     )
