@@ -1685,16 +1685,16 @@ async def ask_target_user_for_funstat(callback: types.CallbackQuery, state: FSMC
 @dp.message(FunStatSearchSG.waiting_for_target_user, F.text)
 async def process_funstat_search(message: types.Message, state: FSMContext):
     target_raw = message.text.strip()
-    status_msg = await message.answer("Сбор информации и сканирование чатов...")
+    status_msg = await message.answer("Выполняется глобальный поиск по Telegram...")
 
     client, should_disconnect = await get_parser_client(message.from_user.id)
     if not client:
-        await status_msg.edit_text("Ошибка: Нет подключенных аккаунтов.")
+        await status_msg.edit_text("Ошибка: Нет подключенных аккаунтов. Добавьте аккаунт через главное меню.")
         await state.clear()
         return
 
     try:
-        clean_target = target_raw.lstrip("@")
+        clean_target = target_raw.lstrip("@").strip()
         target_user = None
 
         try:
@@ -1707,77 +1707,99 @@ async def process_funstat_search(message: types.Message, state: FSMContext):
 
         target_id = target_user.id if target_user else (int(clean_target) if clean_target.isdigit() else 0)
         target_name = f"{getattr(target_user, 'first_name', '') or ''} {getattr(target_user, 'last_name', '') or ''}".strip() if target_user else target_raw
-        target_username = f"@{target_user.username}" if (target_user and getattr(target_user, 'username', None)) else target_raw
+        if not target_name:
+            target_name = target_raw
+        target_username = f"@{target_user.username}" if (target_user and getattr(target_user, 'username', None)) else f"@{clean_target}"
 
-        found_messages = search_user_messages_in_db(target_id, target_username)
+        found_messages = []
         chats_stats = {}
-        for m in found_messages:
-            chats_stats[m['chat_title']] = chats_stats.get(m['chat_title'], 0) + 1
+        seen_msg_keys = set()
 
-        found_chats = set()
+        def add_found_message(chat_title, msg_link, dt_str, text_val):
+            key = f"{msg_link}"
+            if key not in seen_msg_keys:
+                seen_msg_keys.add(key)
+                item = {
+                    'chat_title': chat_title,
+                    'msg_link': msg_link,
+                    'date': dt_str,
+                    'text': text_val.replace("\n", " ")
+                }
+                found_messages.append(item)
+                chats_stats[chat_title] = chats_stats.get(chat_title, 0) + 1
+                if target_id > 0:
+                    save_indexed_message(target_id, target_username, chat_title, msg_link, text_val)
 
-        if target_user:
+        # 1. Поиск по сохраненной локальной базе SQLite
+        db_msgs = search_user_messages_in_db(target_id, target_username)
+        for m in db_msgs:
+            add_found_message(m['chat_title'], m['msg_link'], m['date'], m['text'])
+
+        # 2. ГЛОБАЛЬНЫЙ ПОИСК ПО ВСЕМУ TELEGRAM (iter_messages с entity=None)
+        search_queries = [f"@{clean_target}", clean_target]
+        if target_user and getattr(target_user, 'first_name', None):
+            search_queries.append(target_user.first_name)
+
+        for sq in search_queries:
+            if not sq or len(sq) < 2:
+                continue
+
             try:
-                res_common = await client(GetCommonChatsRequest(user_id=target_user, max_id=0, limit=100))
-                if hasattr(res_common, 'chats'):
-                    for c in res_common.chats:
-                        found_chats.add(c)
-            except Exception:
-                pass
+                # entity=None задействует глобальный серверный поиск Telegram
+                async for msg in client.iter_messages(None, search=sq, limit=100):
+                    if not msg or not msg.text:
+                        continue
 
-        search_keywords = ["чат", "обсуждение", "chat", "group", "forum", "talk"]
-        for kw in search_keywords:
-            try:
-                res_search = await client(SearchContactsRequest(q=kw, limit=20))
-                if hasattr(res_search, 'chats'):
-                    for c in res_search.chats:
-                        if getattr(c, 'broadcast', False) is False:
-                            found_chats.add(c)
-            except Exception:
-                pass
+                    chat_obj = msg.chat
+                    if not chat_obj:
+                        continue
 
+                    chat_title = getattr(chat_obj, 'title', 'Публичный чат')
+                    chat_un = getattr(chat_obj, 'username', None)
+
+                    if chat_un:
+                        msg_link = f"https://t.me/{chat_un}/{msg.id}"
+                    else:
+                        clean_cid = str(chat_obj.id).replace("-100", "")
+                        msg_link = f"https://t.me/c/{clean_cid}/{msg.id}"
+
+                    dt_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else "Неизвестно"
+                    add_found_message(chat_title, msg_link, dt_str, msg.text)
+
+            except Exception as e:
+                print(f"Ошибка глобального поиска {sq}: {e}")
+
+        # 3. Поиск по текущим диалогам аккаунта
         try:
             dialogs = await client.get_dialogs(limit=50)
             for d in dialogs:
-                if (d.is_group or d.is_channel) and getattr(d.entity, 'broadcast', False) is False:
-                    found_chats.add(d.entity)
+                if d.is_group or d.is_channel:
+                    try:
+                        c_title = getattr(d.entity, 'title', 'Чат')
+                        c_un = getattr(d.entity, 'username', None)
+
+                        if target_user:
+                            async for msg in client.iter_messages(d.entity, from_user=target_user, limit=30):
+                                if not msg or not msg.text:
+                                    continue
+
+                                if c_un:
+                                    msg_link = f"https://t.me/{c_un}/{msg.id}"
+                                else:
+                                    clean_cid = str(d.entity.id).replace("-100", "")
+                                    msg_link = f"https://t.me/c/{clean_cid}/{msg.id}"
+
+                                dt_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else "Неизвестно"
+                                add_found_message(c_title, msg_link, dt_str, msg.text)
+                    except Exception:
+                        continue
         except Exception:
             pass
 
-        if target_user:
-            for chat_entity in found_chats:
-                try:
-                    chat_title = getattr(chat_entity, 'title', 'Чат')
-                    chat_un = getattr(chat_entity, 'username', None)
-
-                    async for msg in client.iter_messages(chat_entity, from_user=target_user, limit=30):
-                        if not msg or not msg.text:
-                            continue
-
-                        if chat_un:
-                            msg_link = f"https://t.me/{chat_un}/{msg.id}"
-                        else:
-                            clean_cid = str(chat_entity.id).replace("-100", "")
-                            msg_link = f"https://t.me/c/{clean_cid}/{msg.id}"
-
-                        dt_str = msg.date.strftime("%d.%m.%Y %H:%M") if msg.date else "Неизвестно"
-                        
-                        item = {
-                            'chat_title': chat_title,
-                            'msg_link': msg_link,
-                            'date': dt_str,
-                            'text': msg.text.replace("\n", " ")
-                        }
-
-                        if item not in found_messages:
-                            found_messages.append(item)
-                            chats_stats[chat_title] = chats_stats.get(chat_title, 0) + 1
-                            save_indexed_message(target_id, target_username, chat_title, msg_link, msg.text)
-                except Exception:
-                    continue
-
-        if not found_messages and target_id == 0:
-            await status_msg.edit_text("Пользователь не найден.")
+        if not found_messages:
+            await status_msg.edit_text(
+                f"Сообщений пользователя {html.escape(target_name)} ({target_username}) не найдено в глобальном поиске Telegram."
+            )
             await state.clear()
             return
 
@@ -1796,7 +1818,7 @@ async def process_funstat_search(message: types.Message, state: FSMContext):
         await status_msg.edit_text(body_text, reply_markup=kb, parse_mode="HTML")
 
     except Exception as e:
-        await status_msg.edit_text(f"Ошибка: {html.escape(str(e))}")
+        await status_msg.edit_text(f"Ошибка поиска: {html.escape(str(e))}")
         await state.clear()
     finally:
         if should_disconnect and client:
