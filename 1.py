@@ -538,12 +538,12 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     q_match = re.search(r'[?&](?:id|uid|sel|peer)=([0-9]+)', s, re.IGNORECASE)
     if q_match:
         uid = q_match.group(1)
-        return [uid, f"id{uid}"]
+        return [uid]
 
     m_match = re.search(r'(?:wall|photo|video|audio|album|story|clip)([0-9]+)_[0-9]+', s, re.IGNORECASE)
     if m_match:
         uid = m_match.group(1)
-        return [uid, f"id{uid}"]
+        return [uid]
 
     s = re.sub(r'^(?:[a-zA-Z0-9]+://)?(?:[a-zA-Z0-9-]+\.)*(?:vk\.com|vk\.ru|vk\.me|vkontakte\.ru)/', '', s, flags=re.IGNORECASE)
     s = s.lstrip('@').strip('/')
@@ -552,10 +552,10 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     p_match = re.match(r'^(?:id|write|sel|fan|gifts|friends|wall|audios|videos|albums|tag|app|user)([0-9]+)$', s, re.IGNORECASE)
     if p_match:
         uid = p_match.group(1)
-        return [uid, f"id{uid}"]
+        return [uid]
 
     if s.isdigit():
-        return [s, f"id{s}"]
+        return [s]
 
     if s:
         return [s]
@@ -564,30 +564,28 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
 
 async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
-    code = f"""
-    var ids = {json.dumps(user_ids_chunk)};
-    var i = 0;
-    var res = [];
-    while (i < ids.length) {{
-        var u = API.users.get({{"user_id": ids[i], "fields": "counters,can_write_private_message,last_seen,first_name,last_name"}});
-        if (u.length > 0) {{
-            res.push(u[0]);
-        }}
-        i = i + 1;
-    }}
-    return res;
-    """
+    """Получает данные пользователей одним запросом users.get."""
+    if not user_ids_chunk:
+        return []
+
     params = {
-        'code': code,
+        'user_ids': ','.join(str(x) for x in user_ids_chunk),
+        'fields': 'counters,can_write_private_message,last_seen,first_name,last_name',
         'access_token': token,
         'v': '5.131'
     }
+
     try:
-        async with session.post('https://api.vk.com/method/execute', data=params) as resp:
+        async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
             data = await resp.json()
-            return data.get('response', []) or []
+            if 'error' in data:
+                err = data['error']
+                print(f"VK users.get error ({err.get('error_code')}): {err.get('error_msg')}")
+                return []
+            result = data.get('response', [])
+            return result if isinstance(result, list) else []
     except Exception as e:
-        print(f"Ошибка выполнения execute VK: {e}")
+        print(f"Ошибка users.get VK: {e}")
         return []
 
 
@@ -713,18 +711,14 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                 return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
 
         friends_data = []
-        chunk_size = 25
-        
-        for i in range(0, len(friend_ids), chunk_size * 3):
-            sub_chunks = [friend_ids[j:j + chunk_size] for j in range(i, min(i + chunk_size * 3, len(friend_ids)), chunk_size)]
-            tasks = [fetch_vk_user_details_via_execute(session, token, sub_c) for sub_c in sub_chunks]
-            
-            results = await asyncio.gather(*tasks)
-            for res_item in results:
-                if isinstance(res_item, list):
-                    friends_data.extend(res_item)
-            
-            await asyncio.sleep(0.3)
+        chunk_size = 100
+
+        for i in range(0, len(friend_ids), chunk_size):
+            sub_chunk = friend_ids[i:i + chunk_size]
+            result = await fetch_vk_user_details_via_execute(session, token, sub_chunk)
+            if isinstance(result, list):
+                friends_data.extend(result)
+            await asyncio.sleep(1.0)
 
     now_ts = datetime.now().timestamp()
 
