@@ -4,3 +4,4 @@ aiohttp
 python-dotenv
 rarfile
 aiohttp_socks
+yt-dlp
