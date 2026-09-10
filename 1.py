@@ -3290,36 +3290,61 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
     return False
 
 
-def download_video_sync(url: str, output_template: str) -> Optional[str]:
+def download_video_sync(url: str, output_template: str) -> tuple[Optional[str], dict]:
     ydl_opts = {
         'outtmpl': output_template,
-        'format': 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best',
+        # Приоритет максимального исходного качества
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best',
         'noplaylist': True,
         'max_filesize': 100 * 1024 * 1024,
         'quiet': True,
         'no_warnings': True,
+        'nocheckcertificate': True,
+        # Ускорение сети и скачивания
+        'concurrent_fragment_downloads': 10,
+        'buffersize': 1024 * 256,
+        'http_chunk_size': 10485760,
+        # Включение faststart для моментального воспроизведения видео в Telegram
+        'postprocessor_args': {
+            'merger': ['-c', 'copy', '-movflags', '+faststart'],
+            'video-remuxer': ['-c', 'copy', '-movflags', '+faststart'],
+        },
     }
 
     proxy_str = get_ytdlp_proxy_str()
     if proxy_str:
         ydl_opts['proxy'] = proxy_str
 
+    meta = {}
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-        if not info:
-            return None
-        if 'requested_downloads' in info and info['requested_downloads']:
-            req_path = info['requested_downloads'][0].get('filepath')
-            if req_path and os.path.exists(req_path):
-                return req_path
-        filename = ydl.prepare_filename(info)
-        if os.path.exists(filename):
-            return filename
-        base, _ = os.path.splitext(filename)
-        for ext in ['.mp4', '.mkv', '.webm']:
-            if os.path.exists(base + ext):
-                return base + ext
-        return filename if os.path.exists(filename) else None
+        try:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                return None, meta
+            
+            meta = {
+                'duration': int(info.get('duration') or 0),
+                'width': int(info.get('width') or 0),
+                'height': int(info.get('height') or 0)
+            }
+
+            if 'requested_downloads' in info and info['requested_downloads']:
+                req_path = info['requested_downloads'][0].get('filepath')
+                if req_path and os.path.exists(req_path):
+                    return req_path, meta
+
+            filename = ydl.prepare_filename(info)
+            if os.path.exists(filename):
+                return filename, meta
+            
+            base, _ = os.path.splitext(filename)
+            for ext in ['.mp4', '.mkv', '.webm']:
+                if os.path.exists(base + ext):
+                    return base + ext, meta
+
+            return (filename if os.path.exists(filename) else None), meta
+        except Exception:
+            return None, meta
 
 
 @dp.message(F.text & ~F.state)
@@ -3331,48 +3356,45 @@ async def handle_video_download_links(message: types.Message):
     if not await check_access(message):
         return
 
-    status_msg = await message.answer("Скачиваю видео без водяных знаков...")
+    # Запускаем нативный статус Telegram "отправляет видео..." без текста в чат
+    await bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
+
     timestamp = int(datetime.now().timestamp())
     target_ext = "mp4"
     temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.{target_ext}")
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
     downloaded_file = None
+    meta = {}
     is_tiktok = any(x in video_url.lower() for x in ["tiktok.com", "douyin.com"])
 
     try:
+        # Для TikTok используем прямой быстрый метод API
         if is_tiktok:
             ok = await download_tiktok_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
+        # Для Instagram и остальных платформ — быстрый yt-dlp в потоке
         if not downloaded_file:
-            downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
+            downloaded_file, meta = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
         if downloaded_file and os.path.exists(downloaded_file):
-            await status_msg.edit_text("Загружаю видео в чат...")
             video_file = BufferedInputFile.from_file(downloaded_file)
             try:
                 await message.answer_video(
                     video=video_file,
-                    caption="Видео успешно скачано без водяных знаков."
+                    duration=meta.get('duration') or None,
+                    width=meta.get('width') or None,
+                    height=meta.get('height') or None,
+                    supports_streaming=True  # Видео запускается сразу, не дожидаясь скачивания всего файла
                 )
             except TelegramBadRequest:
                 await message.answer_document(
-                    document=video_file,
-                    caption="Видео успешно скачано без водяных знаков."
+                    document=video_file
                 )
-            await status_msg.delete()
-        else:
-            await status_msg.edit_text("Не удалось скачать видео по этой ссылке.")
-    except Exception as e:
-        err_msg = str(e)
-        if "Your IP address is blocked" in err_msg:
-            await status_msg.edit_text("TikTok заблокировал IP-адрес сервера. Пожалуйста, добавьте рабочие прокси в настройки бота (Variables -> PROXIES_RAW).")
-        elif "File is too large" in err_msg or "max_filesize" in err_msg:
-            await status_msg.edit_text("Видео слишком большое (превышает установленный лимит).")
-        else:
-            await status_msg.edit_text(f"Ошибка при скачивании:\n<code>{html.escape(err_msg)}</code>", parse_mode="HTML")
+    except Exception:
+        pass
     finally:
         if downloaded_file and os.path.exists(downloaded_file):
             try:
