@@ -65,15 +65,6 @@ DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 VK_TOKEN = os.getenv("VK_TOKEN", "")
 
-# Список ваших прокси (в формате socks5://user:pass@ip:port)
-MY_VK_PROXIES = [
-    "socks5://DsN7EbuE:Crhgg8M1@45.147.1.174:64577",
-    "socks5://DsN7EbuE:Crhgg8M1@45.38.134.134:63997",
-    "socks5://DsN7EbuE:Crhgg8M1@130.49.39.3:62957",
-    "socks5://DsN7EbuE:Crhgg8M1@138.249.104.165:62567",
-    "socks5://DsN7EbuE:Crhgg8M1@155.212.67.101:63497"
-]
-
 MAX_ACCOUNTS_PER_USER = 50
 
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
@@ -128,13 +119,6 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
 
 
 def get_random_proxy() -> Optional[tuple]:
-    # Сначала пробуем взять из нашего встроенного списка прокси
-    if MY_VK_PROXIES:
-        chosen = random.choice(MY_VK_PROXIES)
-        parsed = parse_proxy(chosen)
-        if parsed:
-            return parsed
-
     if PROXIES_RAW_ENV:
         lines = [line.strip() for line in PROXIES_RAW_ENV.splitlines() if line.strip() and not line.startswith("#")]
         if lines:
@@ -154,13 +138,6 @@ def get_random_proxy() -> Optional[tuple]:
         return parse_proxy(DEFAULT_PROXY_ENV)
 
     return None
-
-
-def get_random_proxy_url() -> str:
-    """Возвращает случайный прокси в виде строки для aiohttp"""
-    if MY_VK_PROXIES:
-        return random.choice(MY_VK_PROXIES)
-    return "socks5://DsN7EbuE:Crhgg8M1@45.147.1.174:64577"
 
 
 def normalize_phone_number(raw_str: str) -> Optional[str]:
@@ -552,7 +529,7 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (БЕЗ ПРОКСИ ДЛЯ AIOHTTP)
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -583,7 +560,7 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     return []
 
 
-async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int], proxy_url: str) -> List[dict]:
+async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
     code = f"""
     var ids = {json.dumps(user_ids_chunk)};
     var i = 0;
@@ -603,7 +580,7 @@ async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk:
         'v': '5.131'
     }
     try:
-        async with session.post('https://api.vk.com/method/execute', data=params, proxy=proxy_url) as resp:
+        async with session.post('https://api.vk.com/method/execute', data=params) as resp:
             data = await resp.json()
             return data.get('response', []) or []
     except Exception as e:
@@ -621,8 +598,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     if not candidates or not candidates[0]:
         return False, "Введен пустой запрос VK.", None
 
-    proxy_url = get_random_proxy_url()
-
     connector = aiohttp.TCPConnector(ssl=False)
     async with aiohttp.ClientSession(connector=connector) as session:
         target_user = None
@@ -631,16 +606,17 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
         cand = candidates[0]
 
-        async def call_vk_method(method_name: str, method_params: dict, max_retries: int = 7):
+        async def call_vk_method(method_name: str, method_params: dict, max_retries: int = 5):
             url = f"https://api.vk.com/method/{method_name}"
             method_params['access_token'] = token
             method_params['v'] = '5.131'
 
             for attempt in range(max_retries):
                 try:
-                    await asyncio.sleep(2.0)
+                    # Безопасная пауза 2.5 секунды между запросами к VK напрямую
+                    await asyncio.sleep(2.5)
                     
-                    async with session.get(url, params=method_params, proxy=proxy_url, timeout=20) as resp:
+                    async with session.get(url, params=method_params, timeout=20) as resp:
                         data = await resp.json()
                         
                         if 'error' in data:
@@ -649,7 +625,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                             msg = err.get('error_msg')
                             
                             if code == 9:
-                                wait_time = (attempt + 1) * 5
+                                wait_time = (attempt + 1) * 6
                                 api_debug_logs.append(f"Flood control on {method_name}, attempt {attempt+1}. Waiting {wait_time}s...")
                                 await asyncio.sleep(wait_time)
                                 continue
@@ -659,7 +635,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                         return data.get('response'), None
                 except Exception as e:
                     if attempt == max_retries - 1:
-                        return None, f"Ошибка сети с прокси: {e}"
+                        return None, f"Ошибка сети: {e}"
                     await asyncio.sleep(3)
             
             return None, "Превышено число попыток из-за ошибки Flood control (9)."
@@ -684,11 +660,11 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                     return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
 
         if not target_user:
-            debug_str = "\n".join(api_debug_logs[:5])
+            debug_str = "\n".join(api_debug_logs[:3])
             if last_api_error:
                 return False, f"Ошибка от VK API: {last_api_error}.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>", None
             
-            return False, f"Пользователь VK по запросу '{target_raw}' не найден.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>", None
+            return False, f"Пользователь VK по запросу '{target_raw}' не найден.", None
 
         if 'deactivated' in target_user:
             return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
@@ -719,8 +695,8 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             
             for sub_c in sub_chunks:
                 try:
-                    await asyncio.sleep(1.5)
-                    res_item = await fetch_vk_user_details_via_execute(session, token, sub_c, proxy_url)
+                    await asyncio.sleep(2.0)
+                    res_item = await fetch_vk_user_details_via_execute(session, token, sub_c)
                     if isinstance(res_item, list):
                         friends_data.extend(res_item)
                 except Exception as e:
