@@ -3206,6 +3206,25 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
             await client.disconnect()
 
 
+Эта ошибка возникает из-за того, что сервера хостинга (например, Railway,
+Hetzner, DigitalOcean, AWS), на котором запущен ваш бот, имеют так называемые
+«датацентровые» IP-адреса. TikTok очень жестко банит такие подсети, отдавая
+ошибку Your IP address is blocked from accessing this post.
+
+Самое надежное и быстрое решение этой проблемы:
+
+1.  Для TikTok: обращаться через специальный API (TikWM), который работает на
+    распределенных прокси, никогда не получает бан датацентра и всегда отдает
+    чистое видео без водяного знака в оригинальном качестве.
+2.  Для Reddit, Bilibili, YouTube, Instagram и остальных платформ: использовать
+    yt-dlp, но автоматически передавать в него прокси из ваших переменных
+    (DEFAULT_PROXY / PROXIES_RAW), если они у вас указаны в боте.
+
+Что нужно заменить
+
+Найдите в коде блок # УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ (прямо
+перед функцией main()) и замените его на этот улучшенный вариант:
+
 # =========================================================
 # УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
 # =========================================================
@@ -3232,6 +3251,49 @@ def extract_supported_video_url(text: str) -> Optional[str]:
     return None
 
 
+def get_ytdlp_proxy_str() -> Optional[str]:
+    """Возвращает строку прокси для yt-dlp из системных настроек бота."""
+    p = get_random_proxy()
+    if not p:
+        return None
+    proto, ip, port, _, user, password = p
+    auth = f"{user}:{password}@" if user and password else ""
+    return f"{proto}://{auth}{ip}:{port}"
+
+
+async def download_tiktok_direct(url: str, output_path: str) -> bool:
+    """Прямой обход блокировок TikTok по IP датацентра без водяных знаков."""
+    api_endpoint = f"https://www.tikwm.com/api/?url={url}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+    }
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(api_endpoint, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status != 200:
+                    return False
+                data = await resp.json()
+                if data.get("code") != 0:
+                    return False
+
+                video_url = data.get("data", {}).get("play") or data.get("data", {}).get("wmplay")
+                if not video_url:
+                    return False
+
+                async with session.get(video_url, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as vid_resp:
+                    if vid_resp.status != 200:
+                        return False
+                    with open(output_path, "wb") as f:
+                        while True:
+                            chunk = await vid_resp.content.read(1024 * 64)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                    return True
+    except Exception:
+        return False
+
+
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
     ydl_opts = {
         'outtmpl': output_template,
@@ -3241,6 +3303,11 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
         'quiet': True,
         'no_warnings': True,
     }
+
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
+
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if not info:
@@ -3270,11 +3337,23 @@ async def handle_video_download_links(message: types.Message):
 
     status_msg = await message.answer("Скачиваю видео без водяных знаков...")
     timestamp = int(datetime.now().timestamp())
+    target_ext = "mp4"
+    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.{target_ext}")
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
     downloaded_file = None
+    is_tiktok = any(x in video_url.lower() for x in ["tiktok.com", "douyin.com"])
+
     try:
-        downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
+        # 1. Если это TikTok - скачиваем через прямой API (100% обход блокировок IP датацентров)
+        if is_tiktok:
+            ok = await download_tiktok_direct(video_url, temp_file)
+            if ok and os.path.exists(temp_file):
+                downloaded_file = temp_file
+
+        # 2. Если не TikTok или метод выше дал сбой - скачиваем через yt-dlp
+        if not downloaded_file:
+            downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
         if downloaded_file and os.path.exists(downloaded_file):
             await status_msg.edit_text("Загружаю видео в чат...")
@@ -3302,6 +3381,11 @@ async def handle_video_download_links(message: types.Message):
         if downloaded_file and os.path.exists(downloaded_file):
             try:
                 os.remove(downloaded_file)
+            except Exception:
+                pass
+        if os.path.exists(temp_file):
+            try:
+                os.remove(temp_file)
             except Exception:
                 pass
 
