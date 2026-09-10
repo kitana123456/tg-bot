@@ -3,3 +3,4 @@ telethon
 aiohttp
 python-dotenv
 rarfile
+aiohttp_socks
