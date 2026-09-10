@@ -35,6 +35,11 @@ try:
 except ImportError:
     pass
 
+try:
+    from telethon.tl.functions.payments import GetSavedStarGiftsRequest
+except ImportError:
+    GetSavedStarGiftsRequest = None
+
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -77,6 +82,7 @@ dp = Dispatcher(storage=MemoryStorage())
 DB_PATH = os.getenv("DB_PATH", "accounts.db")
 TEMP_PHOTOS_DIR = os.getenv("TEMP_PHOTOS_DIR", "temp_photos")
 BOT_USERNAME = ""
+VK_FIXED_PROXY_URL = None
 
 if os.path.dirname(DB_PATH):
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -141,13 +147,28 @@ def get_random_proxy() -> Optional[tuple]:
     return None
 
 
-def get_proxy_for_aiohttp() -> Optional[str]:
-    p = get_random_proxy()
-    if not p:
-        return None
-    proto, ip, port, _, user, password = p
-    auth = f"{user}:{password}@" if user and password else ""
-    return f"{proto}://{auth}{ip}:{port}"
+def get_vk_proxy_url() -> Optional[str]:
+    """Для VK используется строго фиксированный один и тот же прокси без рандомизации, чтобы не менялся IP"""
+    global VK_FIXED_PROXY_URL
+    if VK_FIXED_PROXY_URL is not None:
+        return VK_FIXED_PROXY_URL
+
+    proxy_str = None
+    if DEFAULT_PROXY_ENV:
+        proxy_str = DEFAULT_PROXY_ENV
+    elif PROXIES_RAW_ENV:
+        lines = [line.strip() for line in PROXIES_RAW_ENV.splitlines() if line.strip() and not line.startswith("#")]
+        if lines:
+            proxy_str = lines[0]
+
+    if proxy_str:
+        p = parse_proxy(proxy_str)
+        if p:
+            proto, ip, port, _, user, password = p
+            auth = f"{user}:{password}@" if user and password else ""
+            VK_FIXED_PROXY_URL = f"{proto}://{auth}{ip}:{port}"
+            return VK_FIXED_PROXY_URL
+    return None
 
 
 def normalize_phone_number(raw_str: str) -> Optional[str]:
@@ -490,10 +511,11 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 
 
 # =========================================================
-# МТПРОТО КЛИЕНТ
+# МТПРОТО КЛИЕНТ (АВТОМАТИЧЕСКИЙ ФОЛЛБЭК НА АДМИНА)
 # =========================================================
 
 async def get_parser_client(owner_id: int):
+    # 1. Проверяем системную сессию в .env
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
@@ -513,6 +535,7 @@ async def get_parser_client(owner_id: int):
             except Exception:
                 pass
 
+    # 2. Проверяем личные аккаунты пользователя
     rows = get_user_accounts(owner_id)
     for row in rows:
         session_str = row[2]
@@ -535,11 +558,35 @@ async def get_parser_client(owner_id: int):
         except Exception:
             pass
 
+    # 3. ФОЛЛБЭК: Если у пользователя нет личных аккаунтов, используем аккаунт администратора из БД!
+    if owner_id != ADMIN_ID:
+        admin_rows = get_user_accounts(ADMIN_ID)
+        for row in admin_rows:
+            session_str = row[2]
+            client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+            try:
+                await client.connect()
+            except Exception:
+                client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+                try:
+                    await client.connect()
+                except Exception:
+                    continue
+
+            try:
+                if await client.is_user_authorized():
+                    me = await client.get_me()
+                    if me and not getattr(me, 'bot', False):
+                        return client, True
+                await client.disconnect()
+            except Exception:
+                pass
+
     return None, False
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (С ПОДДЕРЖКОЙ ПРОКСИ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (ФИКСИРОВАННЫЙ ПРОКСИ)
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -611,7 +658,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     if not candidates or not candidates[0]:
         return False, "Введен пустой запрос VK.", None
 
-    proxy_url = get_proxy_for_aiohttp()
+    proxy_url = get_vk_proxy_url()
     connector = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
 
     async with aiohttp.ClientSession(connector=connector) as session:
@@ -626,8 +673,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
             for attempt in range(max_retries):
                 try:
-                    await asyncio.sleep(3.5)
-                    
+                    await asyncio.sleep(2.5)
                     async with session.get(url, params=method_params, timeout=20) as resp:
                         data = await resp.json()
                         
@@ -710,7 +756,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             
             for sub_c in sub_chunks:
                 try:
-                    await asyncio.sleep(4.0) # Увеличена пауза для обхода Flood Control
+                    await asyncio.sleep(3.5)
                     res_item = await fetch_vk_user_details_via_execute(session, token, sub_c)
                     if isinstance(res_item, list):
                         friends_data.extend(res_item)
@@ -2881,6 +2927,16 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
                         break
 
             if next_acc:
+                try:
+                    await bot.send_message(
+                        user_id,
+                        f"<b>Аккаунт {html.escape(disp_name)} получил спам-блок!</b> (Статус в БД: [WARN])\n"
+                        f"<b>Режим Авто-Смены:</b> Переключаемся на {html.escape(next_acc[1])} и продолжаем!",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+
                 asyncio.create_task(run_background_mailing(mailing_id, user_id, next_acc[0]))
                 return
 
@@ -2891,8 +2947,7 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
 
         kb.inline_keyboard.append([InlineKeyboardButton(text="Продолжить ЭТИМ ЖЕ аккаунтом", callback_data=f"resume_mail:same:{mailing_id}")])
         kb.inline_keyboard.append([InlineKeyboardButton(text="Продолжить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{mailing_id}")])
-        kb.inline_keyboard.append([InlineKeyboardButton(text="Остановить рассылку", callback_data=f"stop_mail:{mailing_id}")]
-        )
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Остановить рассылку", callback_data=f"stop_mail:{mailing_id}")])
 
         try:
             await bot.send_message(
@@ -2915,6 +2970,17 @@ async def run_background_mailing(mailing_id: int, user_id: int, acc_id: int):
     finish_mailing_record(mailing_id, success, failed, 'completed')
     if success > 0:
         update_account_last_mailed(acc_id)
+
+    try:
+        await bot.send_message(
+            user_id,
+            f"<b>Рассылка #{mailing_id} полностью завершена!</b>\n"
+            f"Успешно: <b>{success}</b> | Ошибки: <b>{failed}</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
 
 
 @dp.callback_query(MailingSG.confirm, F.data == "start_mailing_now")
@@ -2986,36 +3052,61 @@ async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     if not await check_access(callback):
         return
+
     await state.set_state(InvitingSG.waiting_for_target_chat)
-    await callback.message.answer("<b>Отправьте ссылку или юзернейм чата для инвайтинга:</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
+    await callback.message.answer("<b>Отправьте ссылку или юзернейм чата/канала для инвайтинга:</b>", parse_mode="HTML")
 
 
 @dp.message(InvitingSG.waiting_for_target_chat, F.text)
 async def process_inviting_target_chat(message: types.Message, state: FSMContext):
     await state.update_data(target_chat=message.text.strip())
     await state.set_state(InvitingSG.waiting_for_users_list)
-    await message.answer("<b>Отправьте список юзернеймов столбиком:</b>", parse_mode="HTML")
+    await message.answer("<b>Отправьте список юзернеймов столбиком (@username):</b>", parse_mode="HTML")
 
 
 @dp.message(InvitingSG.waiting_for_users_list, F.text | F.document)
 async def process_inviting_users_input(message: types.Message, state: FSMContext):
-    users_raw = message.text.strip().split("\n") if message.text else []
+    users_raw = []
+    if message.document:
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"inv_{message.from_user.id}.txt")
+        await bot.download(message.document, destination=file_path)
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            users_raw = f.readlines()
+        if os.path.exists(file_path):
+            os.remove(file_path)
+    elif message.text:
+        users_raw = message.text.strip().split("\n")
+
     cleaned_users = list(dict.fromkeys([u.strip() if u.strip().startswith("@") else f"@{u.strip()}" for u in users_raw if u.strip()]))
     if not cleaned_users:
-        await message.answer("Список пуст.")
+        await message.answer("Список пуст. Введите снова:")
         return
-    data = await state.get_data()
-    await state.update_data(cleaned_users=cleaned_users)
-    await state.set_state(InvitingSG.confirm)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Запустить Инвайтинг", callback_data="start_inviting_now")], [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]])
-    await message.answer(f"<b>Цель:</b> {data.get('target_chat')}\n<b>Юзеров:</b> {len(cleaned_users)}", reply_markup=kb, parse_mode="HTML")
 
-
-@dp.callback_query(InvitingSG.confirm, F.data == "start_inviting_now")
-async def process_start_inviting(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
-    await callback.message.edit_text("<b>Инвайтинг запущен!</b>", parse_mode="HTML")
+    target_chat = data.get("target_chat")
+    asyncio.create_task(run_background_inviting(message.from_user.id, target_chat, cleaned_users))
     await state.clear()
+    await message.answer(f"<b>Инвайтинг запущен в фоновом режиме!</b>\nЦель: <code>{html.escape(target_chat)}</code>\nЮзеров: <b>{len(cleaned_users)}</b>", parse_mode="HTML")
+
+
+async def run_background_inviting(user_id: int, target_chat_raw: str, users_list: List[str]):
+    parser_client, should_disconnect = await get_parser_client(user_id)
+    if not parser_client:
+        return
+
+    try:
+        clean_target = target_chat_raw.strip().lstrip("@").split("/")[-1].split("?")[0]
+        entity = await parser_client.get_entity(clean_target)
+        for u in users_list:
+            try:
+                u_entity = await parser_client.get_entity(u)
+                await parser_client(InviteToChannelRequest(channel=entity, users=[u_entity]))
+                await asyncio.sleep(random.uniform(15.0, 25.0))
+            except Exception:
+                pass
+    finally:
+        if should_disconnect:
+            await parser_client.disconnect()
 
 
 # =========================================================
@@ -3029,21 +3120,71 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
     if not await check_access(callback):
         return
     await state.set_state(PhoneSearchSG.waiting_for_phones)
-    await callback.message.answer("<b>Отправьте номера телефонов в столбик:</b>", parse_mode="HTML")
+    await callback.message.answer("Отправьте номера телефонов в столбик или загрузите .txt файл.", parse_mode="HTML")
 
 
-@dp.message(PhoneSearchSG.waiting_for_phones, F.text)
+@dp.message(PhoneSearchSG.waiting_for_phones, F.text | F.document)
 async def process_phone_search_input(message: types.Message, state: FSMContext):
     if not await check_access(message):
-        await state.clear()
         return
+    raw_text = message.text or ""
+    if message.document:
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_{message.from_user.id}.txt")
+        await bot.download(message.document, destination=file_path)
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw_text = f.read()
+        if os.path.exists(file_path):
+            os.remove(file_path)
+
     status_msg = await message.answer("Поиск...")
     await state.clear()
-    await status_msg.edit_text("<b>Поиск по номерам завершен.</b>", parse_mode="HTML")
+
+    lines = raw_text.splitlines()
+    unique_phones = []
+    for line in lines:
+        d = normalize_phone_number(line)
+        if d and d not in unique_phones:
+            unique_phones.append(d)
+
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+    if not parser_client:
+        await status_msg.edit_text("Нет доступного аккаунта для проверки номеров.")
+        return
+
+    found = {}
+    try:
+        contacts = [InputPhoneContact(client_id=i, phone=f"+{ph}", first_name=f"C_{i}", last_name="") for i, ph in enumerate(unique_phones[:50])]
+        res = await parser_client(ImportContactsRequest(contacts=contacts))
+        for u in getattr(res, 'users', []):
+            if u and getattr(u, 'username', None):
+                p = normalize_phone_number(getattr(u, 'phone', ''))
+                if p:
+                    found[p] = f"@{u.username}"
+        await parser_client(DeleteContactsRequest(id=[u.id for u in getattr(res, 'users', [])]))
+    except Exception as e:
+        print(f"Ошибка контактов: {e}")
+    finally:
+        if should_disconnect:
+            await parser_client.disconnect()
+
+    out_lines = []
+    for line in lines:
+        d = normalize_phone_number(line)
+        if d and d in found:
+            out_lines.append(f"{line} {found[d]}")
+        else:
+            out_lines.append(line)
+
+    doc = BufferedInputFile("\n".join(out_lines).encode("utf-8"), filename="phone_results.txt")
+    await status_msg.answer_document(doc, caption="Готово")
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 # =========================================================
-# СБОР КОММЕНТАРИЕВ
+# СБОР КОММЕНТАРИЕВ И ПОДАРКОВ ПРОФИЛЯ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:comments")
@@ -3052,14 +3193,205 @@ async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     if not await check_access(callback):
         return
+
     await state.set_state(CommentsCollectSG.waiting_for_link)
-    await callback.message.answer("<b>Отправьте ссылку на канал/чат или профиль:</b>", parse_mode="HTML")
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Сбор комментаторов / подарков профиля:</b>\n\n"
+        "Отправьте ссылку или юзернейм:\n"
+        "• <b>Канал / Чат</b>: соберёт комментаторов и участников\n"
+        "• <b>Профиль пользователя</b>: соберёт дарителей звёздных подарков\n\n"
+        "<i>Работает через аккаунт администратора без необходимости подключать свой!</i>",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
 
 
 @dp.message(CommentsCollectSG.waiting_for_link, F.text)
 async def process_comments_link_input(message: types.Message, state: FSMContext):
     await state.clear()
-    await message.answer("<b>Функция сбора активна.</b>", parse_mode="HTML")
+    text = message.text.strip()
+    if not (text.startswith("https://t.me/") or text.startswith("http://t.me/") or text.startswith("@") or text.startswith("+") or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)):
+        await message.answer("Некорректная ссылка или юзернейм. Попробуйте снова.")
+        return
+
+    if not await check_access(message):
+        return
+
+    status_msg = await message.answer("Подключение системного/админского аккаунта и анализ ссылки...")
+    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+
+    if not parser_client:
+        await status_msg.edit_text("<b>Ошибка: Нет доступных аккаунтов. Администратор должен привязать хотя бы 1 аккаунт через панель управления или указать SYSTEM_SESSION.</b>", parse_mode="HTML")
+        return
+
+    try:
+        channel = None
+        if "+" in text or "joinchat/" in text:
+            invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
+            try:
+                res = await parser_client(ImportChatInviteRequest(invite_hash))
+                channel = res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
+            except UserAlreadyParticipantError:
+                check = await parser_client(CheckChatInviteRequest(invite_hash))
+                channel = getattr(check, 'chat', None)
+            except (InviteHashInvalidError, InviteHashExpiredError):
+                await status_msg.edit_text("Недействительная ссылка-приглашение.")
+                if should_disconnect:
+                    await parser_client.disconnect()
+                return
+
+        if not channel:
+            clean_username = text.split("t.me/")[-1].lstrip("@").split("/")[0].split("?")[0].strip()
+            try:
+                res = await parser_client(ResolveUsernameRequest(clean_username))
+                if getattr(res, 'chats', None):
+                    channel = res.chats[0]
+                elif getattr(res, 'users', None):
+                    channel = res.users[0]
+            except Exception:
+                pass
+
+            if not channel:
+                try:
+                    channel = await parser_client.get_entity(clean_username)
+                except Exception:
+                    try:
+                        channel = await parser_client.get_entity(f"@{clean_username}")
+                    except Exception:
+                        channel = await parser_client.get_entity(text)
+
+        if not channel:
+            await status_msg.edit_text("Не удалось найти цель по указанной ссылке.")
+            if should_disconnect:
+                await parser_client.disconnect()
+            return
+
+        # 1. СБОР ДАРИТЕЛЕЙ ПОДАРКОВ ИЗ ПРОФИЛЯ
+        if isinstance(channel, User):
+            await status_msg.edit_text("Сканирование дарителей подарков профиля...")
+            usernames, user_ids = set(), set()
+            try:
+                if GetSavedStarGiftsRequest:
+                    input_peer = await parser_client.get_input_entity(channel)
+                    offset = ""
+                    for _ in range(10):  # До 1000 подарков
+                        res = await parser_client(GetSavedStarGiftsRequest(peer=input_peer, offset=offset, limit=100))
+                        gifts = getattr(res, 'gifts', [])
+                        if not gifts:
+                            break
+                        for gift in gifts:
+                            from_id = getattr(gift, 'from_id', None)
+                            if from_id:
+                                target_uid = getattr(from_id, 'user_id', None) or (from_id if isinstance(from_id, int) else None)
+                                if target_uid:
+                                    try:
+                                        sender_ent = await parser_client.get_entity(target_uid)
+                                        if isinstance(sender_ent, User) and not getattr(sender_ent, 'bot', False):
+                                            if sender_ent.username:
+                                                usernames.add("@" + sender_ent.username)
+                                            else:
+                                                user_ids.add(str(sender_ent.id))
+                                    except Exception:
+                                        user_ids.add(str(target_uid))
+                        offset = getattr(res, 'next_offset', '')
+                        if not offset:
+                            break
+                        await asyncio.sleep(0.5)
+            except Exception as e:
+                print(f"Ошибка получения подарков: {e}")
+
+            if not usernames and not user_ids:
+                await status_msg.edit_text("У этого профиля нет открытых подарков или дарителей.")
+                if should_disconnect:
+                    await parser_client.disconnect()
+                return
+
+            content = "\n".join(sorted(usernames))
+            if usernames and user_ids:
+                content += "\n\n"
+            content += "\n".join(sorted(user_ids))
+
+            total = len(usernames) + len(user_ids)
+            doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
+            preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
+            await message.answer_document(doc, caption=f"<b>Дарители подарков ({total}):</b>\n\n<pre>{html.escape(preview_text)}</pre>", parse_mode="HTML")
+            await status_msg.delete()
+            if should_disconnect:
+                await parser_client.disconnect()
+            return
+
+        # 2. СБОР УЧАСТНИКОВ И КОММЕНТАТОРОВ КАНАЛА/ЧАТА
+        await status_msg.edit_text("Вступаю в канал/чат...")
+        try:
+            await parser_client(JoinChannelRequest(channel=channel))
+        except Exception:
+            pass
+
+        usernames, user_ids = set(), set()
+        try:
+            async for user in parser_client.iter_participants(channel, limit=5000):
+                if isinstance(user, User) and not user.bot:
+                    if user.username:
+                        usernames.add("@" + user.username)
+                    else:
+                        user_ids.add(str(user.id))
+        except Exception:
+            pass
+
+        try:
+            full = await parser_client(GetFullChannelRequest(channel=channel))
+            linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
+            discussion_chat = None
+            if linked_chat_id:
+                discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
+                if not discussion_chat:
+                    try:
+                        discussion_chat = await parser_client.get_entity(linked_chat_id)
+                    except Exception:
+                        pass
+
+            if discussion_chat:
+                try:
+                    await parser_client(JoinChannelRequest(channel=discussion_chat))
+                except Exception:
+                    pass
+                try:
+                    async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
+                        if not comment:
+                            continue
+                        sender = comment.sender
+                        if isinstance(sender, User) and not getattr(sender, 'bot', False):
+                            if sender.username:
+                                usernames.add("@" + sender.username)
+                            else:
+                                user_ids.add(str(sender.id))
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        if not usernames and not user_ids:
+            await status_msg.edit_text("Участники или комментаторы не найдены.")
+            if should_disconnect:
+                await parser_client.disconnect()
+            return
+
+        content = "\n".join(sorted(usernames))
+        if usernames and user_ids:
+            content += "\n\n"
+        content += "\n".join(sorted(user_ids))
+
+        doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
+        total = len(usernames) + len(user_ids)
+        await message.answer_document(doc, caption=f"<b>Готово! Собрано уникальных участников: {total}</b>", parse_mode="HTML")
+        await status_msg.delete()
+
+    except Exception as e:
+        await status_msg.edit_text(f"Ошибка при сборе:\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+    finally:
+        if should_disconnect and parser_client:
+            await parser_client.disconnect()
 
 
 # =========================================================
