@@ -5,6 +5,7 @@ import os
 import re
 import random
 import sqlite3
+import urllib.parse
 import aiohttp
 from aiohttp_socks import ProxyConnector
 from datetime import datetime
@@ -3205,6 +3206,7 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
         if should_disconnect:
             await client.disconnect()
 
+
 # =========================================================
 # УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
 # =========================================================
@@ -3232,7 +3234,6 @@ def extract_supported_video_url(text: str) -> Optional[str]:
 
 
 def get_ytdlp_proxy_str() -> Optional[str]:
-    """Возвращает строку прокси для yt-dlp из системных настроек бота."""
     p = get_random_proxy()
     if not p:
         return None
@@ -3242,36 +3243,51 @@ def get_ytdlp_proxy_str() -> Optional[str]:
 
 
 async def download_tiktok_direct(url: str, output_path: str) -> bool:
-    """Прямой обход блокировок TikTok по IP датацентра без водяных знаков."""
-    api_endpoint = f"https://www.tikwm.com/api/?url={url}"
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/javascript, */*; q=0.01"
     }
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(api_endpoint, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                if resp.status != 200:
-                    return False
-                data = await resp.json()
-                if data.get("code") != 0:
-                    return False
+    
+    async with aiohttp.ClientSession() as session:
+        # 1. TikWM (POST запрос)
+        try:
+            async with session.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1}, headers=headers, timeout=15) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("code") == 0:
+                        video_url = data.get("data", {}).get("play") or data.get("data", {}).get("wmplay")
+                        if video_url:
+                            async with session.get(video_url, headers=headers, timeout=60) as vid_resp:
+                                if vid_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await vid_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    return True
+        except Exception:
+            pass
 
-                video_url = data.get("data", {}).get("play") or data.get("data", {}).get("wmplay")
-                if not video_url:
-                    return False
+        # 2. TiklyDown (GET запрос)
+        try:
+            encoded_url = urllib.parse.quote(url)
+            async with session.get(f"https://api.tiklydown.eu.org/api/download?url={encoded_url}", headers=headers, timeout=15) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    video_url = data.get("video", {}).get("noWatermark")
+                    if video_url:
+                        async with session.get(video_url, headers=headers, timeout=60) as vid_resp:
+                            if vid_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await vid_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                return True
+        except Exception:
+            pass
 
-                async with session.get(video_url, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as vid_resp:
-                    if vid_resp.status != 200:
-                        return False
-                    with open(output_path, "wb") as f:
-                        while True:
-                            chunk = await vid_resp.content.read(1024 * 64)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                    return True
-    except Exception:
-        return False
+    return False
 
 
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
@@ -3325,13 +3341,11 @@ async def handle_video_download_links(message: types.Message):
     is_tiktok = any(x in video_url.lower() for x in ["tiktok.com", "douyin.com"])
 
     try:
-        # 1. Если это TikTok - скачиваем через прямой API (100% обход блокировок IP датацентров)
         if is_tiktok:
             ok = await download_tiktok_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
-        # 2. Если не TikTok или метод выше дал сбой - скачиваем через yt-dlp
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
@@ -3353,7 +3367,9 @@ async def handle_video_download_links(message: types.Message):
             await status_msg.edit_text("Не удалось скачать видео по этой ссылке.")
     except Exception as e:
         err_msg = str(e)
-        if "File is too large" in err_msg or "max_filesize" in err_msg:
+        if "Your IP address is blocked" in err_msg:
+            await status_msg.edit_text("TikTok заблокировал IP-адрес сервера. Пожалуйста, добавьте рабочие прокси в настройки бота (Variables -> PROXIES_RAW).")
+        elif "File is too large" in err_msg or "max_filesize" in err_msg:
             await status_msg.edit_text("Видео слишком большое (превышает установленный лимит).")
         else:
             await status_msg.edit_text(f"Ошибка при скачивании:\n<code>{html.escape(err_msg)}</code>", parse_mode="HTML")
