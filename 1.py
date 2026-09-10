@@ -27,13 +27,6 @@ from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
 from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser, InputUser, Channel
-
-try:
-    from telethon.tl.functions.stories import GetPeerStoriesRequest, ReadStoriesRequest, SendReactionRequest
-    from telethon.tl.types import ReactionEmoji
-except ImportError:
-    pass
-
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -534,13 +527,16 @@ async def get_parser_client(owner_id: int):
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
     s = target_raw.strip()
+
     q_match = re.search(r'[?&](?:id|uid|sel|peer)=([0-9]+)', s, re.IGNORECASE)
     if q_match:
-        return [q_match.group(1)]
+        uid = q_match.group(1)
+        return [uid, f"id{uid}"]
 
     m_match = re.search(r'(?:wall|photo|video|audio|album|story|clip)([0-9]+)_[0-9]+', s, re.IGNORECASE)
     if m_match:
-        return [m_match.group(1)]
+        uid = m_match.group(1)
+        return [uid, f"id{uid}"]
 
     s = re.sub(r'^(?:[a-zA-Z0-9]+://)?(?:[a-zA-Z0-9-]+\.)*(?:vk\.com|vk\.ru|vk\.me|vkontakte\.ru)/', '', s, flags=re.IGNORECASE)
     s = s.lstrip('@').strip('/')
@@ -548,10 +544,11 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
     p_match = re.match(r'^(?:id|write|sel|fan|gifts|friends|wall|audios|videos|albums|tag|app|user)([0-9]+)$', s, re.IGNORECASE)
     if p_match:
-        return [p_match.group(1)]
+        uid = p_match.group(1)
+        return [uid, f"id{uid}"]
 
     if s.isdigit():
-        return [s]
+        return [s, f"id{s}"]
 
     if s:
         return [s]
@@ -602,56 +599,73 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         last_api_error = None
         api_debug_logs = []
 
-        cand = candidates[0]
+        for cand in candidates:
+            params = {
+                'user_ids': cand,
+                'fields': 'last_name,first_name,deactivated',
+                'access_token': token,
+                'v': '5.131'
+            }
+            try:
+                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                    data = await resp.json()
+                    api_debug_logs.append(f"users.get({cand}): {json.dumps(data, ensure_ascii=False)}")
 
-        async def call_vk_method(method_name: str, method_params: dict, max_retries: int = 5):
-            url = f"https://api.vk.com/method/{method_name}"
-            method_params['access_token'] = token
-            method_params['v'] = '5.131'
+                    if 'error' in data:
+                        err = data['error']
+                        code = err.get('error_code')
+                        msg = err.get('error_msg')
+                        last_api_error = f"VK API Error ({code}): {msg}"
+                        continue
 
-            for attempt in range(max_retries):
+                    res_list = data.get('response', [])
+                    if isinstance(res_list, list) and len(res_list) > 0:
+                        target_user = res_list[0]
+                        break
+            except Exception as e:
+                last_api_error = f"Ошибка сети: {e}"
+
+        if not target_user:
+            for cand in candidates:
+                params_res = {
+                    'screen_name': cand,
+                    'access_token': token,
+                    'v': '5.131'
+                }
                 try:
-                    await asyncio.sleep(0.5)
-                    async with session.get(url, params=method_params) as resp:
+                    async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_res) as resp:
                         data = await resp.json()
-                        
+                        api_debug_logs.append(f"resolveScreenName({cand}): {json.dumps(data, ensure_ascii=False)}")
+
                         if 'error' in data:
                             err = data['error']
                             code = err.get('error_code')
                             msg = err.get('error_msg')
-                            
-                            if code == 9:
-                                wait_time = (attempt + 1) * 3
-                                api_debug_logs.append(f"Flood control on {method_name}, attempt {attempt+1}. Waiting {wait_time}s...")
-                                await asyncio.sleep(wait_time)
-                                continue
-                            
-                            return None, f"VK API Error ({code}): {msg}"
-                        
-                        return data.get('response'), None
+                            last_api_error = f"VK API Error ({code}): {msg}"
+                            continue
+
+                        if 'response' in data and isinstance(data['response'], dict):
+                            obj = data['response']
+                            obj_type = obj.get('type')
+
+                            if obj_type == 'user':
+                                obj_id = str(obj.get('object_id'))
+                                params_u = {
+                                    'user_ids': obj_id,
+                                    'fields': 'last_name,first_name,deactivated',
+                                    'access_token': token,
+                                    'v': '5.131'
+                                }
+                                async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
+                                    data_u = await resp_u.json()
+                                    res_list = data_u.get('response', [])
+                                    if isinstance(res_list, list) and len(res_list) > 0:
+                                        target_user = res_list[0]
+                                        break
+                            elif obj_type in ['group', 'page', 'event']:
+                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
                 except Exception as e:
-                    return None, f"Ошибка сети: {e}"
-            
-            return None, "Превышено число попыток из-за ошибки Flood control (9)."
-
-        response_data, err_msg = await call_vk_method('users.get', {'user_ids': cand, 'fields': 'last_name,first_name,deactivated'})
-        
-        if err_msg:
-            last_api_error = err_msg
-        elif response_data and isinstance(response_data, list) and len(response_data) > 0:
-            target_user = response_data[0]
-
-        if not target_user and not cand.isdigit():
-            response_data, err_msg = await call_vk_method('utils.resolveScreenName', {'screen_name': cand})
-            if response_data and isinstance(response_data, dict):
-                obj = response_data
-                if obj.get('type') == 'user':
-                    obj_id = str(obj.get('object_id'))
-                    response_data_u, err_msg_u = await call_vk_method('users.get', {'user_ids': obj_id, 'fields': 'last_name,first_name,deactivated'})
-                    if response_data_u and isinstance(response_data_u, list) and len(response_data_u) > 0:
-                        target_user = response_data_u[0]
-                elif obj.get('type') in ['group', 'page', 'event']:
-                    return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
+                    last_api_error = f"Ошибка сети: {e}"
 
         if not target_user:
             debug_str = "\n".join(api_debug_logs[:3])
@@ -669,17 +683,27 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         target_full_name = f"{target_first_name} {target_last_name}".strip()
         target_last_name_lower = target_last_name.strip().lower()
 
-        friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
-        if err_msg:
-            if "15" in err_msg or "30" in err_msg:
-                return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK.", None
-            if "5" in err_msg or "28" in err_msg:
-                return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'.", None
-            return False, err_msg, None
+        params_friends = {
+            'user_id': target_id,
+            'access_token': token,
+            'v': '5.131'
+        }
+        async with session.get('https://api.vk.com/method/friends.get', params=params_friends) as resp:
+            data = await resp.json()
+            if 'error' in data:
+                err = data['error']
+                code = err.get('error_code')
+                msg = err.get('error_msg')
+                if code in [15, 30]:
+                    return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK.", None
+                if code in [5, 28]:
+                    return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'.", None
+                return False, f"Ошибка VK API ({code}): {msg}", None
 
-        friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
-        if not friend_ids:
-            return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
+            friends_response = data.get('response', {})
+            friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
+            if not friend_ids:
+                return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
 
         friends_data = []
         chunk_size = 25
@@ -693,7 +717,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                 if isinstance(res_item, list):
                     friends_data.extend(res_item)
             
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.3)
 
     now_ts = datetime.now().timestamp()
 
@@ -844,11 +868,6 @@ class CommentsCollectSG(StatesGroup):
 
 class VKFriendsSG(StatesGroup):
     waiting_for_vk_target = State()
-
-
-class MasslookingSG(StatesGroup):
-    selecting_account = State()
-    waiting_for_targets = State()
 
 
 # =========================================================
@@ -1182,7 +1201,6 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Инвайтинг в Канал/Группу", callback_data="menu:inviting")
         ],
         [
-            InlineKeyboardButton(text="Масслукинг Сторис", callback_data="menu:masslooking"),
             InlineKeyboardButton(text="Управление профилями", callback_data="menu:profiles")
         ]
     ]
@@ -3320,285 +3338,6 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
 
 
 # =========================================================
-# МАССЛУКИНГ СТОРИС
-# =========================================================
-
-@dp.callback_query(F.data == "menu:masslooking")
-async def masslooking_hub_menu(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    if not await check_access(callback):
-        return
-
-    data = await state.get_data()
-    selected_acc = data.get("selected_acc_id", "all")
-    auto_like = data.get("auto_like_enabled", True)
-
-    acc_label = "Все аккаунты" if selected_acc == "all" else f"Аккаунт ID {selected_acc}"
-    like_label = "ВКЛ" if auto_like else "ВЫКЛ"
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"Выбрать аккаунт: [{acc_label}]", callback_data="masslook:select_acc")],
-        [InlineKeyboardButton(text=f"Авто-реакции: [{like_label}]", callback_data="masslook:toggle_likes")],
-        [InlineKeyboardButton(text="Загрузить список целей (TXT / Текст)", callback_data="masslook:start_targets")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
-    ])
-
-    await callback.message.answer(
-        "<b>Модуль Масслукинга Сторис:</b>\n\n"
-        "Автоматический просмотр и реакция на истории целевых пользователей.\n\n"
-        f"Текущие настройки:\n"
-        f"• Выбранный аккаунт: <b>{acc_label}</b>\n"
-        f"• Авто-реакции: <b>{like_label}</b>",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
-
-
-@dp.callback_query(F.data == "masslook:toggle_likes")
-async def masslooking_toggle_likes(callback: types.CallbackQuery, state: FSMContext):
-    data = await state.get_data()
-    current_like = data.get("auto_like_enabled", True)
-    new_like = not current_like
-    await state.update_data(auto_like_enabled=new_like)
-    await callback.answer(f"Авто-реакции: {'ВКЛ' if new_like else 'ВЫКЛ'}")
-    await masslooking_hub_menu(callback, state)
-
-
-@dp.callback_query(F.data == "masslook:select_acc")
-async def masslooking_select_acc(callback: types.CallbackQuery, state: FSMContext):
-    if not await check_access(callback):
-        return
-
-    accounts = get_user_accounts(callback.from_user.id)
-    if not accounts:
-        await callback.message.answer(
-            "У вас нет привязанных аккаунтов.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-        )
-        return
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"Использовать ВСЕ аккаунты ({len(accounts)} шт)", callback_data="masslook_set_acc:all")]
-    ])
-
-    for acc in accounts:
-        acc_id, phone, _, _, first_name, last_name, username, status_emoji = acc
-        disp_name = format_account_display_name(phone, first_name, last_name, username, emoji=status_emoji)
-        kb.inline_keyboard.append([InlineKeyboardButton(text=disp_name, callback_data=f"masslook_set_acc:{acc_id}")])
-
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
-
-    await callback.message.edit_text(
-        "<b>Выберите аккаунт для просмотра сторис:</b>",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
-
-
-@dp.callback_query(F.data.startswith("masslook_set_acc:"))
-async def masslooking_set_acc_choice(callback: types.CallbackQuery, state: FSMContext):
-    acc_id_str = callback.data.split(":")[1]
-    await state.update_data(selected_acc_id=acc_id_str)
-    await callback.answer("Аккаунт выбран")
-    await masslooking_hub_menu(callback, state)
-
-
-@dp.callback_query(F.data == "masslook:start_targets")
-async def masslooking_ask_targets(callback: types.CallbackQuery, state: FSMContext):
-    if not await check_access(callback):
-        return
-
-    await state.set_state(MasslookingSG.waiting_for_targets)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer(
-        "<b>Отправьте список целей для масслукинга:</b>\n\n"
-        "Отправьте юзернеймы столбиком (<code>@username</code>) "
-        "или загрузите <b>.txt файл</b> со списком.",
-        reply_markup=kb,
-        parse_mode="HTML"
-    )
-
-
-@dp.message(MasslookingSG.waiting_for_targets, F.text | F.document)
-async def masslooking_process_targets(message: types.Message, state: FSMContext):
-    targets_raw = []
-
-    if message.document:
-        if not message.document.file_name.endswith(('.txt', '.csv')):
-            await message.answer("Пожалуйста, отправьте файл в формате .txt")
-            return
-
-        file_path = os.path.join(TEMP_PHOTOS_DIR, f"masslook_users_{message.from_user.id}.txt")
-        await bot.download(message.document, destination=file_path)
-
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                targets_raw = f.readlines()
-        except Exception as e:
-            await message.answer(f"Ошибка чтения файла: {html.escape(str(e))}")
-            await state.clear()
-            return
-        finally:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-    elif message.text:
-        targets_raw = message.text.strip().split("\n")
-
-    cleaned_targets = []
-    for line in targets_raw:
-        u = line.strip()
-        if u:
-            if not u.startswith("@"):
-                u = f"@{u}"
-            cleaned_targets.append(u)
-
-    cleaned_targets = list(dict.fromkeys(cleaned_targets))
-
-    if not cleaned_targets:
-        await message.answer("Юзернеймы не найдены. Попробуйте снова:")
-        return
-
-    data = await state.get_data()
-    selected_acc = data.get("selected_acc_id", "all")
-    auto_like = data.get("auto_like_enabled", True)
-
-    status_msg = await message.answer("<b>Запуск фонового процесса масслукинга...</b>", parse_mode="HTML")
-    await state.clear()
-
-    asyncio.create_task(run_background_masslooking(
-        user_id=message.from_user.id,
-        targets=cleaned_targets,
-        selected_acc_str=selected_acc,
-        auto_like=auto_like,
-        status_msg=status_msg
-    ))
-
-
-async def run_background_masslooking(user_id: int, targets: List[str], selected_acc_str: str, auto_like: bool, status_msg: types.Message):
-    if selected_acc_str == "all":
-        accounts = get_user_accounts(user_id)
-    else:
-        acc = get_account_by_id(int(selected_acc_str), user_id)
-        accounts = [acc] if acc else []
-
-    if not accounts and SYSTEM_SESSION_ENV:
-        accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")]
-
-    if not accounts:
-        await status_msg.edit_text("<b>Ошибка: Нет доступных аккаунтов.</b>", parse_mode="HTML")
-        return
-
-    total_targets = len(targets)
-    checked_users = 0
-    users_with_stories = 0
-    total_stories_viewed = 0
-    total_reactions_sent = 0
-    acc_idx = 0
-
-    async def get_working_client(acc_tuple):
-        acc_id, phone, session_str, _, _, _, _, _ = acc_tuple
-        c = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=1)
-        try:
-            await c.connect()
-            if await c.is_user_authorized():
-                return c, phone, acc_id
-            await c.disconnect()
-        except Exception:
-            pass
-        return None, phone, acc_id
-
-    current_acc = accounts[acc_idx]
-    client, phone, acc_id = await get_working_client(current_acc)
-
-    if not client:
-        await status_msg.edit_text("<b>Ошибка подключения аккаунта.</b>", parse_mode="HTML")
-        return
-
-    try:
-        for idx, target_user in enumerate(targets):
-            checked_users += 1
-
-            clean_u = target_user.strip().lstrip("@")
-            if not clean_u:
-                continue
-
-            try:
-                entity = await client.get_entity(clean_u)
-                input_peer = await client.get_input_entity(entity)
-
-                try:
-                    peer_stories_res = await client(GetPeerStoriesRequest(peer=input_peer))
-                    if peer_stories_res and hasattr(peer_stories_res, 'stories') and peer_stories_res.stories.stories:
-                        stories_list = peer_stories_res.stories.stories
-                        story_ids = [s.id for s in stories_list]
-                        max_story_id = max(story_ids)
-
-                        await client(ReadStoriesRequest(peer=input_peer, max_id=max_story_id))
-                        
-                        users_with_stories += 1
-                        total_stories_viewed += len(story_ids)
-
-                        if auto_like:
-                            for story in stories_list:
-                                if random.random() < 0.35:
-                                    try:
-                                        reaction_emoji = random.choice(['👍', '❤️', '🔥', '😍', '💯'])
-                                        await client(SendReactionRequest(
-                                            peer=input_peer,
-                                            story_id=story.id,
-                                            reaction=ReactionEmoji(emoticon=reaction_emoji)
-                                        ))
-                                        total_reactions_sent += 1
-                                        await asyncio.sleep(random.uniform(1.0, 2.0))
-                                    except Exception:
-                                        pass
-                except Exception as e:
-                    print(f"Ошибка запроса сторис {clean_u}: {e}")
-
-            except FloodWaitError as e:
-                print(f"FloodWait {e.seconds} сек на {phone}")
-                if len(accounts) > 1:
-                    try: await client.disconnect()
-                    except Exception: pass
-                    acc_idx = (acc_idx + 1) % len(accounts)
-                    current_acc = accounts[acc_idx]
-                    client, phone, acc_id = await get_working_client(current_acc)
-            except Exception as e:
-                print(f"Ошибка получения юзера {clean_u}: {e}")
-
-            if (idx + 1) % 5 == 0 or idx == total_targets - 1:
-                try:
-                    await status_msg.edit_text(
-                        f"<b>Масслукинг в процессе ({checked_users}/{total_targets})...</b>\n\n"
-                        f"• Проверено целей: <b>{checked_users}</b>\n"
-                        f"• Найдено целей со сторис: <b>{users_with_stories}</b>\n"
-                        f"• Просмотрено сторис: <b>{total_stories_viewed}</b>\n"
-                        f"• Поставлено реакций: <b>{total_reactions_sent}</b>",
-                        parse_mode="HTML"
-                    )
-                except Exception:
-                    pass
-
-            await asyncio.sleep(random.uniform(6.0, 12.0))
-
-    finally:
-        if client:
-            try: await client.disconnect()
-            except Exception: pass
-
-    await status_msg.edit_text(
-        f"<b>Масслукинг полностью завершен!</b>\n\n"
-        f"• Всего проверено целей: <b>{checked_users}</b>\n"
-        f"• Юзеров с активными сторис: <b>{users_with_stories}</b>\n"
-        f"• Всего просмотрено сторис: <b>{total_stories_viewed}</b>\n"
-        f"• Отправлено реакций: <b>{total_reactions_sent}</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        parse_mode="HTML"
-    )
-
-
-# =========================================================
 # ПОИСК ПО НОМЕРАМ
 # =========================================================
 
@@ -3898,7 +3637,8 @@ async def process_channel(message: types.Message):
     if not parser_client:
         await status_msg.edit_text(
             "<b>Для сбора комментаторов добавьте 1 аккаунт через «Добавить аккаунт» (или укажите SYSTEM_SESSION в .env).</b>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML"
         )
         return
 
