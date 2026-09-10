@@ -562,7 +562,7 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР (РУССКИЙ ЯЗЫК + МОЛНИЕНОСНЫЙ ПАРСИНГ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (БЫСТРЫЙ EXECUTE + ПОЛНЫЕ СЧЕТЧИКИ)
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -596,6 +596,36 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     return []
 
 
+async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
+    # ВК возвращает объект counters ТОЛЬКО при поштучном вызове users.get({"user_id": ...}) [1.1.2]
+    code = f"""
+    var ids = {json.dumps(user_ids_chunk)};
+    var i = 0;
+    var res = [];
+    while (i < ids.length) {{
+        var u = API.users.get({{"user_id": ids[i], "fields": "counters,can_write_private_message,last_seen,first_name,last_name", "lang": "ru"}});
+        if (u.length > 0) {{
+            res.push(u[0]);
+        }}
+        i = i + 1;
+    }}
+    return res;
+    """
+    params = {
+        'code': code,
+        'access_token': token,
+        'v': '5.131',
+        'lang': 'ru'
+    }
+    try:
+        async with session.post('https://api.vk.com/method/execute', data=params, timeout=20) as resp:
+            data = await resp.json()
+            return data.get('response', []) or []
+    except Exception as e:
+        print(f"Ошибка execute VK: {e}")
+        return []
+
+
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
     token = vk_token.strip().strip('"').strip("'") if vk_token else ""
 
@@ -617,7 +647,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             url = f"https://api.vk.com/method/{method_name}"
             method_params['access_token'] = token
             method_params['v'] = '5.131'
-            method_params['lang'] = 'ru'  # Принудительно запрашиваем русский язык для ФИО
+            method_params['lang'] = 'ru'
 
             for attempt in range(max_retries):
                 try:
@@ -658,7 +688,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                             target_user = response_data_u[0]
                             break
                     elif obj.get('type') in ['group', 'page', 'event']:
-                        return False, f"Ссылка ведет на сообщество/группу VK (ID {obj.get('object_id')}), а не на профиль.", None
+                        return False, f"Ссылка ведет на сообщество/группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
 
         if not target_user:
             return False, f"Пользователь VK не найден. {last_api_error or ''}".strip(), None
@@ -672,27 +702,37 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         target_full_name = f"{target_first_name} {target_last_name}".strip()
         target_last_name_lower = target_last_name.strip().lower()
 
-        # Запрашиваем друзей сразу со всеми полями — 1 запрос забирает до 5000 друзей мгновенно
-        friends_response, err_msg = await call_vk_method('friends.get', {
-            'user_id': target_id,
-            'fields': 'first_name,last_name,can_write_private_message,last_seen,counters'
-        })
-
+        friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
         if err_msg:
             if "15" in err_msg or "30" in err_msg:
-                return False, f"Список друзей пользователя ID {target_id} скрыт настройками приватности.", None
+                return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK.", None
             if "5" in err_msg or "28" in err_msg:
-                return False, "Ошибка авторизации VK_TOKEN. Нужен пользовательский токен с правами friends.", None
+                return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен с правами 'friends'.", None
             return False, err_msg, None
 
-        raw_friends = friends_response.get('items', []) if isinstance(friends_response, dict) else []
-        if not raw_friends:
-            return False, f"У пользователя ID {target_id} нет друзей или список скрыт.", None
+        friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
+        if not friend_ids:
+            return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
+
+        chunk_size = 25
+        chunks = [friend_ids[j:j + chunk_size] for j in range(0, len(friend_ids), chunk_size)]
+        
+        sem = asyncio.Semaphore(3)
+        async def fetch_sub(c):
+            async with sem:
+                await asyncio.sleep(0.35)
+                return await fetch_vk_user_details_via_execute(session, token, c)
+
+        chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
+        friends_data = []
+        for res_item in chunk_results:
+            if isinstance(res_item, list):
+                friends_data.extend(res_item)
 
     now_ts = datetime.now().timestamp()
     all_items = []
 
-    for f in raw_friends:
+    for f in friends_data:
         if not isinstance(f, dict):
             continue
 
@@ -700,9 +740,10 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         first_name = f.get('first_name', '').strip()
         last_name = f.get('last_name', '').strip()
         full_name = f"{first_name} {last_name}".strip()
-        url = f"https://vk.com/id{f_id}"
 
+        url = f"https://vk.com/id{f_id}"
         pms_open = f.get('can_write_private_message', 0) == 1
+
         counters = f.get('counters', {})
         friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
 
@@ -723,7 +764,10 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     max_url_len = max([len(x['url']) for x in all_items], default=25)
     max_name_len = max([len(x['name']) for x in all_items], default=20)
 
-    recent_online, open_pms, closed_pms, same_surname = [], [], [], []
+    recent_online = []
+    open_pms = []
+    closed_pms = []
+    same_surname = []
     seen_ids = set()
 
     for x in all_items:
@@ -747,6 +791,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     same_surname.sort(key=lambda x: x['friends_cnt'])
 
     lines = [f"{target_full_name} https://vk.com/id{target_id}\n"]
+
     lines.append("Пользователи онлайн в течение последних 15 минут:")
     if recent_online:
         for x in recent_online:
@@ -778,7 +823,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     stats = {
         'target_name': target_full_name,
         'target_id': target_id,
-        'total': len(raw_friends),
+        'total': len(friends_data),
         'recent_open': len(recent_online),
         'open_pms': len(open_pms),
         'closed_pms': len(closed_pms),
@@ -2974,7 +3019,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             imported_user_ids = {imp.client_id: imp.user_id for imp in imported_list}
             imported_users_map = {u.id: u for u in users_list if u}
 
-            # Сопоставляем по client_id — находит юзера, даже если номер в профиле скрыт настройками приватности!
             for cid, uid in imported_user_ids.items():
                 if cid in client_id_to_phone:
                     ph = client_id_to_phone[cid]
@@ -2986,7 +3030,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         else:
                             found[ph] = f"ID:{u_obj.id}"
 
-            # Дополнительная сверка по отображаемым номерам
             for u in users_list:
                 if not u: continue
                 u_phone = getattr(u, 'phone', '') or ''
