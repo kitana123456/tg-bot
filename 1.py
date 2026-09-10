@@ -27,6 +27,13 @@ from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
 from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser, InputUser, Channel
+
+try:
+    from telethon.tl.functions.stories import GetPeerStoriesRequest, ReadStoriesRequest, SendReactionRequest
+    from telethon.tl.types import ReactionEmoji
+except ImportError:
+    pass
+
 from telethon.errors import (
     PeerFloodError,
     UserAlreadyParticipantError,
@@ -530,13 +537,11 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
     q_match = re.search(r'[?&](?:id|uid|sel|peer)=([0-9]+)', s, re.IGNORECASE)
     if q_match:
-        uid = q_match.group(1)
-        return [uid, f"id{uid}"]
+        return [q_match.group(1)]
 
     m_match = re.search(r'(?:wall|photo|video|audio|album|story|clip)([0-9]+)_[0-9]+', s, re.IGNORECASE)
     if m_match:
-        uid = m_match.group(1)
-        return [uid, f"id{uid}"]
+        return [m_match.group(1)]
 
     s = re.sub(r'^(?:[a-zA-Z0-9]+://)?(?:[a-zA-Z0-9-]+\.)*(?:vk\.com|vk\.ru|vk\.me|vkontakte\.ru)/', '', s, flags=re.IGNORECASE)
     s = s.lstrip('@').strip('/')
@@ -544,44 +549,15 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
     p_match = re.match(r'^(?:id|write|sel|fan|gifts|friends|wall|audios|videos|albums|tag|app|user)([0-9]+)$', s, re.IGNORECASE)
     if p_match:
-        uid = p_match.group(1)
-        return [uid, f"id{uid}"]
+        return [p_match.group(1)]
 
     if s.isdigit():
-        return [s, f"id{s}"]
+        return [s]
 
     if s:
         return [s]
 
     return []
-
-
-async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
-    code = f"""
-    var ids = {json.dumps(user_ids_chunk)};
-    var i = 0;
-    var res = [];
-    while (i < ids.length) {{
-        var u = API.users.get({{"user_id": ids[i], "fields": "counters,can_write_private_message,last_seen,first_name,last_name"}});
-        if (u.length > 0) {{
-            res.push(u[0]);
-        }}
-        i = i + 1;
-    }}
-    return res;
-    """
-    params = {
-        'code': code,
-        'access_token': token,
-        'v': '5.131'
-    }
-    try:
-        async with session.post('https://api.vk.com/method/execute', data=params) as resp:
-            data = await resp.json()
-            return data.get('response', []) or []
-    except Exception as e:
-        print(f"Ошибка выполнения execute VK: {e}")
-        return []
 
 
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
@@ -594,85 +570,75 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     if not candidates or not candidates[0]:
         return False, "Введен пустой запрос VK.", None
 
-    async with aiohttp.ClientSession() as session:
+    # Принудительно задаем прокси, чтобы запросы к VK шли не с IP Railway
+    proxy_url = "socks5://DsN7EbuE:Crhgg8M1@45.147.1.174:64577"
+
+    connector = aiohttp.TCPConnector(ssl=False)
+    async with aiohttp.ClientSession(connector=connector) as session:
         target_user = None
         last_api_error = None
         api_debug_logs = []
 
-        for cand in candidates:
-            params = {
-                'user_ids': cand,
-                'fields': 'last_name,first_name,deactivated',
-                'access_token': token,
-                'v': '5.131'
-            }
-            try:
-                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
-                    data = await resp.json()
-                    api_debug_logs.append(f"users.get({cand}): {json.dumps(data, ensure_ascii=False)}")
+        cand = candidates[0]
 
-                    if 'error' in data:
-                        err = data['error']
-                        code = err.get('error_code')
-                        msg = err.get('error_msg')
-                        last_api_error = f"VK API Error ({code}): {msg}"
-                        continue
+        async def call_vk_method(method_name: str, method_params: dict, max_retries: int = 7):
+            url = f"https://api.vk.com/method/{method_name}"
+            method_params['access_token'] = token
+            method_params['v'] = '5.131'
 
-                    res_list = data.get('response', [])
-                    if isinstance(res_list, list) and len(res_list) > 0:
-                        target_user = res_list[0]
-                        break
-            except Exception as e:
-                last_api_error = f"Ошибка сети: {e}"
-
-        if not target_user:
-            for cand in candidates:
-                params_res = {
-                    'screen_name': cand,
-                    'access_token': token,
-                    'v': '5.131'
-                }
+            for attempt in range(max_retries):
                 try:
-                    async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_res) as resp:
+                    await asyncio.sleep(2.0)
+                    
+                    async with session.get(url, params=method_params, proxy=proxy_url, timeout=20) as resp:
                         data = await resp.json()
-                        api_debug_logs.append(f"resolveScreenName({cand}): {json.dumps(data, ensure_ascii=False)}")
-
+                        
                         if 'error' in data:
                             err = data['error']
                             code = err.get('error_code')
                             msg = err.get('error_msg')
-                            last_api_error = f"VK API Error ({code}): {msg}"
-                            continue
-
-                        if 'response' in data and isinstance(data['response'], dict):
-                            obj = data['response']
-                            obj_type = obj.get('type')
-
-                            if obj_type == 'user':
-                                obj_id = str(obj.get('object_id'))
-                                params_u = {
-                                    'user_ids': obj_id,
-                                    'fields': 'last_name,first_name,deactivated',
-                                    'access_token': token,
-                                    'v': '5.131'
-                                }
-                                async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
-                                    data_u = await resp_u.json()
-                                    res_list = data_u.get('response', [])
-                                    if isinstance(res_list, list) and len(res_list) > 0:
-                                        target_user = res_list[0]
-                                        break
-                            elif obj_type in ['group', 'page', 'event']:
-                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
+                            
+                            if code == 9:
+                                wait_time = (attempt + 1) * 5
+                                api_debug_logs.append(f"Flood control on {method_name}, attempt {attempt+1}. Waiting {wait_time}s...")
+                                await asyncio.sleep(wait_time)
+                                continue
+                            
+                            return None, f"VK API Error ({code}): {msg}"
+                        
+                        return data.get('response'), None
                 except Exception as e:
-                    last_api_error = f"Ошибка сети: {e}"
+                    if attempt == max_retries - 1:
+                        return None, f"Ошибка сети с прокси: {e}"
+                    await asyncio.sleep(3)
+            
+            return None, "Превышено число попыток из-за ошибки Flood control (9)."
+
+        response_data, err_msg = await call_vk_method('users.get', {'user_ids': cand, 'fields': 'last_name,first_name,deactivated'})
+        
+        if err_msg:
+            last_api_error = err_msg
+        elif response_data and isinstance(response_data, list) and len(response_data) > 0:
+            target_user = response_data[0]
+
+        if not target_user and not cand.isdigit():
+            response_data, err_msg = await call_vk_method('utils.resolveScreenName', {'screen_name': cand})
+            if response_data and isinstance(response_data, dict):
+                obj = response_data
+                if obj.get('type') == 'user':
+                    obj_id = str(obj.get('object_id'))
+                    response_data_u, err_msg_u = await call_vk_method('users.get', {'user_ids': obj_id, 'fields': 'last_name,first_name,deactivated'})
+                    if response_data_u and isinstance(response_data_u, list) and len(response_data_u) > 0:
+                        target_user = response_data_u[0]
+                elif obj.get('type') in ['group', 'page', 'event']:
+                    return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
 
         if not target_user:
-            debug_str = "\n".join(api_debug_logs[:3])
+            debug_str = "\n".join(api_debug_logs[:5])
             if last_api_error:
                 return False, f"Ошибка от VK API: {last_api_error}.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>", None
             
-            return False, f"Пользователь VK по запросу '{target_raw}' не найден.\n\n<b>Ответ от VK API:</b>\n<code>{html.escape(debug_str)}</code>", None
+            return False, f"Пользователь VK по запросу '{target_raw}' не найден.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>", None
 
         if 'deactivated' in target_user:
             return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
@@ -683,41 +649,49 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         target_full_name = f"{target_first_name} {target_last_name}".strip()
         target_last_name_lower = target_last_name.strip().lower()
 
-        params_friends = {
-            'user_id': target_id,
-            'access_token': token,
-            'v': '5.131'
-        }
-        async with session.get('https://api.vk.com/method/friends.get', params=params_friends) as resp:
-            data = await resp.json()
-            if 'error' in data:
-                err = data['error']
-                code = err.get('error_code')
-                msg = err.get('error_msg')
-                if code in [15, 30]:
-                    return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK.", None
-                if code in [5, 28]:
-                    return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'.", None
-                return False, f"Ошибка VK API ({code}): {msg}", None
+        friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
+        if err_msg:
+            if "15" in err_msg or "30" in err_msg:
+                return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK.", None
+            if "5" in err_msg or "28" in err_msg:
+                return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'.", None
+            return False, err_msg, None
 
-            friends_response = data.get('response', {})
-            friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
-            if not friend_ids:
-                return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
+        friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
+        if not friend_ids:
+            return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
 
         friends_data = []
         chunk_size = 25
         
         for i in range(0, len(friend_ids), chunk_size * 3):
             sub_chunks = [friend_ids[j:j + chunk_size] for j in range(i, min(i + chunk_size * 3, len(friend_ids)), chunk_size)]
-            tasks = [fetch_vk_user_details_via_execute(session, token, sub_c) for sub_c in sub_chunks]
             
-            results = await asyncio.gather(*tasks)
-            for res_item in results:
-                if isinstance(res_item, list):
-                    friends_data.extend(res_item)
-            
-            await asyncio.sleep(0.3)
+            for sub_c in sub_chunks:
+                url_exec = "https://api.vk.com/method/execute"
+                code = f"""
+                var ids = {json.dumps(sub_c)};
+                var i = 0;
+                var res = [];
+                while (i < ids.length) {{
+                    var u = API.users.get({{"user_id": ids[i], "fields": "counters,can_write_private_message,last_seen,first_name,last_name"}});
+                    if (u.length > 0) {{
+                        res.push(u[0]);
+                    }}
+                    i = i + 1;
+                }}
+                return res;
+                """
+                params = {'code': code, 'access_token': token, 'v': '5.131'}
+                try:
+                    await asyncio.sleep(1.5)
+                    async with session.post(url_exec, data=params, proxy=proxy_url, timeout=20) as resp:
+                        data = await resp.json()
+                        res_item = data.get('response', []) or []
+                        if isinstance(res_item, list):
+                            friends_data.extend(res_item)
+                except Exception as e:
+                    print(f"Ошибка execute VK: {e}")
 
     now_ts = datetime.now().timestamp()
 
@@ -868,6 +842,11 @@ class CommentsCollectSG(StatesGroup):
 
 class VKFriendsSG(StatesGroup):
     waiting_for_vk_target = State()
+
+
+class MasslookingSG(StatesGroup):
+    selecting_account = State()
+    waiting_for_targets = State()
 
 
 # =========================================================
@@ -1201,6 +1180,7 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="Инвайтинг в Канал/Группу", callback_data="menu:inviting")
         ],
         [
+            InlineKeyboardButton(text="Масслукинг Сторис", callback_data="menu:masslooking"),
             InlineKeyboardButton(text="Управление профилями", callback_data="menu:profiles")
         ]
     ]
@@ -1652,7 +1632,7 @@ async def clean_dead_accounts_callback(callback: types.CallbackQuery):
 
     await callback.message.edit_text(
         f"Удалено невалидных аккаунтов: <b>{deleted}</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
         parse_mode="HTML"
     )
 
