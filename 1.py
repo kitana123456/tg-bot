@@ -532,135 +532,30 @@ async def get_parser_client(owner_id: int):
 # ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
 # =========================================================
 
-# =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
-# =========================================================
-
-VK_API_VERSION = '5.131'
-VK_API_URL = 'https://api.vk.com/method/'
-VK_API_MIN_INTERVAL = 0.35
-VK_API_MAX_RETRIES = 4
-_vk_api_lock = asyncio.Lock()
-_vk_api_last_request = 0.0
-
-
-class VKApiError(Exception):
-    def __init__(self, code: int, message: str, method: str):
-        self.code = code
-        self.message = message
-        self.method = method
-        super().__init__(f'VK API Error ({code}): {message}')
-
-
-async def vk_api_call(session: aiohttp.ClientSession, method: str, token: str,
-                      params: Optional[Dict] = None, retries: int = VK_API_MAX_RETRIES) -> dict:
-    """Безопасный вызов VK API с глобальным ограничением частоты и retry для Flood control."""
-    global _vk_api_last_request
-
-    request_params = dict(params or {})
-    request_params['access_token'] = token
-    request_params['v'] = VK_API_VERSION
-
-    backoff = [2.0, 5.0, 10.0, 20.0]
-    last_exception = None
-
-    for attempt in range(retries + 1):
-        try:
-            async with _vk_api_lock:
-                now = asyncio.get_running_loop().time()
-                wait_for = VK_API_MIN_INTERVAL - (now - _vk_api_last_request)
-                if wait_for > 0:
-                    await asyncio.sleep(wait_for)
-
-                _vk_api_last_request = asyncio.get_running_loop().time()
-
-                async with session.get(
-                    VK_API_URL + method,
-                    params=request_params,
-                    timeout=aiohttp.ClientTimeout(total=30)
-                ) as resp:
-                    data = await resp.json(content_type=None)
-
-            if not isinstance(data, dict):
-                raise VKApiError(-1, 'Некорректный ответ VK API.', method)
-
-            error = data.get('error')
-            if not error:
-                return data
-
-            code = int(error.get('error_code', -1))
-            message = str(error.get('error_msg', 'Неизвестная ошибка VK API'))
-
-            # 9 = Flood control. Не отправляем следующий запрос сразу,
-            # а выдерживаем паузу и повторяем автоматически.
-            if code == 9 and attempt < retries:
-                retry_after = error.get('retry_after')
-                try:
-                    delay = float(retry_after) if retry_after else backoff[min(attempt, len(backoff) - 1)]
-                except (TypeError, ValueError):
-                    delay = backoff[min(attempt, len(backoff) - 1)]
-                delay = max(1.0, min(delay, 60.0))
-                print(f'VK Flood control: повтор через {delay:.1f} сек. (попытка {attempt + 1}/{retries})')
-                await asyncio.sleep(delay)
-                continue
-
-            # Временные серверные ошибки тоже безопасно повторяем.
-            if code in (6, 10) and attempt < retries:
-                delay = backoff[min(attempt, len(backoff) - 1)]
-                await asyncio.sleep(delay)
-                continue
-
-            raise VKApiError(code, message, method)
-
-        except VKApiError:
-            raise
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-            last_exception = exc
-            if attempt < retries:
-                delay = backoff[min(attempt, len(backoff) - 1)]
-                print(f'VK network error in {method}: {exc}. Retry in {delay:.1f} sec.')
-                await asyncio.sleep(delay)
-                continue
-            raise VKApiError(-1, f'Ошибка сети: {exc}', method) from exc
-        except Exception as exc:
-            last_exception = exc
-            if attempt < retries:
-                delay = backoff[min(attempt, len(backoff) - 1)]
-                print(f'VK unexpected error in {method}: {exc}. Retry in {delay:.1f} sec.')
-                await asyncio.sleep(delay)
-                continue
-            raise VKApiError(-1, f'Ошибка запроса: {exc}', method) from exc
-
-    raise VKApiError(-1, str(last_exception or 'Неизвестная ошибка'), method)
-
-
 def extract_vk_candidates(target_raw: str) -> List[str]:
-    s = (target_raw or '').strip()
+    s = target_raw.strip()
 
     q_match = re.search(r'[?&](?:id|uid|sel|peer)=([0-9]+)', s, re.IGNORECASE)
     if q_match:
-        return [q_match.group(1)]
+        uid = q_match.group(1)
+        return [uid, f"id{uid}"]
 
     m_match = re.search(r'(?:wall|photo|video|audio|album|story|clip)([0-9]+)_[0-9]+', s, re.IGNORECASE)
     if m_match:
-        return [m_match.group(1)]
+        uid = m_match.group(1)
+        return [uid, f"id{uid}"]
 
-    s = re.sub(
-        r'^(?:[a-zA-Z0-9]+://)?(?:[a-zA-Z0-9-]+\.)*(?:vk\.com|vk\.ru|vk\.me|vkontakte\.ru)/',
-        '', s, flags=re.IGNORECASE
-    )
+    s = re.sub(r'^(?:[a-zA-Z0-9]+://)?(?:[a-zA-Z0-9-]+\.)*(?:vk\.com|vk\.ru|vk\.me|vkontakte\.ru)/', '', s, flags=re.IGNORECASE)
     s = s.lstrip('@').strip('/')
     s = s.split('?')[0].split('#')[0].strip()
 
-    p_match = re.match(
-        r'^(?:id|write|sel|fan|gifts|friends|wall|audios|videos|albums|tag|app|user)([0-9]+)$',
-        s, re.IGNORECASE
-    )
+    p_match = re.match(r'^(?:id|write|sel|fan|gifts|friends|wall|audios|videos|albums|tag|app|user)([0-9]+)$', s, re.IGNORECASE)
     if p_match:
-        return [p_match.group(1)]
+        uid = p_match.group(1)
+        return [uid, f"id{uid}"]
 
     if s.isdigit():
-        return [s]
+        return [s, f"id{s}"]
 
     if s:
         return [s]
@@ -669,328 +564,820 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
 
 async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
-    """Получает данные пользователей одним запросом users.get."""
-    if not user_ids_chunk:
-        return []
-
+    code = f"""
+    var ids = {json.dumps(user_ids_chunk)};
+    var i = 0;
+    var res = [];
+    while (i < ids.length) {{
+        var u = API.users.get({{"user_id": ids[i], "fields": "counters,can_write_private_message,last_seen,first_name,last_name"}});
+        if (u.length > 0) {{
+            res.push(u[0]);
+        }}
+        i = i + 1;
+    }}
+    return res;
+    """
+    params = {
+        'code': code,
+        'access_token': token,
+        'v': '5.131'
+    }
     try:
-        data = await vk_api_call(
-            session,
-            'users.get',
-            token,
-            {
-                'user_ids': ','.join(str(x) for x in user_ids_chunk),
-                'fields': 'counters,can_write_private_message,last_seen,first_name,last_name'
-            }
-        )
-        result = data.get('response', [])
-        return result if isinstance(result, list) else []
-    except VKApiError as exc:
-        print(f'VK users.get error ({exc.code}): {exc.message}')
+        async with session.post('https://api.vk.com/method/execute', data=params) as resp:
+            data = await resp.json()
+            return data.get('response', []) or []
+    except Exception as e:
+        print(f"Ошибка выполнения execute VK: {e}")
         return []
 
 
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
-    token = vk_token.strip().strip('"').strip("'") if vk_token else ''
+    token = vk_token.strip().strip('"').strip("'") if vk_token else ""
 
     if not token:
-        return False, 'Не указан VK_TOKEN в настройках Variables на Railway.', None
+        return False, "Не указан VK_TOKEN в настройках Variables на Railway.", None
 
     candidates = extract_vk_candidates(target_raw)
-    if not candidates:
-        return False, 'Не удалось определить профиль VK из введенного запроса.', None
+    if not candidates or not candidates[0]:
+        return False, "Введен пустой запрос VK.", None
 
-    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession() as session:
+        target_user = None
+        last_api_error = None
+        api_debug_logs = []
 
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            target_user = None
-            last_api_error = None
+        for cand in candidates:
+            params = {
+                'user_ids': cand,
+                'fields': 'last_name,first_name,deactivated',
+                'access_token': token,
+                'v': '5.131'
+            }
+            try:
+                async with session.get('https://api.vk.com/method/users.get', params=params) as resp:
+                    data = await resp.json()
+                    api_debug_logs.append(f"users.get({cand}): {json.dumps(data, ensure_ascii=False)}")
 
-            # Сначала ВСЕГДА users.get. Для числового ID этого достаточно.
-            for cand in candidates:
-                try:
-                    data = await vk_api_call(
-                        session,
-                        'users.get',
-                        token,
-                        {
-                            'user_ids': cand,
-                            'fields': 'last_name,first_name,deactivated'
-                        }
-                    )
-                    res_list = data.get('response', [])
-                    if isinstance(res_list, list) and res_list:
-                        target_user = res_list[0]
-                        break
-                except VKApiError as exc:
-                    last_api_error = exc
-                    # Для числового ID не делаем бессмысленный resolveScreenName.
-                    if str(cand).isdigit():
-                        break
-
-            # resolveScreenName нужен только для НЕчислового username.
-            if not target_user and candidates and not candidates[0].isdigit():
-                for cand in candidates:
-                    try:
-                        data = await vk_api_call(
-                            session,
-                            'utils.resolveScreenName',
-                            token,
-                            {'screen_name': cand}
-                        )
-                        obj = data.get('response')
-                        if not isinstance(obj, dict):
-                            continue
-
-                        obj_type = obj.get('type')
-                        obj_id = obj.get('object_id')
-
-                        if obj_type in ('group', 'page', 'event'):
-                            return False, (
-                                f'Указанная ссылка ведет на Сообщество/Группу VK '
-                                f'(ID {obj_id}), а не на профиль человека.'
-                            ), None
-
-                        if obj_type == 'user' and obj_id:
-                            data_u = await vk_api_call(
-                                session,
-                                'users.get',
-                                token,
-                                {
-                                    'user_ids': str(obj_id),
-                                    'fields': 'last_name,first_name,deactivated'
-                                }
-                            )
-                            res_list = data_u.get('response', [])
-                            if isinstance(res_list, list) and res_list:
-                                target_user = res_list[0]
-                                break
-                    except VKApiError as exc:
-                        last_api_error = exc
+                    if 'error' in data:
+                        err = data['error']
+                        code = err.get('error_code')
+                        msg = err.get('error_msg')
+                        last_api_error = f"VK API Error ({code}): {msg}"
                         continue
 
-            if not target_user:
-                if last_api_error:
-                    if last_api_error.code == 9:
-                        return False, (
-                            'VK временно ограничил частоту запросов. '
-                            'Бот автоматически повторил запросы, но ограничение пока не снято. '
-                            'Подождите немного и повторите.'
-                        ), None
-                    if last_api_error.code in (5, 28):
-                        return False, (
-                            'Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен '
-                            "VK с необходимыми правами доступа."
-                        ), None
-                    return False, f'VK не смог получить профиль: {last_api_error.message}', None
-                return False, f"Пользователь VK по запросу '{target_raw}' не найден.", None
+                    res_list = data.get('response', [])
+                    if isinstance(res_list, list) and len(res_list) > 0:
+                        target_user = res_list[0]
+                        break
+            except Exception as e:
+                last_api_error = f"Ошибка сети: {e}"
 
-            if 'deactivated' in target_user:
-                return False, (
-                    f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален."
-                ), None
-
-            target_id = target_user.get('id')
-            if not target_id:
-                return False, 'VK вернул профиль без ID пользователя.', None
-
-            target_first_name = target_user.get('first_name', '')
-            target_last_name = target_user.get('last_name', '')
-            target_full_name = f'{target_first_name} {target_last_name}'.strip()
-            target_last_name_lower = target_last_name.strip().lower()
-
-            # Получаем список друзей через тот же rate-limited helper.
-            try:
-                friends_data_response = await vk_api_call(
-                    session,
-                    'friends.get',
-                    token,
-                    {'user_id': target_id}
-                )
-            except VKApiError as exc:
-                if exc.code in (15, 30):
-                    return False, (
-                        f'Список друзей пользователя ID {target_id} '
-                        'закрыт настройками приватности VK.'
-                    ), None
-                if exc.code in (5, 28):
-                    return False, (
-                        'Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен '
-                        "VK с правами 'friends'."
-                    ), None
-                if exc.code == 9:
-                    return False, (
-                        'VK временно ограничил частоту запросов. '
-                        'Автоматические повторы не помогли. Попробуйте немного позже.'
-                    ), None
-                return False, f'Ошибка VK API ({exc.code}): {exc.message}', None
-
-            friends_response = friends_data_response.get('response', {})
-            friend_ids = (
-                friends_response.get('items', [])
-                if isinstance(friends_response, dict) else []
-            )
-            if not friend_ids:
-                return False, (
-                    f'У пользователя ID {target_id} нет друзей или список друзей скрыт.'
-                ), None
-
-            friends_data = []
-            chunk_size = 100
-
-            for i in range(0, len(friend_ids), chunk_size):
-                sub_chunk = friend_ids[i:i + chunk_size]
+        if not target_user:
+            for cand in candidates:
+                params_res = {
+                    'screen_name': cand,
+                    'access_token': token,
+                    'v': '5.131'
+                }
                 try:
-                    data = await vk_api_call(
-                        session,
-                        'users.get',
-                        token,
-                        {
-                            'user_ids': ','.join(str(x) for x in sub_chunk),
-                            'fields': 'counters,can_write_private_message,last_seen,first_name,last_name'
-                        }
-                    )
-                except VKApiError as exc:
-                    if exc.code == 9:
-                        return False, (
-                            'VK слишком часто получает запросы. '
-                            'Бот автоматически сделал паузы и повторы, но VK пока не снял ограничение. '
-                            'Попробуйте снова через некоторое время.'
-                        ), None
-                    return False, f'Ошибка VK API при получении друзей ({exc.code}): {exc.message}', None
+                    async with session.get('https://api.vk.com/method/utils.resolveScreenName', params=params_res) as resp:
+                        data = await resp.json()
+                        api_debug_logs.append(f"resolveScreenName({cand}): {json.dumps(data, ensure_ascii=False)}")
 
-                result = data.get('response', [])
-                if isinstance(result, list):
-                    friends_data.extend(result)
+                        if 'error' in data:
+                            err = data['error']
+                            code = err.get('error_code')
+                            msg = err.get('error_msg')
+                            last_api_error = f"VK API Error ({code}): {msg}"
+                            continue
 
-            now_ts = datetime.now().timestamp()
+                        if 'response' in data and isinstance(data['response'], dict):
+                            obj = data['response']
+                            obj_type = obj.get('type')
 
-        all_items = []
-        for f in friends_data:
-            if not isinstance(f, dict):
-                continue
+                            if obj_type == 'user':
+                                obj_id = str(obj.get('object_id'))
+                                params_u = {
+                                    'user_ids': obj_id,
+                                    'fields': 'last_name,first_name,deactivated',
+                                    'access_token': token,
+                                    'v': '5.131'
+                                }
+                                async with session.get('https://api.vk.com/method/users.get', params=params_u) as resp_u:
+                                    data_u = await resp_u.json()
+                                    res_list = data_u.get('response', [])
+                                    if isinstance(res_list, list) and len(res_list) > 0:
+                                        target_user = res_list[0]
+                                        break
+                            elif obj_type in ['group', 'page', 'event']:
+                                return False, f"Указанная ссылка ведет на Сообщество/Группу VK (ID {obj.get('object_id')}), а не на профиль человека.", None
+                except Exception as e:
+                    last_api_error = f"Ошибка сети: {e}"
 
-            f_id = f.get('id')
-            if not f_id:
-                continue
+        if not target_user:
+            debug_str = "\n".join(api_debug_logs[:3])
+            if last_api_error:
+                return False, f"Ошибка от VK API: {last_api_error}.\n\n<b>Лог ответов VK:</b>\n<code>{html.escape(debug_str)}</code>", None
+            
+            return False, f"Пользователь VK по запросу '{target_raw}' не найден.\n\n<b>Ответ от VK API:</b>\n<code>{html.escape(debug_str)}</code>", None
 
-            first_name = str(f.get('first_name', '')).strip()
-            last_name = str(f.get('last_name', '')).strip()
-            full_name = f'{first_name} {last_name}'.strip()
-            url = f'https://vk.com/id{f_id}'
+        if 'deactivated' in target_user:
+            return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
 
-            pms_open = f.get('can_write_private_message', 0) == 1
-            counters = f.get('counters', {})
-            friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
+        target_id = target_user['id']
+        target_first_name = target_user.get('first_name', '')
+        target_last_name = target_user.get('last_name', '')
+        target_full_name = f"{target_first_name} {target_last_name}".strip()
+        target_last_name_lower = target_last_name.strip().lower()
 
-            last_seen_obj = f.get('last_seen', {})
-            last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
-            is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
-
-            all_items.append({
-                'id': f_id,
-                'url': url,
-                'name': full_name,
-                'friends_cnt': friends_cnt,
-                'pms_open': pms_open,
-                'is_recent_online': is_recent_online,
-                'last_name': last_name
-            })
-
-        max_url_len = max([len(x['url']) for x in all_items], default=25)
-        max_name_len = max([len(x['name']) for x in all_items], default=20)
-
-        recent_online = []
-        open_pms = []
-        closed_pms = []
-        same_surname = []
-        seen_ids = set()
-
-        for x in all_items:
-            if x['is_recent_online']:
-                recent_online.append(x)
-                seen_ids.add(x['id'])
-
-        for x in all_items:
-            if x['id'] not in seen_ids:
-                if x['pms_open']:
-                    open_pms.append(x)
-                else:
-                    closed_pms.append(x)
-
-            if target_last_name_lower and x['last_name'].lower() == target_last_name_lower:
-                same_surname.append(x)
-
-        recent_online.sort(key=lambda x: x['friends_cnt'])
-        open_pms.sort(key=lambda x: x['friends_cnt'])
-        closed_pms.sort(key=lambda x: x['friends_cnt'])
-        same_surname.sort(key=lambda x: x['friends_cnt'])
-
-        def format_line(x):
-            return (
-                f"{str(x['id']).ljust(10)} | "
-                f"{x['name'][:max_name_len].ljust(max_name_len)} | "
-                f"{str(x['friends_cnt']).rjust(6)} | {x['url']}"
-            )
-
-        header = (
-            f"{'ID'.ljust(10)} | {'Имя'.ljust(max_name_len)} | "
-            f"{'Друзья'.rjust(6)} | Ссылка\n"
-            + '-' * (10 + 3 + max_name_len + 3 + 6 + 3 + max_url_len)
-        )
-
-        sections = [
-            ('ОНЛАЙН ЗА ПОСЛЕДНИЕ 15 МИНУТ', recent_online),
-            ('ОТКРЫТО ЛИЧНОЕ СООБЩЕНИЕ', open_pms),
-            ('ЗАКРЫТО ЛИЧНОЕ СООБЩЕНИЕ', closed_pms),
-            ('ОДНОФАМИЛЬЦЫ', same_surname),
-        ]
-
-        lines = [
-            f'Профиль: {target_full_name} (ID {target_id})',
-            f'https://vk.com/id{target_id}',
-            f'Всего друзей: {len(all_items)}',
-            f'Онлайн (15 мин): {len(recent_online)}',
-            f'С открытым ЛС: {len(open_pms)}',
-            f'С закрытым ЛС: {len(closed_pms)}',
-            f'Однофамильцы: {len(same_surname)}',
-            ''
-        ]
-
-        for title, items in sections:
-            lines.append(f'===== {title} ({len(items)}) =====')
-            if items:
-                lines.append(header)
-                lines.extend(format_line(x) for x in items)
-            else:
-                lines.append('Нет данных.')
-            lines.append('')
-
-        result_text = '\n'.join(lines)
-        stats = {
-            'target_id': target_id,
-            'target_name': target_full_name or f'ID {target_id}',
-            'total': len(all_items),
-            'recent_open': len(recent_online),
-            'open_pms': len(open_pms),
-            'closed_pms': len(closed_pms),
-            'same_surname': len(same_surname),
+        params_friends = {
+            'user_id': target_id,
+            'access_token': token,
+            'v': '5.131'
         }
-        return True, result_text, stats
+        async with session.get('https://api.vk.com/method/friends.get', params=params_friends) as resp:
+            data = await resp.json()
+            if 'error' in data:
+                err = data['error']
+                code = err.get('error_code')
+                msg = err.get('error_msg')
+                if code in [15, 30]:
+                    return False, f"Список друзей пользователя ID {target_id} закрыт настройками приватности VK.", None
+                if code in [5, 28]:
+                    return False, "Ошибка авторизации VK_TOKEN. Нужен Пользовательский токен (User Access Token) VK с правами 'friends'.", None
+                return False, f"Ошибка VK API ({code}): {msg}", None
 
-    except VKApiError as exc:
-        if exc.code == 9:
-            return False, (
-                'VK временно ограничил частоту запросов. '
-                'Автоматические повторы не помогли. Попробуйте немного позже.'
-            ), None
-        return False, f'Ошибка VK API ({exc.code}): {exc.message}', None
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        return False, f'Ошибка соединения с VK: {exc}', None
-    except Exception as exc:
-        print(f'Неожиданная ошибка VK parser: {exc}')
-        return False, f'Внутренняя ошибка VK-парсера: {exc}', None
+            friends_response = data.get('response', {})
+            friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
+            if not friend_ids:
+                return False, f"У пользователя ID {target_id} нет друзей или список друзей скрыт.", None
+
+        friends_data = []
+        chunk_size = 25
+        
+        for i in range(0, len(friend_ids), chunk_size * 3):
+            sub_chunks = [friend_ids[j:j + chunk_size] for j in range(i, min(i + chunk_size * 3, len(friend_ids)), chunk_size)]
+            tasks = [fetch_vk_user_details_via_execute(session, token, sub_c) for sub_c in sub_chunks]
+            
+            results = await asyncio.gather(*tasks)
+            for res_item in results:
+                if isinstance(res_item, list):
+                    friends_data.extend(res_item)
+            
+            await asyncio.sleep(0.3)
+
+    now_ts = datetime.now().timestamp()
+
+    all_items = []
+    for f in friends_data:
+        if not isinstance(f, dict):
+            continue
+
+        f_id = f.get('id')
+        first_name = f.get('first_name', '').strip()
+        last_name = f.get('last_name', '').strip()
+        full_name = f"{first_name} {last_name}".strip()
+
+        url = f"https://vk.com/id{f_id}"
+
+        pms_open = f.get('can_write_private_message', 0) == 1
+        counters = f.get('counters', {})
+        friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
+
+        last_seen_obj = f.get('last_seen', {})
+        last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
+        is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
+
+        all_items.append({
+            'id': f_id,
+            'url': url,
+            'name': full_name,
+            'friends_cnt': friends_cnt,
+            'pms_open': pms_open,
+            'is_recent_online': is_recent_online,
+            'last_name': last_name
+        })
+
+    max_url_len = max([len(x['url']) for x in all_items], default=25)
+    max_name_len = max([len(x['name']) for x in all_items], default=20)
+
+    recent_online = []
+    open_pms = []
+    closed_pms = []
+    same_surname = []
+
+    seen_ids = set()
+
+    for x in all_items:
+        if x['is_recent_online']:
+            recent_online.append(x)
+            seen_ids.add(x['id'])
+
+    for x in all_items:
+        if x['id'] not in seen_ids:
+            if x['pms_open']:
+                open_pms.append(x)
+            else:
+                closed_pms.append(x)
+
+        if target_last_name_lower and x['last_name'].lower() == target_last_name_lower:
+            same_surname.append(x)
+
+    recent_online.sort(key=lambda x: x['friends_cnt'])
+    open_pms.sort(key=lambda x: x['friends_cnt'])
+    closed_pms.sort(key=lambda x: x['friends_cnt'])
+    same_surname.sort(key=lambda x: x['friends_cnt'])
+
+    lines = [f"{target_full_name} https://vk.com/id{target_id}\n"]
+
+    lines.append("Пользователи онлайн в течение последних 15 минут:")
+    if recent_online:
+        for x in recent_online:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\nПользователи с открытым ЛС:")
+    if open_pms:
+        for x in open_pms:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\nПользователи с закрытым ЛС:")
+    if closed_pms:
+        for x in closed_pms:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\nОднофамильцы:")
+    if same_surname:
+        for x in same_surname:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    stats = {
+        'target_name': target_full_name,
+        'target_id': target_id,
+        'total': len(friends_data),
+        'recent_open': len(recent_online),
+        'open_pms': len(open_pms),
+        'closed_pms': len(closed_pms),
+        'same_surname': len(same_surname)
+    }
+
+    return True, "\n".join(lines), stats
+
+
+# =========================================================
+# FSM
+# =========================================================
+
+class AddAccountSG(StatesGroup):
+    waiting_for_phone = State()
+    waiting_for_code = State()
+    waiting_for_2fa = State()
+
+
+class MailingSG(StatesGroup):
+    selecting_account = State()
+    selecting_mode = State()
+    waiting_for_media = State()
+    waiting_for_text = State()
+    waiting_for_targets = State()
+    confirm = State()
+
+
+class InvitingSG(StatesGroup):
+    waiting_for_target_chat = State()
+    waiting_for_users_list = State()
+    confirm = State()
+
+
+class PhoneSearchSG(StatesGroup):
+    waiting_for_phones = State()
+
+
+class MassEditSG(StatesGroup):
+    selecting_scope = State()
+    choosing_action = State()
+    waiting_for_names_bio = State()
+    waiting_for_photos = State()
+    waiting_for_usernames = State()
+    waiting_for_2fa = State()
+
+
+class CommentsCollectSG(StatesGroup):
+    waiting_for_link = State()
+
+
+class VKFriendsSG(StatesGroup):
+    waiting_for_vk_target = State()
+
+
+class MasslookingSG(StatesGroup):
+    selecting_account = State()
+    waiting_for_targets = State()
+
+
+# =========================================================
+# ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT И КАПЧИ
+# =========================================================
+
+def extract_captcha_url(resp) -> Optional[str]:
+    if not resp:
+        return None
+
+    urls = []
+
+    if hasattr(resp, 'buttons') and resp.buttons:
+        for row in resp.buttons:
+            for button in row:
+                if hasattr(button, 'url') and button.url:
+                    urls.append(button.url)
+                
+                btn_obj = getattr(button, 'button', None)
+                if btn_obj:
+                    if getattr(btn_obj, 'url', None):
+                        urls.append(btn_obj.url)
+                    web_app = getattr(btn_obj, 'web_app', None)
+                    if web_app and getattr(web_app, 'url', None):
+                        urls.append(web_app.url)
+
+    if hasattr(resp, 'text') and resp.text:
+        found_urls = re.findall(r'https?://[^\s<>"]+', resp.text)
+        urls.extend(found_urls)
+
+    for u in set(urls):
+        u_clean = u.strip().rstrip(".,);")
+        u_lower = u_clean.lower()
+
+        if any(ignore in u_lower for ignore in ["telegram.org/faq", "t.me/share", "t.me/spambot?start="]):
+            continue
+        
+        if any(target in u_lower for target in ["spambot", "verify", "captcha", "telegram.org", "t.me"]):
+            return u_clean
+
+    for u in set(urls):
+        u_clean = u.strip().rstrip(".,);")
+        if not any(ignore in u_clean.lower() for ignore in ["telegram.org/faq", "t.me/share"]):
+            return u_clean
+
+    return None
+
+
+def parse_spambot_expiration(text: str) -> str:
+    text_lower = text.lower()
+
+    perm_keywords = [
+        "dura lex", "не будут сняты", "permanent", "навсегда", 
+        "cannot be removed", "не подлежит разблокировке", "dura lex, sed lex"
+    ]
+    if any(kw in text_lower for kw in perm_keywords):
+        return "Спам-блок (Навсегда)"
+
+    ru_match = re.search(r'до\s+([0-9]{1,2}\s+[а-яА-Яa-zA-Z]+(?:\s+[0-9]{4})?(?:[^\.\n,\n]*?)(?:utc|г\.?|года)?)', text, re.IGNORECASE)
+    if ru_match:
+        date_str = ru_match.group(1).strip()
+        return f"Спам-блок (до {date_str})"
+
+    en_match = re.search(r'until\s+([0-9]{1,2}\s+[a-zA-A]+(?:\s+[0-9]{4})?(?:[^\.\n,\n]*?)(?:utc)?)', text, re.IGNORECASE)
+    if en_match:
+        date_str = en_match.group(1).strip()
+        return f"Спам-блок (до {date_str})"
+
+    return "Спам-блок"
+
+
+def generate_human_appeal_text() -> str:
+    greetings = [
+        "Здравствуйте, служба поддержки Telegram!",
+        "Добрый день!",
+        "Здравствуйте!",
+        "Приветствую поддержку Telegram!"
+    ]
+    statements = [
+        "Мой аккаунт был ограничен по ошибке.",
+        "Похоже, ограничения были наложены ошибочно.",
+        "Произошла ошибка при автоматической блокировке аккаунта.",
+        "Мой профиль попал под спам-блок случайно."
+    ]
+    explanations = [
+        "Я использую Telegram только для личного общения и работы. Никакого спама или массовых рассылок не совершалось.",
+        "Я никому не рассылал нежелательные сообщения и не нарушал правил платформы, переписывался только по делу.",
+        "Никаких массовых сообщений или рекламы с этого аккаунта не отправлялось, система ошиблась.",
+        "Я общался исключительно с друзьями и клиентами по делу, никакого спама незнакомцам не писал."
+    ]
+    requests = [
+        "Пожалуйста, проверьте мой аккаунт и снимите ограничения. Заранее спасибо!",
+        "Прошу пересмотреть решение и разблокировать отправку сообщений. Спасибо за помощь!",
+        "Проверьте, пожалуйста, информацию и помогите восстановить полный доступ.",
+        "Надеюсь на вашу помощь в снятии спам-блока. Заранее благодарю!"
+    ]
+    return f"{random.choice(greetings)} {random.choice(statements)} {random.choice(explanations)} {random.choice(requests)}"
+
+
+async def check_account_full_status(session_str: str, acc_id: Optional[int] = None) -> tuple[str, str]:
+    client = TelegramClient(
+        StringSession(session_str), API_ID, API_HASH,
+        proxy=get_random_proxy(),
+        timeout=5, connection_retries=1
+    )
+    res_emoji, res_desc = "[ERR]", "Ошибка подключения"
+
+    try:
+        await client.connect()
+    except Exception:
+        client = TelegramClient(
+            StringSession(session_str), API_ID, API_HASH,
+            proxy=None,
+            timeout=10, connection_retries=2
+        )
+        try:
+            await client.connect()
+        except Exception:
+            if acc_id: update_account_status_in_db(acc_id, "[ERR]")
+            return "[ERR]", "Ошибка подключения"
+
+    try:
+        if not await client.is_user_authorized():
+            res_emoji, res_desc = "[ERR]", "Недействительна"
+            if acc_id: update_account_status_in_db(acc_id, "[ERR]")
+            return res_emoji, res_desc
+
+        me = await client.get_me()
+        if not me or getattr(me, 'restricted', False):
+            res_emoji, res_desc = "[ERR]", "Заблокирован"
+            if acc_id: update_account_status_in_db(acc_id, "[ERR]")
+            return res_emoji, res_desc
+
+        if acc_id and me:
+            update_account_profile_info(acc_id, me.first_name, me.last_name, me.username)
+
+        try:
+            async with client.conversation('@SpamBot', timeout=6) as conv:
+                await conv.send_message('/start')
+                resp = await conv.get_response()
+                raw_text = resp.text if resp and resp.text else ""
+                text = raw_text.lower()
+
+                clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "free as a bird", "ограничений нет", "не ограничен"]
+                block_phrases = ["ограничен", "limited", "жалоб", "наложены ограничения", "пока не можете", "к сожалению", "dura lex"]
+
+                if any(phrase in text for phrase in clean_phrases):
+                    res_emoji, res_desc = "[OK]", "Активен"
+                elif any(phrase in text for phrase in block_phrases):
+                    res_desc = parse_spambot_expiration(raw_text)
+                    res_emoji = "[WARN]"
+                else:
+                    res_emoji, res_desc = "[OK]", "Активен"
+        except Exception:
+            res_emoji, res_desc = "[OK]", "Активен"
+
+    except Exception:
+        res_emoji, res_desc = "[ERR]", "Ошибка / Удален"
+    finally:
+        if acc_id: update_account_status_in_db(acc_id, res_emoji)
+        await client.disconnect()
+
+    return res_emoji, res_desc
+
+
+async def get_account_status_emoji(session_str: str, acc_id: Optional[int] = None) -> str:
+    emoji, _ = await check_account_full_status(session_str, acc_id=acc_id)
+    return emoji
+
+
+async def run_smart_spambot_loop(conv, is_phase2: bool = False) -> tuple[str, str, Optional[str]]:
+    clean_phrases = ["свободен", "good news", "никаких ограничений", "no limits", "ограничений нет", "не ограничен"]
+    completion_phrases = [
+        "заявка уже", "на рассмотрении", "уже отправлена", "reviewing", "pending", 
+        "передана", "проверят", "спасибо", "принято", "наши сотрудники", "thank you",
+        "будет рассмотрена", "рассмотрение"
+    ]
+
+    await conv.send_message('/start')
+    resp = await conv.get_response()
+
+    for step in range(8):
+        if not resp or not resp.text:
+            break
+
+        text_lower = resp.text.lower()
+
+        if any(p in text_lower for p in clean_phrases):
+            return 'clean', "<b>Ограничений нет! Аккаунт полностью свободен.</b>", None
+
+        if any(p in text_lower for p in completion_phrases):
+            final_text = resp.text[:350] if resp.text else "Заявка передана поддержке."
+            return 'completed', f"<b>Заявка принята и находится на рассмотрении!</b>\n\nОтвет SpamBot:\n<i>{html.escape(final_text)}</i>", None
+
+        captcha_url = extract_captcha_url(resp)
+        if captcha_url and not is_phase2:
+            return 'needs_verification', resp.text, captcha_url
+
+        clicked = False
+        if resp.buttons:
+            for r_idx, row in enumerate(resp.buttons):
+                for c_idx, button in enumerate(row):
+                    btn_txt = (button.text or "").lower()
+
+                    if is_phase2 and any(kw in btn_txt for kw in ["done", "готово", "прошел", "подтвердил", "далее", "completed"]):
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
+
+                    elif any(kw in btn_txt for kw in ["ошибка", "mistake", "жалоба", "appeal", "это ошибка", "this is a mistake"]):
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
+
+                    elif any(kw in btn_txt for kw in ["нет", "no", "не делал", "never", "не писал"]):
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
+
+                    elif any(kw in btn_txt for kw in ["да", "yes", "уверен", "confirm", "согласен", "подтверждаю"]):
+                        await resp.click(r_idx, c_idx)
+                        resp = await conv.get_response()
+                        clicked = True
+                        break
+
+                if clicked:
+                    break
+
+            if clicked:
+                await asyncio.sleep(1.2)
+                continue
+
+        text_request_kw = ["напишите", "опишите", "почему", "reason", "details", "explain", "расскажите", "сообщение"]
+        if any(kw in text_lower for kw in text_request_kw) or "ошибк" in text_lower or "проблем" in text_lower:
+            appeal_msg = generate_human_appeal_text()
+            await conv.send_message(appeal_msg)
+            resp = await conv.get_response()
+            await asyncio.sleep(1.2)
+            continue
+        else:
+            appeal_msg = generate_human_appeal_text()
+            await conv.send_message(appeal_msg)
+            resp = await conv.get_response()
+            await asyncio.sleep(1.2)
+            break
+
+    final_resp_text = resp.text[:350] if (resp and resp.text) else "Заявка отправлена."
+    return 'completed', f"<b>Апелляция успешно подана и находится на рассмотрении!</b>\n\nОтвет SpamBot:\n<i>{html.escape(final_resp_text)}</i>", None
+
+
+async def run_spambot_dialog_phase1(session_str: str) -> tuple[str, str, Optional[str]]:
+    client = TelegramClient(
+        StringSession(session_str), API_ID, API_HASH,
+        proxy=get_random_proxy(),
+        timeout=5, connection_retries=1
+    )
+    try:
+        await client.connect()
+    except Exception:
+        client = TelegramClient(
+            StringSession(session_str), API_ID, API_HASH,
+            proxy=None,
+            timeout=10, connection_retries=2
+        )
+        try:
+            await client.connect()
+        except Exception as e:
+            return 'error', f"Ошибка подключения: {html.escape(str(e))}", None
+
+    try:
+        if not await client.is_user_authorized():
+            return 'error', "Сессия недействительна.", None
+
+        async with client.conversation('@SpamBot', timeout=15) as conv:
+            return await run_smart_spambot_loop(conv, is_phase2=False)
+
+    except Exception as e:
+        return 'error', f"Ошибка: {html.escape(str(e))}", None
+    finally:
+        await client.disconnect()
+
+
+async def run_spambot_dialog_phase2(session_str: str) -> tuple[bool, str]:
+    client = TelegramClient(
+        StringSession(session_str), API_ID, API_HASH,
+        proxy=get_random_proxy(),
+        timeout=5, connection_retries=1
+    )
+    try:
+        await client.connect()
+    except Exception:
+        client = TelegramClient(
+            StringSession(session_str), API_ID, API_HASH,
+            proxy=None,
+            timeout=10, connection_retries=2
+        )
+        try:
+            await client.connect()
+        except Exception as e:
+            return False, f"Ошибка подключения: {html.escape(str(e))}"
+
+    try:
+        if not await client.is_user_authorized():
+            return False, "Сессия недействительна."
+
+        async with client.conversation('@SpamBot', timeout=15) as conv:
+            status, text, _ = await run_smart_spambot_loop(conv, is_phase2=True)
+            return True, text
+
+    except Exception as e:
+        return False, f"Ошибка при продолжении диалога: {html.escape(str(e))}"
+    finally:
+        await client.disconnect()
+
+
+# =========================================================
+# ГЛАВНАЯ ИНЛАЙН-ПАНЕЛЬ
+# =========================================================
+
+def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
+    kb = [
+        [
+            InlineKeyboardButton(text="Собрать комментарии", callback_data="menu:comments"),
+            InlineKeyboardButton(text="Поиск по номерам", callback_data="menu:phones")
+        ],
+        [
+            InlineKeyboardButton(text="Собрать друзей VK", callback_data="menu:vk_friends"),
+            InlineKeyboardButton(text="Инвайтинг в Канал/Группу", callback_data="menu:inviting")
+        ],
+        [
+            InlineKeyboardButton(text="Масслукинг Сторис", callback_data="menu:masslooking"),
+            InlineKeyboardButton(text="Управление профилями", callback_data="menu:profiles")
+        ]
+    ]
+    if user_id == ADMIN_ID:
+        kb.append([InlineKeyboardButton(text="Админ-панель", callback_data="menu:admin")])
+
+    return InlineKeyboardMarkup(inline_keyboard=kb)
+
+
+async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
+    user_id = event.from_user.id
+    status = get_user_access_status(user_id)
+
+    if status == "approved":
+        return True
+
+    msg = event.message if isinstance(event, types.CallbackQuery) else event
+
+    if status == "denied":
+        await msg.answer("<b>Отказано в доступе.</b>", parse_mode="HTML")
+        return False
+
+    await msg.answer("<b>Ожидайте подтверждения доступа администратором.</b>", parse_mode="HTML")
+    return False
+
+
+# =========================================================
+# START И ОБРАБОТКА МЕНЮ
+# =========================================================
+
+@dp.message(CommandStart())
+@dp.message(Command("menu"))
+async def start_cmd(message: types.Message, state: FSMContext):
+    await state.clear()
+    user_id = message.from_user.id
+    status = get_user_access_status(user_id)
+
+    rm_msg = await message.answer("...", reply_markup=types.ReplyKeyboardRemove())
+    await rm_msg.delete()
+
+    if status == "approved":
+        await message.answer(
+            "<b>Главная панель управления:</b>\n\n"
+            "<i>Вы можете закрепить это сообщение в чате. При кликах на функции будут создаваться новые сообщения снизу.</i>",
+            reply_markup=main_inline_keyboard(user_id),
+            parse_mode="HTML"
+        )
+        return
+
+    if status == "denied":
+        await message.answer("<b>Доступ запрещен.</b>", parse_mode="HTML")
+        return
+
+    set_user_access_status(user_id, "pending")
+
+    user_info = f"Пользователь: {html.escape(message.from_user.full_name)} (@{message.from_user.username or 'нет'})\nID: <code>{user_id}</code>"
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Разрешить", callback_data=f"adm_app:{user_id}"),
+        InlineKeyboardButton(text="Запретить", callback_data=f"adm_den:{user_id}")
+    ]])
+
+    await bot.send_message(ADMIN_ID, f"<b>Заявка на доступ:</b>\n\n{user_info}", reply_markup=kb, parse_mode="HTML")
+    await message.answer("<b>Заявка отправлена администратору.</b>", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "menu:close")
+async def close_secondary_msg_callback(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+
+# =========================================================
+# АДМИН-ПАНЕЛЬ
+# =========================================================
+
+@dp.callback_query(F.data.startswith("adm_app:"))
+async def approve_user_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    target_user_id = int(callback.data.split(":")[1])
+    set_user_access_status(target_user_id, "approved")
+    await callback.message.edit_text(f"Доступ разрешен <code>{target_user_id}</code>", parse_mode="HTML")
+    try:
+        await bot.send_message(target_user_id, "<b>Доступ разрешен!</b>", reply_markup=main_inline_keyboard(target_user_id),
+                               parse_mode="HTML")
+    except Exception:
+        pass
+
+
+@dp.callback_query(F.data.startswith("adm_den:"))
+async def deny_user_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    target_user_id = int(callback.data.split(":")[1])
+    set_user_access_status(target_user_id, "denied")
+    await callback.message.edit_text(f"Доступ запрещен <code>{target_user_id}</code>", parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "menu:admin")
+async def admin_panel_callback(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if callback.from_user.id != ADMIN_ID:
+        return
+    users = get_all_managed_users()
+    if not users:
+        await callback.message.answer(
+            "Список пользователей пуст.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+        )
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    for uid, status in users:
+        label = "Разрешен" if status == "approved" else ("Заблокирован" if status == "denied" else "Ожидает")
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text=f"ID {uid} ({label})", callback_data=f"adm_user:{uid}")])
+
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
+    await callback.message.answer("<b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_user:"))
+async def process_adm_user_manage(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    target_user_id = int(callback.data.split(":")[1])
+    status = get_user_access_status(target_user_id)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    if status == "approved":
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text="Заблокировать", callback_data=f"adm_revoke:{target_user_id}")])
+    else:
+        kb.inline_keyboard.append(
+            [InlineKeyboardButton(text="Выдать доступ", callback_data=f"adm_grant:{target_user_id}")])
+
+    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="menu:admin")])
+    await callback.message.edit_text(f"Пользователь: <code>{target_user_id}</code>\nСтатус: <b>{status}</b>",
+                                     reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_revoke:"))
+async def process_adm_revoke(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    target_user_id = int(callback.data.split(":")[1])
+    set_user_access_status(target_user_id, "denied")
+    await callback.answer("Заблокирован", show_alert=True)
+    await process_adm_user_manage(callback)
+
+
+@dp.callback_query(F.data.startswith("adm_grant:"))
+async def process_adm_grant(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    target_user_id = int(callback.data.split(":")[1])
+    set_user_access_status(target_user_id, "approved")
+    await callback.answer("Разрешен", show_alert=True)
+    await process_adm_user_manage(callback)
 
 
 # =========================================================
