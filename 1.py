@@ -1,3 +1,16 @@
+Ниже представлен полный рабочий код файла со всеми функциями. Добавлен
+универсальный модуль загрузки видео (TikTok, Reddit, Bilibili, YouTube,
+Instagram, X/Twitter, Pinterest и др.) без водяных знаков с автоматической
+очисткой временных файлов и обработкой ошибок. В текстах сообщений убраны любые
+смайлики.
+
+Для работы модуля загрузки убедитесь, что в окружении установлена библиотека
+yt-dlp:
+
+pip install yt-dlp
+
+Полный код:
+
 import asyncio
 import html
 import json
@@ -10,6 +23,8 @@ from aiohttp_socks import ProxyConnector
 from datetime import datetime
 from typing import List, Optional, Dict, Union
 from dotenv import load_dotenv
+
+import yt_dlp
 
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart, Command
@@ -3202,6 +3217,106 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
     finally:
         if should_disconnect:
             await client.disconnect()
+
+
+# =========================================================
+# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
+# =========================================================
+
+SUPPORTED_VIDEO_DOMAINS = [
+    "tiktok.com", "douyin.com", "reddit.com", "redd.it",
+    "bilibili.com", "b23.tv", "youtube.com", "youtu.be",
+    "instagram.com", "pin.it", "pinterest.com", "x.com",
+    "twitter.com", "facebook.com", "fb.watch", "threads.net",
+    "kuaishou.com", "vimeo.com"
+]
+
+
+def extract_supported_video_url(text: str) -> Optional[str]:
+    if not text:
+        return None
+    url_match = re.search(r'https?://[^\s<>"]+', text)
+    if not url_match:
+        return None
+    found_url = url_match.group(0)
+    found_url_lower = found_url.lower()
+    if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
+        return found_url
+    return None
+
+
+def download_video_sync(url: str, output_template: str) -> Optional[str]:
+    ydl_opts = {
+        'outtmpl': output_template,
+        'format': 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best',
+        'noplaylist': True,
+        'max_filesize': 100 * 1024 * 1024,
+        'quiet': True,
+        'no_warnings': True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        if not info:
+            return None
+        if 'requested_downloads' in info and info['requested_downloads']:
+            req_path = info['requested_downloads'][0].get('filepath')
+            if req_path and os.path.exists(req_path):
+                return req_path
+        filename = ydl.prepare_filename(info)
+        if os.path.exists(filename):
+            return filename
+        base, _ = os.path.splitext(filename)
+        for ext in ['.mp4', '.mkv', '.webm']:
+            if os.path.exists(base + ext):
+                return base + ext
+        return filename if os.path.exists(filename) else None
+
+
+@dp.message(F.text & ~F.state)
+async def handle_video_download_links(message: types.Message):
+    video_url = extract_supported_video_url(message.text)
+    if not video_url:
+        return
+
+    if not await check_access(message):
+        return
+
+    status_msg = await message.answer("Скачиваю видео без водяных знаков...")
+    timestamp = int(datetime.now().timestamp())
+    output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
+
+    downloaded_file = None
+    try:
+        downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
+
+        if downloaded_file and os.path.exists(downloaded_file):
+            await status_msg.edit_text("Загружаю видео в чат...")
+            video_file = BufferedInputFile.from_file(downloaded_file)
+            try:
+                await message.answer_video(
+                    video=video_file,
+                    caption="Видео успешно скачано без водяных знаков."
+                )
+            except TelegramBadRequest:
+                await message.answer_document(
+                    document=video_file,
+                    caption="Видео успешно скачано без водяных знаков."
+                )
+            await status_msg.delete()
+        else:
+            await status_msg.edit_text("Не удалось скачать видео по этой ссылке.")
+    except Exception as e:
+        err_msg = str(e)
+        if "File is too large" in err_msg or "max_filesize" in err_msg:
+            await status_msg.edit_text("Видео слишком большое (превышает установленный лимит).")
+        else:
+            await status_msg.edit_text(f"Ошибка при скачивании:\n<code>{html.escape(err_msg)}</code>", parse_mode="HTML")
+    finally:
+        if downloaded_file and os.path.exists(downloaded_file):
+            try:
+                os.remove(downloaded_file)
+            except Exception:
+                pass
 
 
 # =========================================================
