@@ -596,7 +596,25 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
     return []
 
 
-async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[int]) -> List[dict]:
+def extract_vk_ids_from_raw_text(raw_text: str) -> List[str]:
+    """Извлекает список VK ID или юзернеймов из строк любого формата (txt, csv, pipe)"""
+    extracted = []
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        token_part = line.split('|')[0].split(';')[0].split('\t')[0].split(',')[0].strip()
+        cands = extract_vk_candidates(token_part)
+        if cands:
+            extracted.append(cands[0])
+        else:
+            m = re.search(r'\b(\d{4,12})\b', line)
+            if m:
+                extracted.append(m.group(1))
+    return list(dict.fromkeys(extracted))
+
+
+async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[Union[int, str]]) -> List[dict]:
     # ВК возвращает объект counters ТОЛЬКО при поштучном вызове users.get({"user_id": ...}) [1.1.2]
     code = f"""
     var ids = {json.dumps(user_ids_chunk)};
@@ -626,9 +644,108 @@ async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk:
         return []
 
 
+def build_vk_sorted_report(all_items: List[dict], header_line: str, target_last_name: str = "") -> tuple[str, dict]:
+    now_ts = datetime.now().timestamp()
+    processed_items = []
+
+    for f in all_items:
+        if not isinstance(f, dict):
+            continue
+
+        f_id = f.get('id')
+        first_name = f.get('first_name', '').strip()
+        last_name = f.get('last_name', '').strip()
+        full_name = f"{first_name} {last_name}".strip()
+
+        url = f"https://vk.com/id{f_id}"
+        pms_open = f.get('can_write_private_message', 0) == 1
+
+        counters = f.get('counters', {})
+        friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
+
+        last_seen_obj = f.get('last_seen', {})
+        last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
+        is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
+
+        processed_items.append({
+            'id': f_id,
+            'url': url,
+            'name': full_name,
+            'friends_cnt': friends_cnt,
+            'pms_open': pms_open,
+            'is_recent_online': is_recent_online,
+            'last_name': last_name
+        })
+
+    max_url_len = max([len(x['url']) for x in processed_items], default=25)
+    max_name_len = max([len(x['name']) for x in processed_items], default=20)
+
+    recent_online, open_pms, closed_pms, same_surname = [], [], [], []
+    seen_ids = set()
+
+    for x in processed_items:
+        if x['is_recent_online']:
+            recent_online.append(x)
+            seen_ids.add(x['id'])
+
+    target_ln_lower = target_last_name.strip().lower()
+    for x in processed_items:
+        if x['id'] not in seen_ids:
+            if x['pms_open']:
+                open_pms.append(x)
+            else:
+                closed_pms.append(x)
+
+        if target_ln_lower and x['last_name'].lower() == target_ln_lower:
+            same_surname.append(x)
+
+    recent_online.sort(key=lambda x: x['friends_cnt'])
+    open_pms.sort(key=lambda x: x['friends_cnt'])
+    closed_pms.sort(key=lambda x: x['friends_cnt'])
+    same_surname.sort(key=lambda x: x['friends_cnt'])
+
+    lines = [f"{header_line}\n"]
+    lines.append("Пользователи онлайн в течение последних 15 минут:")
+    if recent_online:
+        for x in recent_online:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\nПользователи с открытым ЛС:")
+    if open_pms:
+        for x in open_pms:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    lines.append("\nПользователи с закрытым ЛС:")
+    if closed_pms:
+        for x in closed_pms:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
+
+    if target_ln_lower:
+        lines.append("\nОднофамильцы:")
+        if same_surname:
+            for x in same_surname:
+                lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+        else:
+            lines.append("Нет пользователей")
+
+    stats = {
+        'total': len(processed_items),
+        'recent_open': len(recent_online),
+        'open_pms': len(open_pms),
+        'closed_pms': len(closed_pms),
+        'same_surname': len(same_surname)
+    }
+    return "\n".join(lines), stats
+
+
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
     token = vk_token.strip().strip('"').strip("'") if vk_token else ""
-
     if not token:
         return False, "Не указан VK_TOKEN в настройках Variables на Railway.", None
 
@@ -700,7 +817,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         target_first_name = target_user.get('first_name', '')
         target_last_name = target_user.get('last_name', '')
         target_full_name = f"{target_first_name} {target_last_name}".strip()
-        target_last_name_lower = target_last_name.strip().lower()
 
         friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
         if err_msg:
@@ -729,108 +845,52 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             if isinstance(res_item, list):
                 friends_data.extend(res_item)
 
-    now_ts = datetime.now().timestamp()
-    all_items = []
+    report_text, stats = build_vk_sorted_report(
+        friends_data,
+        header_line=f"{target_full_name} https://vk.com/id{target_id}",
+        target_last_name=target_last_name
+    )
+    stats['target_name'] = target_full_name
+    stats['target_id'] = target_id
+    return True, report_text, stats
 
-    for f in friends_data:
-        if not isinstance(f, dict):
-            continue
 
-        f_id = f.get('id')
-        first_name = f.get('first_name', '').strip()
-        last_name = f.get('last_name', '').strip()
-        full_name = f"{first_name} {last_name}".strip()
+async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], file_title: str = "База пользователей") -> tuple[bool, str, Optional[dict]]:
+    token = vk_token.strip().strip('"').strip("'") if vk_token else ""
+    if not token:
+        return False, "Не указан VK_TOKEN в настройках Variables на Railway.", None
+    if not raw_id_list:
+        return False, "Список пользователей пуст.", None
 
-        url = f"https://vk.com/id{f_id}"
-        pms_open = f.get('can_write_private_message', 0) == 1
+    proxy_url = get_vk_proxy_url()
+    connector = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
 
-        counters = f.get('counters', {})
-        friends_cnt = counters.get('friends', 0) if isinstance(counters, dict) else 0
+    async with aiohttp.ClientSession(connector=connector) as session:
+        chunk_size = 25
+        chunks = [raw_id_list[j:j + chunk_size] for j in range(0, len(raw_id_list), chunk_size)]
+        
+        sem = asyncio.Semaphore(3)
+        async def fetch_sub(c):
+            async with sem:
+                await asyncio.sleep(0.35)
+                return await fetch_vk_user_details_via_execute(session, token, c)
 
-        last_seen_obj = f.get('last_seen', {})
-        last_seen_ts = last_seen_obj.get('time', 0) if isinstance(last_seen_obj, dict) else 0
-        is_recent_online = (now_ts - last_seen_ts) <= 900 if last_seen_ts > 0 else False
+        chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
+        users_data = []
+        for res_item in chunk_results:
+            if isinstance(res_item, list):
+                users_data.extend(res_item)
 
-        all_items.append({
-            'id': f_id,
-            'url': url,
-            'name': full_name,
-            'friends_cnt': friends_cnt,
-            'pms_open': pms_open,
-            'is_recent_online': is_recent_online,
-            'last_name': last_name
-        })
+    if not users_data:
+        return False, "Не удалось получить данные пользователей по списку.", None
 
-    max_url_len = max([len(x['url']) for x in all_items], default=25)
-    max_name_len = max([len(x['name']) for x in all_items], default=20)
-
-    recent_online = []
-    open_pms = []
-    closed_pms = []
-    same_surname = []
-    seen_ids = set()
-
-    for x in all_items:
-        if x['is_recent_online']:
-            recent_online.append(x)
-            seen_ids.add(x['id'])
-
-    for x in all_items:
-        if x['id'] not in seen_ids:
-            if x['pms_open']:
-                open_pms.append(x)
-            else:
-                closed_pms.append(x)
-
-        if target_last_name_lower and x['last_name'].lower() == target_last_name_lower:
-            same_surname.append(x)
-
-    recent_online.sort(key=lambda x: x['friends_cnt'])
-    open_pms.sort(key=lambda x: x['friends_cnt'])
-    closed_pms.sort(key=lambda x: x['friends_cnt'])
-    same_surname.sort(key=lambda x: x['friends_cnt'])
-
-    lines = [f"{target_full_name} https://vk.com/id{target_id}\n"]
-
-    lines.append("Пользователи онлайн в течение последних 15 минут:")
-    if recent_online:
-        for x in recent_online:
-            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
-    else:
-        lines.append("Нет пользователей")
-
-    lines.append("\nПользователи с открытым ЛС:")
-    if open_pms:
-        for x in open_pms:
-            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
-    else:
-        lines.append("Нет пользователей")
-
-    lines.append("\nПользователи с закрытым ЛС:")
-    if closed_pms:
-        for x in closed_pms:
-            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
-    else:
-        lines.append("Нет пользователей")
-
-    lines.append("\nОднофамильцы:")
-    if same_surname:
-        for x in same_surname:
-            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
-    else:
-        lines.append("Нет пользователей")
-
-    stats = {
-        'target_name': target_full_name,
-        'target_id': target_id,
-        'total': len(friends_data),
-        'recent_open': len(recent_online),
-        'open_pms': len(open_pms),
-        'closed_pms': len(closed_pms),
-        'same_surname': len(same_surname)
-    }
-
-    return True, "\n".join(lines), stats
+    report_text, stats = build_vk_sorted_report(
+        users_data,
+        header_line=f"{file_title} (Загружено: {len(raw_id_list)}, Обработано: {len(users_data)})"
+    )
+    stats['target_name'] = file_title
+    stats['target_id'] = "file"
+    return True, report_text, stats
 
 
 # =========================================================
@@ -1274,7 +1334,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ВКОНТАКТЕ ХЕНДЛЕРЫ
+# ВКОНТАКТЕ ХЕНДЛЕРЫ (ПОДДЕРЖКА ССЫЛКИ, ID И .TXT ФАЙЛА)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:vk_friends")
@@ -1289,25 +1349,63 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
 
     await state.set_state(VKFriendsSG.waiting_for_vk_target)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer("<b>Собрать друзей ВКонтакте:</b>\n\nОтправьте ссылку на аккаунт VK или ID:", reply_markup=kb, parse_mode="HTML")
+    await callback.message.answer(
+        "<b>Собрать друзей ВКонтакте:</b>\n\n"
+        "• Отправьте ссылку на аккаунт VK или ID человека\n"
+        "• Или <b>отправьте .txt файл</b> с базой пользователей от стороннего парсера (бот проверит их друзей, онлайн и открытые ЛС):",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
 
 
-@dp.message(VKFriendsSG.waiting_for_vk_target, F.text)
+@dp.message(VKFriendsSG.waiting_for_vk_target, F.text | F.document)
 async def process_vk_target(message: types.Message, state: FSMContext):
-    target = message.text.strip()
-    status_msg = await message.answer("Запрос данных из ВКонтакте...")
+    if not await check_access(message):
+        await state.clear()
+        return
+
+    raw_text = ""
+    file_name = "vk_batch"
+    is_file_mode = False
+
+    if message.document:
+        is_file_mode = True
+        file_name = message.document.file_name or "vk_friends_import"
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_import_{message.from_user.id}.txt")
+        await bot.download(message.document, destination=file_path)
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw_text = f.read()
+        if os.path.exists(file_path):
+            os.remove(file_path)
+    elif message.text:
+        raw_text = message.text.strip()
+        # Если введено несколько строк, обрабатываем как пакетную базу
+        if "\n" in raw_text:
+            is_file_mode = True
+
+    status_msg = await message.answer("Обработка данных через VK API...")
     await state.clear()
 
-    ok, result, stats = await fetch_vk_friends(VK_TOKEN, target)
+    if is_file_mode:
+        ids = extract_vk_ids_from_raw_text(raw_text)
+        if not ids:
+            await status_msg.edit_text("В файле/сообщении не найдены корректные VK ID или ссылки.")
+            return
+
+        await status_msg.edit_text(f"Найдено <b>{len(ids)}</b> пользователей. Сканирование друзей и онлайна...", parse_mode="HTML")
+        ok, result, stats = await fetch_vk_users_from_id_list(VK_TOKEN, ids, file_title=f"База ({file_name})")
+    else:
+        ok, result, stats = await fetch_vk_friends(VK_TOKEN, raw_text)
+
     if not ok:
         await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
         return
 
-    doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_friends_{stats['target_id']}.txt")
+    doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
     caption_text = (
-        f"<b>Результаты парсинга друзей VK:</b>\n\n"
-        f"Профиль: <b>{html.escape(stats['target_name'])}</b> (https://vk.com/id{stats['target_id']})\n"
-        f"- Всего друзей: <b>{stats['total']}</b>\n"
+        f"<b>Результаты парсинга:</b>\n\n"
+        f"Цель: <b>{html.escape(str(stats['target_name']))}</b>\n"
+        f"- Всего обработано: <b>{stats['total']}</b>\n"
         f"- Онлайн (15 мин): <b>{stats['recent_open']}</b>\n"
         f"- С открытым ЛС: <b>{stats['open_pms']}</b>\n"
         f"- С закрытым ЛС: <b>{stats['closed_pms']}</b>\n"
@@ -3019,6 +3117,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             imported_user_ids = {imp.client_id: imp.user_id for imp in imported_list}
             imported_users_map = {u.id: u for u in users_list if u}
 
+            # Сопоставляем по client_id — находит юзера, даже если номер в профиле скрыт настройками приватности!
             for cid, uid in imported_user_ids.items():
                 if cid in client_id_to_phone:
                     ph = client_id_to_phone[cid]
@@ -3030,6 +3129,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
                         else:
                             found[ph] = f"ID:{u_obj.id}"
 
+            # Дополнительная сверка по отображаемым номерам
             for u in users_list:
                 if not u: continue
                 u_phone = getattr(u, 'phone', '') or ''
