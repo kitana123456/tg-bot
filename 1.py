@@ -195,6 +195,15 @@ def normalize_phone_number(raw_str: str) -> Optional[str]:
     return None
 
 
+def normalize_surname_stem(surname: str) -> str:
+    s = surname.strip().lower()
+    suffixes = ['ова', 'ева', 'ина', 'ына', 'ская', 'цкая', 'ая', 'яя', 'ов', 'ев', 'ин', 'ын', 'ский', 'цкий', 'ий', 'ый']
+    for suffix in suffixes:
+        if s.endswith(suffix) and len(s) > len(suffix) + 2:
+            return s[:-len(suffix)]
+    return s
+
+
 async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
     try:
         msgs = await client.get_messages(777000, limit=3)
@@ -525,7 +534,6 @@ def delete_account_from_db(acc_id: int, owner_id: int):
 # =========================================================
 
 async def get_parser_client(owner_id: int):
-    # 1. Проверяем системную сессию в .env
     if SYSTEM_SESSION_ENV:
         client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
         try:
@@ -536,7 +544,6 @@ async def get_parser_client(owner_id: int):
         except Exception:
             pass
 
-    # 2. Проверяем личные аккаунты пользователя
     rows = get_user_accounts(owner_id)
     for row in rows:
         session_str = row[2]
@@ -551,7 +558,6 @@ async def get_parser_client(owner_id: int):
         except Exception:
             pass
 
-    # 3. ФОЛЛБЭК: Если у пользователя нет личных аккаунтов, используем аккаунт администратора из БД
     if owner_id != ADMIN_ID:
         admin_rows = get_user_accounts(ADMIN_ID)
         for row in admin_rows:
@@ -606,7 +612,6 @@ def extract_vk_candidates(target_raw: str) -> List[str]:
 
 
 def extract_vk_ids_from_raw_text(raw_text: str) -> List[str]:
-    """Универсальный парсер: извлекает ID и юзернеймы из любых TXT/CSV строк сторонних парсеров"""
     extracted = []
     for line in raw_text.splitlines():
         line = line.strip()
@@ -648,7 +653,6 @@ def extract_vk_ids_from_raw_text(raw_text: str) -> List[str]:
 
 
 async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[Union[int, str]]) -> List[dict]:
-    # ВК возвращает объект counters ТОЛЬКО при поштучном вызове users.get({"user_id": ...}) [1.1.2]
     code = f"""
     var ids = {json.dumps(user_ids_chunk)};
     var i = 0;
@@ -724,7 +728,9 @@ def build_vk_sorted_report(all_items: List[dict], header_line: str, target_last_
             recent_online.append(x)
             seen_ids.add(x['id'])
 
+    target_stem = normalize_surname_stem(target_last_name) if target_last_name else ""
     target_ln_lower = target_last_name.strip().lower()
+
     for x in processed_items:
         if x['id'] not in seen_ids:
             if x['pms_open']:
@@ -732,8 +738,13 @@ def build_vk_sorted_report(all_items: List[dict], header_line: str, target_last_
             else:
                 closed_pms.append(x)
 
-        if target_ln_lower and x['last_name'].lower() == target_ln_lower:
-            same_surname.append(x)
+        ln = x['last_name'].strip()
+        if ln:
+            ln_lower = ln.lower()
+            if target_ln_lower and ln_lower == target_ln_lower:
+                same_surname.append(x)
+            elif target_stem and len(target_stem) >= 3 and normalize_surname_stem(ln) == target_stem:
+                same_surname.append(x)
 
     recent_online.sort(key=lambda x: x['friends_cnt'])
     open_pms.sort(key=lambda x: x['friends_cnt'])
@@ -762,13 +773,12 @@ def build_vk_sorted_report(all_items: List[dict], header_line: str, target_last_
     else:
         lines.append("Нет пользователей")
 
-    if target_ln_lower:
-        lines.append("\nОднофамильцы:")
-        if same_surname:
-            for x in same_surname:
-                lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
-        else:
-            lines.append("Нет пользователей")
+    lines.append("\nОднофамильцы:")
+    if same_surname:
+        for x in same_surname:
+            lines.append(f"{x['url']:<{max_url_len}} | {x['name']:<{max_name_len}} | {x['friends_cnt']} |")
+    else:
+        lines.append("Нет пользователей")
 
     stats = {
         'total': len(processed_items),
@@ -1372,7 +1382,7 @@ async def process_adm_grant(callback: types.CallbackQuery):
 
 
 # =========================================================
-# ВКОНТАКТЕ ХЕНДЛЕРЫ (ПОДДЕРЖКА ССЫЛКИ, ID И .TXT ФАЙЛА)
+# ВКОНТАКТЕ ХЕНДЛЕРЫ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:vk_friends")
@@ -1390,7 +1400,7 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer(
         "<b>Собрать друзей ВКонтакте:</b>\n\n"
         "• Отправьте ссылку на аккаунт VK или ID человека\n"
-        "• Или <b>отправьте .txt файл</b> с базой пользователей от стороннего парсера (бот проверит их друзей, онлайн и открытые ЛС):",
+        "• Или <b>отправьте .txt файл</b> с базой пользователей от стороннего парсера:",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -1435,7 +1445,7 @@ async def process_vk_target(message: types.Message, state: FSMContext):
             await status_msg.edit_text("В файле/тексте не найдены корректные ссылки или ID пользователей VK.")
             return
 
-        await status_msg.edit_text(f"Найдено пользователей: <b>{len(ids)}</b> шт.\nПроверяю друзей, онлайн и статус ЛС через VK API...", parse_mode="HTML")
+        await status_msg.edit_text(f"Найдено пользователей: <b>{len(ids)}</b> шт. Идет парсинг...", parse_mode="HTML")
         ok, result, stats = await fetch_vk_users_from_id_list(VK_TOKEN, ids, file_title=f"База ({file_name})")
     else:
         await status_msg.edit_text("Запрос информации о профиле и друзьях через VK API...")
@@ -1446,15 +1456,7 @@ async def process_vk_target(message: types.Message, state: FSMContext):
         return
 
     doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
-    caption_text = (
-        f"<b>Результаты парсинга VK:</b>\n\n"
-        f"Цель: <b>{html.escape(str(stats['target_name']))}</b>\n"
-        f"- Всего обработано: <b>{stats['total']}</b>\n"
-        f"- Онлайн (15 мин): <b>{stats['recent_open']}</b>\n"
-        f"- С открытым ЛС: <b>{stats['open_pms']}</b>\n"
-        f"- С закрытым ЛС: <b>{stats['closed_pms']}</b>"
-    )
-    await message.answer_document(doc, caption=caption_text, parse_mode="HTML")
+    await message.answer_document(doc)
     try: await status_msg.delete()
     except Exception: pass
 
@@ -2217,7 +2219,8 @@ async def process_mass_scope_choice(callback: types.CallbackQuery, state: FSMCon
         [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
     ])
 
-    await callback.message.edit_text("<b>Выберите действие:</b>", reply_markup=kb, parse_mode="HTML")
+    scope_text = "Все аккаунты" if scope == "all" else "Выбранный аккаунт"
+    await callback.message.edit_text(f"<b>Цель: {scope_text}</b>\n\nВыберите действие:", reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(MassEditSG.choosing_action, F.data.startswith("mass_action:"))
@@ -2229,8 +2232,7 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
         await callback.message.edit_text(
             "<b>Введите Имя, Фамилию и Bio через разделитель | </b>\n\n"
             "Пример: <code>{Алексей|Дмитрий} | {Иванов|Петров} | Менеджер связи</code>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-            parse_mode="HTML"
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
         )
     elif action == "avatars":
         await state.update_data(photo_paths=[])
@@ -2391,7 +2393,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# ИНВАЙТИНГ (ПОЛНЫЙ ДВИЖОК С РОТАЦИЕЙ И ОБРАБОТКОЙ ОШИБОК)
+# ИНВАЙТИНГ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:inviting")
@@ -2479,7 +2481,7 @@ async def process_inviting_users_input(message: types.Message, state: FSMContext
     cleaned_users = list(dict.fromkeys(cleaned_users))
 
     if not cleaned_users:
-        await message.answer("Юзернеймы не найдены. Попробуйте снова:")
+        await message.answer("Список пуст. Введите снова:")
         return
 
     data = await state.get_data()
@@ -2703,7 +2705,7 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
 
 
 # =========================================================
-# ПОИСК ПО НОМЕРАМ (ПОЛНЫЙ ДВИЖОК С СОПОСТАВЛЕНИЕМ CLIENT_ID)
+# ПОИСК ПО НОМЕРАМ
 # =========================================================
 
 @dp.callback_query(F.data == "menu:phones")
@@ -2738,8 +2740,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
-    await status_msg.edit_text(f"Начинаем поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
-
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
         sessions_to_use.append(SYSTEM_SESSION_ENV)
@@ -2769,13 +2769,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
     for s_idx, session_str in enumerate(sessions_to_use):
         if not unresolved_phones:
             break
-
-        await status_msg.edit_text(
-            f"<b>Проход аккаунта {s_idx + 1} из {len(sessions_to_use)}...</b>\n"
-            f"Осталось проверить номеров: <b>{len(unresolved_phones)}</b>\n"
-            f"Уже найдено юзернеймов: <b>{len(found_usernames)}</b>",
-            parse_mode="HTML"
-        )
 
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=1)
         try:
@@ -2825,7 +2818,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
 
                 found_user_objects = []
 
-                # Сопоставление через client_id — работает, даже если номер телефона скрыт в профиле!
+                # Сопоставление через client_id — работает даже при скрытом в профиле номере телефона
                 for cid, uid in imported_user_ids.items():
                     if cid in client_id_to_phone:
                         ph = client_id_to_phone[cid]
@@ -2848,7 +2841,8 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                     elif getattr(u_obj, 'access_hash', None):
                         user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
                     else:
-                        found_usernames[ph] = f"ID:{u_obj.id}"
+                        full_name = f"{getattr(u_obj, 'first_name', '')} {getattr(u_obj, 'last_name', '')}".strip()
+                        found_usernames[ph] = f"ID:{u_obj.id} ({full_name})"
 
                 if user_inputs:
                     try:
@@ -2857,6 +2851,9 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                             ph = user_inputs[idx_inp][0]
                             if getattr(full_u, 'username', None):
                                 found_usernames[ph] = f"@{full_u.username.lstrip('@')}"
+                            else:
+                                full_name = f"{getattr(full_u, 'first_name', '')} {getattr(full_u, 'last_name', '')}".strip()
+                                found_usernames[ph] = f"ID:{full_u.id} ({full_name})"
                     except Exception: pass
 
                 if users_list:
@@ -2897,7 +2894,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
 
     output_text = "\n".join(result_lines)
     doc = BufferedInputFile(output_text.encode("utf-8"), filename=f"phone_results_{user_id}.txt")
-    await status_msg.answer_document(doc, caption=f"Готово! Найдено совпадений: {len(found_usernames)}")
+    await status_msg.answer_document(doc)
     try: await status_msg.delete()
     except Exception: pass
 
@@ -2923,7 +2920,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     elif message.text:
         raw_text = message.text
 
-    status_msg = await message.answer("Анализ номеров...")
+    status_msg = await message.answer("Поиск...")
     await state.clear()
     await execute_phone_search_process(message.from_user.id, raw_text, status_msg)
 
@@ -2968,7 +2965,7 @@ async def process_channel(message: types.Message):
 
     if not parser_client:
         await status_msg.edit_text(
-            "<b>Для сбора комментаторов добавьте 1 аккаунт через «Добавить аккаунт» (или укажите SYSTEM_SESSION в .env).</b>",
+            "<b>Ошибка подключения. Обратитесь к администратору.</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
@@ -3019,7 +3016,7 @@ async def process_channel(message: types.Message):
                 if GetSavedStarGiftsRequest:
                     input_peer = await parser_client.get_input_entity(channel)
                     offset = ""
-                    for _ in range(10):  # До 1000 подарков
+                    for _ in range(10):
                         res = await parser_client(GetSavedStarGiftsRequest(peer=input_peer, offset=offset, limit=100))
                         gifts = getattr(res, 'gifts', [])
                         if not gifts: break
@@ -3180,7 +3177,8 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
                         users_with_stories += 1
 
                 await asyncio.sleep(random.uniform(2.0, 4.0))
-            except Exception: pass
+            except Exception:
+                pass
 
             if (idx + 1) % 5 == 0 or idx == len(targets) - 1:
                 try:
@@ -3190,7 +3188,8 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
                         f"Всего просмотрено историй: <b>{viewed_count}</b>",
                         parse_mode="HTML"
                     )
-                except Exception: pass
+                except Exception:
+                    pass
 
         await status_msg.edit_text(
             f"<b>Масслукинг завершен!</b>\n\n"
