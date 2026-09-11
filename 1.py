@@ -3463,7 +3463,7 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
             return None, ""
 
 
-# --- VK: ПОЛУЧЕНИЕ ИНФО И СКАЧИВАНИЕ С ПРОГРЕССОМ ---
+# --- VK: ПАРСИНГ И ЗАГРУЗКА ---
 def get_vk_video_info(url: str) -> Optional[dict]:
     clean_url = url.replace("vkvideo.ru", "vk.com")
     ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
@@ -3496,20 +3496,18 @@ def get_vk_video_info(url: str) -> Optional[dict]:
         return None
 
 
-def download_vk_video_worker(url: str, output_path: str, format_id: str, progress_state: dict) -> bool:
+def download_vk_video_sync_worker(url: str, output_path: str, quality: str, progress_dict: dict) -> bool:
     def hook(d):
         if d['status'] == 'downloading':
             total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
             downloaded = d.get('downloaded_bytes', 0)
             if total > 0:
-                progress_state['percent'] = (downloaded / total) * 100
-                progress_state['speed'] = d.get('_speed_str', '').strip()
-                progress_state['downloaded_mb'] = downloaded / (1024 * 1024)
-                progress_state['total_mb'] = total / (1024 * 1024)
+                progress_dict['percent'] = (downloaded / total) * 100
+                progress_dict['speed'] = d.get('_speed_str', '').strip()
 
     ydl_opts = {
         'outtmpl': output_path,
-        'format': f"{format_id}+bestaudio/best" if format_id else 'best[ext=mp4]/best',
+        'format': f'best[height<={quality}][ext=mp4]/best[ext=mp4]/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
@@ -3517,16 +3515,19 @@ def download_vk_video_worker(url: str, output_path: str, format_id: str, progres
         'progress_hooks': [hook]
     }
     if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str: ydl_opts['proxy'] = proxy_str
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
         return os.path.exists(output_path) and os.path.getsize(output_path) > 1000
-    except Exception:
+    except Exception as e:
+        print(f"[VK Worker Error]: {e}")
         return False
 
 
-# --- ХЭНДЛЕР ДЛЯ YOUTUBE ---
+# --- ХЭНДЛЕР YOUTUBE ---
 @dp.message(F.text & ~F.state, lambda msg: any(x in msg.text.lower() for x in ["youtube.com", "youtu.be"]))
 async def handle_youtube_link(message: types.Message):
     yt_url = extract_supported_video_url(message.text)
@@ -3563,6 +3564,8 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
         return
 
     status_msg = await callback.message.edit_text("Выкачиваю с YouTube... Пожалуйста, подождите.")
+    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video"))
+
     timestamp = int(datetime.now().timestamp())
     ext = "mp3" if quality == "audio" else "mp4"
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}_%(id)s.%(ext)s")
@@ -3578,17 +3581,18 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                 await callback.message.answer_video(video=types.FSInputFile(final_file), supports_streaming=True)
             await status_msg.delete()
         else:
-            await status_msg.edit_text("Не удалось скачать видео.")
+            await status_msg.edit_text("Не удалось скачать видео. Проверьте правильность куки (cookies.txt).")
     except Exception as e:
-        await status_msg.edit_text(f"Ошибка: {e}")
+        await status_msg.edit_text(f"Системная ошибка: {e}")
     finally:
+        action_task.cancel()
         for path in [output_template.replace("%(id)s.%(ext)s", ""), downloaded_file]:
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
 
 
-# --- ХЭНДЛЕР ДЛЯ VK С ЖИВЫМ ПРОГРЕССОМ ---
+# --- ХЭНДЛЕР VK С ЖИВЫМ ПРОГРЕСС-БАРОМ ---
 @dp.callback_query(F.data.startswith("vk_dl:"))
 async def process_vk_quality_download(callback: types.CallbackQuery):
     await callback.answer()
@@ -3602,34 +3606,32 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
         return
 
     clean_url = req_data['clean_url']
-    format_id = req_data['qualities'].get(int(quality), {}).get('format_id')
-    
     status_msg = await callback.message.edit_text("Скачивание: <a href='tg://btn'>0.0%</a>", parse_mode="HTML")
+    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video"))
 
     timestamp = int(datetime.now().timestamp())
     output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
+    progress_dict = {'percent': 0.0, 'speed': ''}
 
-    progress_state = {'percent': 0.0, 'speed': '', 'downloaded_mb': 0, 'total_mb': 0}
-    
-    # Фоновая задача обновления сообщения в чате
-    async def progress_updater():
-        last_percent = -1
+    # Фоновое обновление процентов в чате раз в 2 секунды
+    async def progress_loop():
+        last_val = -1
         while True:
             await asyncio.sleep(2.0)
-            p = progress_state['percent']
-            if p > 0 and round(p, 1) != last_percent:
-                last_percent = round(p, 1)
-                text = f"Скачивание: <a href='tg://btn'>{p:.1f}%</a>"
+            val = progress_dict['percent']
+            if val > 0 and round(val, 1) != last_val:
+                last_val = round(val, 1)
+                text = f"Скачивание: <a href='tg://btn'>{val:.1f}%</a>"
                 try:
                     await status_msg.edit_text(text, parse_mode="HTML")
                 except Exception:
                     pass
 
-    updater_task = asyncio.create_task(progress_updater())
+    updater = asyncio.create_task(progress_loop())
 
     try:
-        ok = await asyncio.to_thread(download_vk_video_worker, clean_url, output_path, format_id, progress_state)
-        updater_task.cancel()
+        ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
+        updater.cancel()
         
         if ok and os.path.exists(output_path):
             file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
@@ -3653,11 +3655,12 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
                     await callback.message.answer_document(document=types.FSInputFile(output_path))
                     await status_msg.delete()
         else:
-            await status_msg.edit_text("Не удалось скачать видео.")
+            await status_msg.edit_text("Не удалось скачать видео из VK.")
     except Exception as e:
         await status_msg.edit_text(f"Ошибка: {e}")
     finally:
-        updater_task.cancel()
+        updater.cancel()
+        action_task.cancel()
         if os.path.exists(output_path):
             try: os.remove(output_path)
             except Exception: pass
@@ -3676,7 +3679,10 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-    # 1. ОБРАБОТКА VK БЕЗ ЛИШНЕГО ТЕКСТА
+    # Включаем постоянный статус "отправляет видео"
+    action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
+
+    # 1. ОБРАБОТКА VK
     if is_vk:
         vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
         if vk_info and vk_info.get('qualities'):
@@ -3684,6 +3690,7 @@ async def handle_video_download_links(message: types.Message):
             is_heavy = any(q_data['size_mb'] > 48 for q_data in qualities.values()) or vk_info['duration'] > 600
 
             if is_heavy:
+                action_task.cancel()
                 req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
                 vk_pending_requests[req_key] = vk_info
 
@@ -3748,6 +3755,7 @@ async def handle_video_download_links(message: types.Message):
     except Exception:
         pass
     finally:
+        action_task.cancel()
         for path in [downloaded_file, temp_file]:
             if path and os.path.exists(path):
                 try: os.remove(path)
