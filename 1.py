@@ -2741,8 +2741,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
-    await status_msg.edit_text(f"Начинаем поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
-
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
         sessions_to_use.append(SYSTEM_SESSION_ENV)
@@ -2751,11 +2749,16 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
     for acc in user_accs:
         sessions_to_use.append(acc[2])
 
+    if not sessions_to_use and user_id != ADMIN_ID:
+        admin_accs = get_user_accounts(ADMIN_ID)
+        for acc in admin_accs:
+            sessions_to_use.append(acc[2])
+
     sessions_to_use = list(dict.fromkeys(sessions_to_use))
 
     if not sessions_to_use:
         await status_msg.edit_text(
-            "<b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через «Добавить аккаунт».</b>",
+            "<b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через «Добавить аккаунт» или настройте SYSTEM_SESSION.</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
@@ -2768,13 +2771,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         if not unresolved_phones:
             break
 
-        await status_msg.edit_text(
-            f"<b>Проход аккаунта {s_idx + 1} из {len(sessions_to_use)}...</b>\n"
-            f"Осталось проверить номеров: <b>{len(unresolved_phones)}</b>\n"
-            f"Уже найдено юзернеймов: <b>{len(found_usernames)}</b>",
-            parse_mode="HTML"
-        )
-
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=1)
         try:
             await client.connect()
@@ -2784,17 +2780,14 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             continue
 
-        try:
-            await client(ResetSavedRequest())
-        except Exception:
-            pass
+        try: await client(ResetSavedRequest())
+        except Exception: pass
 
         try:
             saved = await client(GetContactsRequest(hash=0))
             if hasattr(saved, 'users') and saved.users:
                 await client(DeleteContactsRequest(id=[u.id for u in saved.users]))
-        except Exception:
-            pass
+        except Exception: pass
 
         chunk_size = 50
         still_unresolved = []
@@ -2824,26 +2817,21 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                 imported_user_ids = {imp.client_id: imp.user_id for imp in imported_list}
                 imported_users_map = {u.id: u for u in users_list if u}
 
-                chunk_found = set()
                 found_user_objects = []
 
+                # Сопоставление через client_id — работает даже при скрытом в профиле номере телефона
                 for cid, uid in imported_user_ids.items():
                     if cid in client_id_to_phone:
                         ph = client_id_to_phone[cid]
-                        chunk_found.add(ph)
-
                         u_obj = imported_users_map.get(uid)
                         if u_obj:
                             found_user_objects.append((ph, u_obj))
 
                 for u in users_list:
-                    if not u:
-                        continue
+                    if not u: continue
                     u_phone = getattr(u, 'phone', '') or ''
                     u_phone_clean = normalize_phone_number(u_phone)
-
                     if u_phone_clean and u_phone_clean in chunk:
-                        chunk_found.add(u_phone_clean)
                         found_user_objects.append((u_phone_clean, u))
 
                 user_inputs = []
@@ -2853,6 +2841,9 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         found_usernames[ph] = f"@{username.lstrip('@')}"
                     elif getattr(u_obj, 'access_hash', None):
                         user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
+                    else:
+                        full_name = f"{getattr(u_obj, 'first_name', '')} {getattr(u_obj, 'last_name', '')}".strip()
+                        found_usernames[ph] = f"ID:{u_obj.id} ({full_name})"
 
                 if user_inputs:
                     try:
@@ -2861,27 +2852,14 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                             ph = user_inputs[idx_inp][0]
                             if getattr(full_u, 'username', None):
                                 found_usernames[ph] = f"@{full_u.username.lstrip('@')}"
-                    except Exception:
-                        pass
-
-                try:
-                    contacts_res = await client(GetContactsRequest(hash=0))
-                    if hasattr(contacts_res, 'users') and contacts_res.users:
-                        for c_user in contacts_res.users:
-                            c_phone = getattr(c_user, 'phone', '') or ''
-                            c_phone_clean = normalize_phone_number(c_phone)
-
-                            if c_phone_clean and c_phone_clean in chunk and c_phone_clean not in found_usernames:
-                                if getattr(c_user, 'username', None):
-                                    found_usernames[c_phone_clean] = f"@{c_user.username.lstrip('@')}"
-                except Exception:
-                    pass
+                            else:
+                                full_name = f"{getattr(full_u, 'first_name', '')} {getattr(full_u, 'last_name', '')}".strip()
+                                found_usernames[ph] = f"ID:{full_u.id} ({full_name})"
+                    except Exception: pass
 
                 if users_list:
-                    try:
-                        await client(DeleteContactsRequest(id=[u.id for u in users_list]))
-                    except Exception:
-                        pass
+                    try: await client(DeleteContactsRequest(id=[u.id for u in users_list]))
+                    except Exception: pass
 
                 for ph in chunk:
                     if ph not in found_usernames:
@@ -2898,21 +2876,16 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
             await asyncio.sleep(random.uniform(1.2, 2.0))
 
         unresolved_phones = still_unresolved
-
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+        try: await client.disconnect()
+        except Exception: pass
 
     result_lines = []
     for line in lines:
         line_str = line.rstrip()
         line_clean = line_str.strip()
-
         if not line_clean:
             result_lines.append("")
             continue
-
         digits = normalize_phone_number(line_clean)
         if digits and digits in found_usernames:
             username = found_usernames[digits]
@@ -2921,16 +2894,10 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
             result_lines.append(line_str)
 
     output_text = "\n".join(result_lines)
-    doc = BufferedInputFile(
-        output_text.encode("utf-8"),
-        filename=f"phone_results_{user_id}.txt"
-    )
-
-    await status_msg.answer_document(doc, caption="Готово")
-    try:
-        await status_msg.delete()
-    except Exception:
-        pass
+    doc = BufferedInputFile(output_text.encode("utf-8"), filename=f"phone_results_{user_id}.txt")
+    await status_msg.answer_document(doc)
+    try: await status_msg.delete()
+    except Exception: pass
 
 
 @dp.message(PhoneSearchSG.waiting_for_phones, F.text | F.document)
@@ -2941,8 +2908,8 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     raw_text = ""
     if message.document:
-        if not message.document.file_name.endswith(('.txt', '.csv')):
-            await message.answer("Отправьте файл формата .txt")
+        if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
+            await message.answer("Отправьте текстовый файл формата .txt")
             return
         file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_in_{message.from_user.id}.txt")
         await bot.download(message.document, destination=file_path)
@@ -2954,7 +2921,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     elif message.text:
         raw_text = message.text
 
-    status_msg = await message.answer("Анализ данных...")
+    status_msg = await message.answer("Поиск...")
     await state.clear()
     await execute_phone_search_process(message.from_user.id, raw_text, status_msg)
 
@@ -3770,211 +3737,6 @@ async def handle_video_download_links(message: types.Message):
                 await message.answer_document(document=video_file)
     except Exception as e:
         print(f"[LOG Handler Error]: {e}")
-    finally:
-        action_task.cancel()
-        for path in [downloaded_file, final_file, temp_file]:
-            if path and os.path.exists(path):
-                try: os.remove(path)
-                except Exception: pass
-
-
-# =========================================================
-# МОДУЛЬ: ЗАГРУЗЧИК YOUTUBE С ВЫБОРОМ КАЧЕСТВА
-# =========================================================
-
-yt_pending_requests: Dict[str, str] = {}
-
-
-def extract_supported_video_url(text: str) -> Optional[str]:
-    if not text:
-        return None
-    url_match = re.search(r'https?://[^\s<>"]+', text)
-    if not url_match:
-        return None
-    found_url = url_match.group(0)
-    found_url_lower = found_url.lower()
-    if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
-        return found_url
-    return None
-
-
-def extract_youtube_url(text: str) -> Optional[str]:
-    if not text:
-        return None
-    url_match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s<>"]+', text)
-    if url_match:
-        return url_match.group(0)
-    return None
-
-
-def extract_youtube_video_id(url: str) -> Optional[str]:
-    match = re.search(r'(?:v=|\/shorts\/|youtu\.be\/|\/embed\/|\/v\/)([A-Za-z0-9_-]{11})', url)
-    return match.group(1) if match else None
-
-
-async def download_youtube_y2mate(url: str, output_path: str, quality: str) -> bool:
-    """Прямое скачивание через Y2Mate API без блокировок YouTube"""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "*/*",
-        "X-Requested-With": "XMLHttpRequest",
-        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
-    }
-
-    async with aiohttp.ClientSession() as session:
-        try:
-            # Шаг 1: Получаем ключи и форматы
-            analyze_url = "https://www.y2mate.com/mates/analyzeV2/ajax"
-            payload = f"k_query={urllib.parse.quote(url)}&k_page=home&hl=en&q_auto=0"
-            
-            async with session.post(analyze_url, data=payload, headers=headers, timeout=10) as resp:
-                if resp.status != 200:
-                    return False
-                data = await resp.json()
-                if data.get("status") != "ok":
-                    return False
-
-            vid_id = data.get("v_id")
-            is_audio = (quality == "audio")
-            k_key = None
-
-            if is_audio:
-                mp3_links = data.get("links", {}).get("mp3", {})
-                for k, item in mp3_links.items():
-                    k_key = item.get("k")
-                    break
-            else:
-                mp4_links = data.get("links", {}).get("mp4", {})
-                # Ищем выбранное качество или берем максимальное доступное
-                for k, item in mp4_links.items():
-                    q_name = item.get("q", "")
-                    if quality in q_name:
-                        k_key = item.get("k")
-                        break
-                if not k_key and mp4_links:
-                    k_key = list(mp4_links.values())[0].get("k")
-
-            if not k_key or not vid_id:
-                return False
-
-            # Шаг 2: Запрашиваем прямую ссылку на конвертированный файл
-            convert_url = "https://www.y2mate.com/mates/convertV2/index"
-            convert_payload = f"vid={vid_id}&k={urllib.parse.quote(k_key)}"
-
-            async with session.post(convert_url, data=convert_payload, headers=headers, timeout=15) as resp:
-                if resp.status != 200:
-                    return False
-                conv_data = await resp.json()
-                if conv_data.get("status") != "ok":
-                    return False
-                
-                download_url = conv_data.get("dlink")
-                if not download_url:
-                    return False
-
-            # Шаг 3: Выкачиваем готовый файл
-            async with session.get(download_url, headers={"User-Agent": headers["User-Agent"]}, timeout=45) as v_resp:
-                if v_resp.status == 200:
-                    with open(output_path, "wb") as f:
-                        while True:
-                            chunk = await v_resp.content.read(65536)
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                    return os.path.exists(output_path) and os.path.getsize(output_path) > 10000
-        except Exception:
-            pass
-
-    return False
-
-
-# --- ХЭНДЛЕР ДЛЯ YOUTUBE ---
-@dp.message(F.text & ~F.state, lambda msg: extract_youtube_url(msg.text) is not None)
-async def handle_youtube_link(message: types.Message):
-    yt_url = extract_youtube_url(message.text)
-    if not yt_url:
-        return
-
-    try:
-        if not await check_access(message):
-            return
-    except Exception:
-        pass
-
-    req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
-    yt_pending_requests[req_key] = yt_url
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="1080p (Full HD)", callback_data=f"yt_dl:{req_key}:1080"),
-            InlineKeyboardButton(text="720p (HD)", callback_data=f"yt_dl:{req_key}:720")
-        ],
-        [
-            InlineKeyboardButton(text="480p", callback_data=f"yt_dl:{req_key}:480"),
-            InlineKeyboardButton(text="360p", callback_data=f"yt_dl:{req_key}:360")
-        ],
-        [
-            InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")
-        ],
-        [
-            InlineKeyboardButton(text="Отмена", callback_data="menu:close")
-        ]
-    ])
-
-    await message.answer("Выберите качество видео для скачивания:", reply_markup=kb)
-
-
-@dp.callback_query(F.data.startswith("yt_dl:"))
-async def process_youtube_download_choice(callback: types.CallbackQuery):
-    _, req_key, quality = callback.data.split(":")
-    yt_url = yt_pending_requests.pop(req_key, None)
-
-    if not yt_url:
-        await callback.answer("Ссылка устарела, отправьте её заново", show_alert=True)
-        try: await callback.message.delete()
-        except Exception: pass
-        return
-
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-    action_type = "upload_document" if quality == "audio" else "upload_video"
-    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
-
-    timestamp = int(datetime.now().timestamp())
-    ext = "mp3" if quality == "audio" else "mp4"
-    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}.{ext}")
-
-    downloaded_file = None
-    final_file = None
-    is_audio = (quality == "audio")
-
-    try:
-        ok = await download_youtube_y2mate(yt_url, temp_file, quality)
-        if ok and os.path.exists(temp_file):
-            downloaded_file = temp_file
-
-        if downloaded_file and os.path.exists(downloaded_file):
-            if is_audio:
-                audio_file = BufferedInputFile.from_file(downloaded_file)
-                await callback.message.answer_audio(audio=audio_file)
-            else:
-                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
-                video_file = BufferedInputFile.from_file(final_file)
-                try:
-                    await callback.message.answer_video(
-                        video=video_file,
-                        duration=meta.get('duration') or None,
-                        width=meta.get('width') or None,
-                        height=meta.get('height') or None,
-                        supports_streaming=True
-                    )
-                except TelegramBadRequest:
-                    await callback.message.answer_document(document=video_file)
-    except Exception:
-        pass
     finally:
         action_task.cancel()
         for path in [downloaded_file, final_file, temp_file]:
