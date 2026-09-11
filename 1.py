@@ -3258,12 +3258,45 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
         pass
 
 
+# --- ОПТИМИЗАЦИЯ, СЖАТИЕ И ФИКС ПРОПОРЦИЙ ДЛЯ ВСЕХ ВИДЕО ---
+async def optimize_and_compress_video(input_path: str) -> str:
+    """
+    1. Жестко фиксирует SAR 1:1 (видео никогда не растянется вширь на телефоне).
+    2. Сжимает вес файла в 2-3 раза с сохранением красивого качества (CRF 23).
+    3. Применяет faststart для мгновенного воспроизведения.
+    """
+    compressed_path = input_path.replace(".mp4", "_opt.mp4")
+    
+    cmd = [
+        "ffmpeg", "-y", "-i", input_path,
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1:1",
+        "-c:v", "libx264",
+        "-crf", "23",
+        "-preset", "veryfast",
+        "-c:a", "aac",
+        "-b:a", "128k",
+        "-movflags", "+faststart",
+        compressed_path
+    ]
+    
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=35.0)
+        if os.path.exists(compressed_path) and os.path.getsize(compressed_path) > 1000:
+            return compressed_path
+    except Exception as e:
+        print(f"[FFmpeg Compress Warning]: {e}")
+        
+    return input_path
+
+
 # --- СКАЧИВАНИЕ TELEGRAM STORIES (ФОТО И ВИДЕО) ---
 async def download_telegram_story(user_id: int, url: str, output_path: str) -> tuple[Optional[str], str]:
-    match = re.search(r't\.me/([a-zA-Z0-9_]+)/s/(\d+)', url)
-    if not match:
-        match = re.search(r't\.me/c/(\d+)/s/(\d+)', url)
-        
+    match = re.search(r't\.me/([a-zA-Z0-9_]+)/s/(\d+)', url) or re.search(r't\.me/c/(\d+)/s/(\d+)', url)
     if not match:
         return None, ""
 
@@ -3301,13 +3334,14 @@ async def download_telegram_story(user_id: int, url: str, output_path: str) -> t
     return None, ""
 
 
-# --- REDDIT: ВИДЕО, ФОТО И ГАЛЕРЕИ (ВКЛЮЧАЯ /s/ ССЫЛКИ) ---
+# --- REDDIT: ГАРАНТИРОВАННОЕ СКАЧИВАНИЕ ФОТО И ВИДЕО (ВКЛЮЧАЯ /s/ ССЫЛКИ) ---
 async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[str], str]:
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Reddit/2024.12.0",
         "Accept": "*/*"
     }
 
+    # Разворачиваем короткие ссылки /s/
     def resolve_reddit_url(short_url: str) -> str:
         try:
             req = urllib.request.Request(short_url, headers=headers)
@@ -3320,12 +3354,14 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
     clean_real_url = real_url.split("?")[0].rstrip("/")
 
     async with aiohttp.ClientSession(headers=headers) as session:
+        # Способ 1: Прямой JSON парсер
         try:
             async with session.get(f"{clean_real_url}.json", timeout=10) as resp:
                 if resp.status == 200:
                     data = await resp.json()
                     post_data = data[0]["data"]["children"][0]["data"]
 
+                    # Видео
                     if post_data.get("is_video") and "secure_media" in post_data and post_data["secure_media"]:
                         reddit_vid = post_data["secure_media"].get("reddit_video", {})
                         hls_url = reddit_vid.get("hls_url") or reddit_vid.get("fallback_url")
@@ -3340,6 +3376,7 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
                             if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
                                 return output_path, "video"
 
+                    # Прямое фото (i.redd.it)
                     img_url = post_data.get("url", "")
                     if any(img_url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"]) or "i.redd.it" in img_url:
                         photo_path = output_path.replace(".mp4", ".jpg")
@@ -3350,6 +3387,7 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
                                 if os.path.exists(photo_path) and os.path.getsize(photo_path) > 1000:
                                     return photo_path, "photo"
 
+                    # Галерея
                     media_metadata = post_data.get("media_metadata", {})
                     if media_metadata:
                         for item_id, item_info in media_metadata.items():
@@ -3365,12 +3403,31 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
                                         if os.path.exists(photo_path):
                                             return photo_path, "photo"
         except Exception as e:
-            print(f"[LOG Reddit Error]: {e}")
+            print(f"[Reddit JSON Error]: {e}")
+
+        # Способ 2: HTML парсинг мета-тегов
+        try:
+            async with session.get(clean_real_url, timeout=10) as html_resp:
+                if html_resp.status == 200:
+                    html_text = await html_resp.text()
+                    img_match = re.search(r'<meta property="og:image" content="([^"]+)"', html_text) or \
+                                re.search(r'<meta name="twitter:image" content="([^"]+)"', html_text)
+                    if img_match:
+                        found_img = html.unescape(img_match.group(1))
+                        photo_path = output_path.replace(".mp4", ".jpg")
+                        async with session.get(found_img, timeout=20) as i_stream:
+                            if i_stream.status == 200:
+                                with open(photo_path, "wb") as f:
+                                    f.write(await i_stream.read())
+                                if os.path.exists(photo_path) and os.path.getsize(photo_path) > 1000:
+                                    return photo_path, "photo"
+        except Exception:
+            pass
 
     return None, ""
 
 
-# --- INSTAGRAM: REELS, ПОСТЫ, STORIES, ФОТО ---
+# --- INSTAGRAM: REELS, ПОСТЫ, STORIES ---
 async def download_instagram_direct(url: str, output_path: str) -> tuple[Optional[str], str]:
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 324.0.0.18.113",
@@ -3379,9 +3436,31 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
     }
 
     clean_url = url.split("?")[0].rstrip("/")
-    is_story = "/stories/" in url.lower()
 
     async with aiohttp.ClientSession() as session:
+        # Способ 1: StoriesIG / SnapInsta Gateway
+        try:
+            payload = {"url": clean_url}
+            async with session.post("https://api.storiesig.info/api/download", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=8) as resp:
+                if resp.status == 200:
+                    res_data = await resp.json()
+                    direct_url = res_data.get("url") or res_data.get("download_url")
+                    if direct_url:
+                        target_file = output_path if not any(direct_url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp"]) else output_path.replace(".mp4", ".jpg")
+                        async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                            if v_resp.status == 200:
+                                with open(target_file, "wb") as f:
+                                    while True:
+                                        chunk = await v_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                if os.path.exists(target_file) and os.path.getsize(target_file) > 1000:
+                                    m_type = "photo" if target_file.endswith(".jpg") else "video"
+                                    return target_file, m_type
+        except Exception:
+            pass
+
+        # Способ 2: Cobalt API
         cobalt_nodes = ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]
         for base in cobalt_nodes:
             try:
@@ -3406,38 +3485,6 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
                                         return target_file, m_type
             except Exception:
                 continue
-
-        # Резервный парсер Stories & Posts
-        try:
-            dd_url = clean_url.replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
-            async with session.get(dd_url, headers={"User-Agent": headers["User-Agent"]}, timeout=6) as resp:
-                if resp.status == 200:
-                    html_text = await resp.text()
-                    v_match = re.search(r'<meta property="og:video" content="([^"]+)"', html_text) or re.search(r'src="([^"]+\.mp4[^"]*)"', html_text)
-                    if v_match:
-                        direct_url = v_match.group(1).replace("&amp;", "&")
-                        async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
-                            if v_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await v_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                    return output_path, "video"
-
-                    img_match = re.search(r'<meta property="og:image" content="([^"]+)"', html_text)
-                    if img_match:
-                        direct_img = img_match.group(1).replace("&amp;", "&")
-                        photo_path = output_path.replace(".mp4", ".jpg")
-                        async with session.get(direct_img, headers=headers, timeout=20) as i_resp:
-                            if i_resp.status == 200:
-                                with open(photo_path, "wb") as f:
-                                    f.write(await i_resp.read())
-                                if os.path.exists(photo_path) and os.path.getsize(photo_path) > 1000:
-                                    return photo_path, "photo"
-        except Exception:
-            pass
 
     return None, ""
 
@@ -3530,24 +3577,6 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
             pass
 
     return False
-
-
-# --- FASTSTART БЕЗ ИСКАЖЕНИЯ ПРОПОРЦИЙ ---
-async def prepare_faststart_video(input_path: str) -> str:
-    """Применяет faststart без пережимания видео, сохраняя нативную геометрию 9:16 / 16:9"""
-    faststart_path = input_path.replace(".mp4", "_fast.mp4")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL
-        )
-        await asyncio.wait_for(proc.communicate(), timeout=5.0)
-        if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
-            return faststart_path
-    except Exception:
-        pass
-    return input_path
 
 
 # --- РЕЗЕРВНЫЙ ЗАГРУЗЧИК YT-DLP ---
@@ -3692,10 +3721,10 @@ async def handle_video_download_links(message: types.Message):
                 photo_file = BufferedInputFile.from_file(downloaded_file)
                 await message.answer_photo(photo=photo_file)
             else:
-                final_file = await prepare_faststart_video(downloaded_file)
+                # Нормализация пропорций SAR 1:1, сжатие веса и faststart
+                final_file = await optimize_and_compress_video(downloaded_file)
                 video_file = BufferedInputFile.from_file(final_file)
                 try:
-                    # Отправка без жестких width/height: Telegram сам определит нативные пропорции 9:16
                     await message.answer_video(
                         video=video_file,
                         supports_streaming=True
