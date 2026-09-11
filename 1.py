@@ -3746,6 +3746,211 @@ async def handle_video_download_links(message: types.Message):
 
 
 # =========================================================
+# МОДУЛЬ: ЗАГРУЗЧИК YOUTUBE С ВЫБОРОМ КАЧЕСТВА
+# =========================================================
+
+yt_pending_requests: Dict[str, str] = {}
+
+
+def extract_supported_video_url(text: str) -> Optional[str]:
+    if not text:
+        return None
+    url_match = re.search(r'https?://[^\s<>"]+', text)
+    if not url_match:
+        return None
+    found_url = url_match.group(0)
+    found_url_lower = found_url.lower()
+    if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
+        return found_url
+    return None
+
+
+def extract_youtube_url(text: str) -> Optional[str]:
+    if not text:
+        return None
+    url_match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s<>"]+', text)
+    if url_match:
+        return url_match.group(0)
+    return None
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    match = re.search(r'(?:v=|\/shorts\/|youtu\.be\/|\/embed\/|\/v\/)([A-Za-z0-9_-]{11})', url)
+    return match.group(1) if match else None
+
+
+async def download_youtube_y2mate(url: str, output_path: str, quality: str) -> bool:
+    """Прямое скачивание через Y2Mate API без блокировок YouTube"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            # Шаг 1: Получаем ключи и форматы
+            analyze_url = "https://www.y2mate.com/mates/analyzeV2/ajax"
+            payload = f"k_query={urllib.parse.quote(url)}&k_page=home&hl=en&q_auto=0"
+            
+            async with session.post(analyze_url, data=payload, headers=headers, timeout=10) as resp:
+                if resp.status != 200:
+                    return False
+                data = await resp.json()
+                if data.get("status") != "ok":
+                    return False
+
+            vid_id = data.get("v_id")
+            is_audio = (quality == "audio")
+            k_key = None
+
+            if is_audio:
+                mp3_links = data.get("links", {}).get("mp3", {})
+                for k, item in mp3_links.items():
+                    k_key = item.get("k")
+                    break
+            else:
+                mp4_links = data.get("links", {}).get("mp4", {})
+                # Ищем выбранное качество или берем максимальное доступное
+                for k, item in mp4_links.items():
+                    q_name = item.get("q", "")
+                    if quality in q_name:
+                        k_key = item.get("k")
+                        break
+                if not k_key and mp4_links:
+                    k_key = list(mp4_links.values())[0].get("k")
+
+            if not k_key or not vid_id:
+                return False
+
+            # Шаг 2: Запрашиваем прямую ссылку на конвертированный файл
+            convert_url = "https://www.y2mate.com/mates/convertV2/index"
+            convert_payload = f"vid={vid_id}&k={urllib.parse.quote(k_key)}"
+
+            async with session.post(convert_url, data=convert_payload, headers=headers, timeout=15) as resp:
+                if resp.status != 200:
+                    return False
+                conv_data = await resp.json()
+                if conv_data.get("status") != "ok":
+                    return False
+                
+                download_url = conv_data.get("dlink")
+                if not download_url:
+                    return False
+
+            # Шаг 3: Выкачиваем готовый файл
+            async with session.get(download_url, headers={"User-Agent": headers["User-Agent"]}, timeout=45) as v_resp:
+                if v_resp.status == 200:
+                    with open(output_path, "wb") as f:
+                        while True:
+                            chunk = await v_resp.content.read(65536)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                    return os.path.exists(output_path) and os.path.getsize(output_path) > 10000
+        except Exception:
+            pass
+
+    return False
+
+
+# --- ХЭНДЛЕР ДЛЯ YOUTUBE ---
+@dp.message(F.text & ~F.state, lambda msg: extract_youtube_url(msg.text) is not None)
+async def handle_youtube_link(message: types.Message):
+    yt_url = extract_youtube_url(message.text)
+    if not yt_url:
+        return
+
+    try:
+        if not await check_access(message):
+            return
+    except Exception:
+        pass
+
+    req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
+    yt_pending_requests[req_key] = yt_url
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="1080p (Full HD)", callback_data=f"yt_dl:{req_key}:1080"),
+            InlineKeyboardButton(text="720p (HD)", callback_data=f"yt_dl:{req_key}:720")
+        ],
+        [
+            InlineKeyboardButton(text="480p", callback_data=f"yt_dl:{req_key}:480"),
+            InlineKeyboardButton(text="360p", callback_data=f"yt_dl:{req_key}:360")
+        ],
+        [
+            InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")
+        ],
+        [
+            InlineKeyboardButton(text="Отмена", callback_data="menu:close")
+        ]
+    ])
+
+    await message.answer("Выберите качество видео для скачивания:", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("yt_dl:"))
+async def process_youtube_download_choice(callback: types.CallbackQuery):
+    _, req_key, quality = callback.data.split(":")
+    yt_url = yt_pending_requests.pop(req_key, None)
+
+    if not yt_url:
+        await callback.answer("Ссылка устарела, отправьте её заново", show_alert=True)
+        try: await callback.message.delete()
+        except Exception: pass
+        return
+
+    try:
+        await callback.message.delete()
+    except Exception:
+        pass
+
+    action_type = "upload_document" if quality == "audio" else "upload_video"
+    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
+
+    timestamp = int(datetime.now().timestamp())
+    ext = "mp3" if quality == "audio" else "mp4"
+    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}.{ext}")
+
+    downloaded_file = None
+    final_file = None
+    is_audio = (quality == "audio")
+
+    try:
+        ok = await download_youtube_y2mate(yt_url, temp_file, quality)
+        if ok and os.path.exists(temp_file):
+            downloaded_file = temp_file
+
+        if downloaded_file and os.path.exists(downloaded_file):
+            if is_audio:
+                audio_file = BufferedInputFile.from_file(downloaded_file)
+                await callback.message.answer_audio(audio=audio_file)
+            else:
+                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
+                video_file = BufferedInputFile.from_file(final_file)
+                try:
+                    await callback.message.answer_video(
+                        video=video_file,
+                        duration=meta.get('duration') or None,
+                        width=meta.get('width') or None,
+                        height=meta.get('height') or None,
+                        supports_streaming=True
+                    )
+                except TelegramBadRequest:
+                    await callback.message.answer_document(document=video_file)
+    except Exception:
+        pass
+    finally:
+        action_task.cancel()
+        for path in [downloaded_file, final_file, temp_file]:
+            if path and os.path.exists(path):
+                try: os.remove(path)
+                except Exception: pass
+
+
+# =========================================================
 # ЗАПУСК
 # =========================================================
 
