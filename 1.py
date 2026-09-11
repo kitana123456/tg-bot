@@ -3258,7 +3258,7 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
         pass
 
 
-# --- СВЕРХБЫСТРОЕ СЖАТИЕ ВЕСА И ФИКС ПРОПОРЦИЙ (1-2 СЕК) ---
+# --- СВЕРХБЫСТРОЕ СЖАТИЕ ВЕСА И ФИКС ПРОПОРЦИЙ ---
 async def optimize_and_compress_video(input_path: str) -> str:
     compressed_path = input_path.replace(".mp4", "_opt.mp4")
     cmd = [
@@ -3286,13 +3286,14 @@ async def optimize_and_compress_video(input_path: str) -> str:
     return input_path
 
 
-# --- REDDIT: ВИДЕО СО ЗВУКОМ, ФОТО И ГАЛЕРЕИ (ВКЛЮЧАЯ /s/ ССЫЛКИ) ---
+# --- REDDIT: СКАЧИВАНИЕ ЧЕРЕЗ REDLIB ШЛЮЗЫ + V.REDD.IT ---
 async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[str], str]:
     headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Reddit/2024.12.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "*/*"
     }
 
+    # Разворачиваем короткую ссылку /s/
     def resolve_reddit_url(short_url: str) -> str:
         try:
             req = urllib.request.Request(short_url, headers=headers)
@@ -3304,85 +3305,71 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
     real_url = await asyncio.to_thread(resolve_reddit_url, url)
     clean_real_url = real_url.split("?")[0].rstrip("/")
 
-    # Способ 1: Прямой шлюз Cobalt API для Reddit (видео со звуком за 2 сек)
-    async with aiohttp.ClientSession() as session:
-        cobalt_nodes = ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]
-        for base in cobalt_nodes:
+    # Шлюзы RedLib (зеркала без Cloudflare капчи)
+    redlib_instances = [
+        "https://redlib.tux.pizza",
+        "https://reddit.idelem.com",
+        "https://redlib.catsarch.com"
+    ]
+
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for r_base in redlib_instances:
             try:
-                payload = {"url": clean_real_url, "videoQuality": "max"}
-                async with session.post(f"{base}/", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
+                sub_path = clean_real_url.replace("https://www.reddit.com", "").replace("https://reddit.com", "")
+                api_url = f"{r_base}{sub_path}.json"
+                async with session.get(api_url, timeout=7) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        direct_url = data.get("url")
-                        if direct_url:
-                            async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
-                                if v_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        f.write(await v_resp.read())
+                        post_data = data[0]["data"]["children"][0]["data"]
+
+                        # Видео
+                        if post_data.get("is_video") and "secure_media" in post_data and post_data["secure_media"]:
+                            hls_url = post_data["secure_media"]["reddit_video"].get("fallback_url") or post_data["secure_media"]["reddit_video"].get("hls_url")
+                            if hls_url:
+                                base_url = hls_url.split("?")[0].rsplit("/", 1)[0]
+                                temp_v = output_path.replace(".mp4", "_v.mp4")
+                                temp_a = output_path.replace(".mp4", "_a.mp4")
+                                async with session.get(f"{base_url}/DASH_720.mp4", timeout=15) as vr, session.get(f"{base_url}/DASH_AUDIO_128.mp4", timeout=15) as ar:
+                                    if vr.status == 200:
+                                        with open(temp_v, "wb") as f: f.write(await vr.read())
+                                    if ar.status == 200:
+                                        with open(temp_a, "wb") as f: f.write(await ar.read())
+
+                                if os.path.exists(temp_v) and os.path.exists(temp_a):
+                                    cmd = ["ffmpeg", "-y", "-i", temp_v, "-i", temp_a, "-c", "copy", output_path]
+                                    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                                    await proc.communicate()
+                                    for p in [temp_v, temp_a]:
+                                        if os.path.exists(p): os.remove(p)
                                     if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
                                         return output_path, "video"
+
+                        # Фото
+                        img_url = post_data.get("url", "")
+                        if "i.redd.it" in img_url or any(img_url.lower().endswith(ext) for ext in [".jpg", ".png", ".webp", ".jpeg"]):
+                            photo_path = output_path.replace(".mp4", ".jpg")
+                            async with session.get(img_url, timeout=15) as ir:
+                                if ir.status == 200:
+                                    with open(photo_path, "wb") as f: f.write(await ir.read())
+                                    if os.path.exists(photo_path) and os.path.getsize(photo_path) > 1000:
+                                        return photo_path, "photo"
             except Exception:
                 continue
 
-    # Способ 2: Прямой парсер JSON + потоки v.redd.it
-    async with aiohttp.ClientSession(headers=headers) as session:
-        try:
-            async with session.get(f"{clean_real_url}.json", timeout=10) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    post_data = data[0]["data"]["children"][0]["data"]
-
-                    # Видео
-                    if post_data.get("is_video") and "secure_media" in post_data and post_data["secure_media"]:
-                        reddit_vid = post_data["secure_media"].get("reddit_video", {})
-                        fallback_url = reddit_vid.get("fallback_url", "")
-                        if fallback_url:
-                            base_url = fallback_url.split("?")[0].rsplit("/", 1)[0]
-                            vid_stream_url = f"{base_url}/DASH_720.mp4"
-                            audio_stream_url = f"{base_url}/DASH_AUDIO_128.mp4"
-                            
-                            temp_v = output_path.replace(".mp4", "_v.mp4")
-                            temp_a = output_path.replace(".mp4", "_a.mp4")
-                            
-                            # Скачиваем видео и аудио потоки
-                            async with session.get(vid_stream_url, timeout=15) as v_r:
-                                if v_r.status == 200:
-                                    with open(temp_v, "wb") as f: f.write(await v_r.read())
-                            async with session.get(audio_stream_url, timeout=15) as a_r:
-                                if a_r.status == 200:
-                                    with open(temp_a, "wb") as f: f.write(await a_r.read())
-                                    
-                            if os.path.exists(temp_v) and os.path.exists(temp_a):
-                                # Сшиваем за долю секунды через ffmpeg copy
-                                cmd = ["ffmpeg", "-y", "-i", temp_v, "-i", temp_a, "-c", "copy", output_path]
-                                proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-                                await proc.communicate()
-                                for p in [temp_v, temp_a]:
-                                    if os.path.exists(p): os.remove(p)
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-                                    return output_path, "video"
-
-                    # Прямое фото (i.redd.it)
-                    img_url = post_data.get("url", "")
-                    if any(img_url.lower().endswith(ext) for ext in [".jpg", ".jpeg", ".png", ".webp", ".gif"]) or "i.redd.it" in img_url:
-                        photo_path = output_path.replace(".mp4", ".jpg")
-                        async with session.get(img_url, timeout=15) as img_resp:
-                            if img_resp.status == 200:
-                                with open(photo_path, "wb") as f:
-                                    f.write(await img_resp.read())
-                                if os.path.exists(photo_path) and os.path.getsize(photo_path) > 1000:
-                                    return photo_path, "photo"
-        except Exception as e:
-            print(f"[Reddit JSON Error]: {e}")
-
-    # Способ 3: Резервный yt-dlp
+    # Резервный yt-dlp
     try:
         ydl_opts = {
             'outtmpl': output_path,
             'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
             'quiet': True,
-            'no_warnings': True,
+            'no_warnings': True
         }
+        if os.path.exists("cookies.txt"):
+            ydl_opts['cookiefile'] = "cookies.txt"
+        proxy_str = get_ytdlp_proxy_str()
+        if proxy_str:
+            ydl_opts['proxy'] = proxy_str
+
         await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).download([clean_real_url]))
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             return output_path, "video"
@@ -3392,7 +3379,7 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
     return None, ""
 
 
-# --- INSTAGRAM: STORIES, REELS, ПОСТЫ (ВКЛЮЧАЯ ?stkn=...) ---
+# --- INSTAGRAM: REELS, STORIES, POSTS ---
 async def download_instagram_direct(url: str, output_path: str) -> tuple[Optional[str], str]:
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 324.0.0.18.113",
@@ -3404,12 +3391,10 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
     story_match = re.search(r'/stories/([^/]+)/(\d+)', url)
 
     async with aiohttp.ClientSession() as session:
-        # 1. Если это Stories (история)
         if story_match:
             username = story_match.group(1)
             media_id = story_match.group(2)
             try:
-                # Прямой запрос к открытому шлюзу StoriesIG
                 api_url = f"https://api.storiesig.info/api/story?username={username}&media_id={media_id}"
                 async with session.get(api_url, headers=headers, timeout=8) as resp:
                     if resp.status == 200:
@@ -3427,7 +3412,6 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
             except Exception:
                 pass
 
-        # 2. Cobalt API Multi-Instances (Reels, посты, Stories)
         cobalt_nodes = ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]
         for base in cobalt_nodes:
             try:
@@ -3450,39 +3434,10 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
             except Exception:
                 continue
 
-        # 3. DDInstagram
-        try:
-            dd_url = clean_url.replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
-            async with session.get(dd_url, headers={"User-Agent": headers["User-Agent"]}, timeout=6) as resp:
-                if resp.status == 200:
-                    html_text = await resp.text()
-                    v_match = re.search(r'<meta property="og:video" content="([^"]+)"', html_text) or re.search(r'src="([^"]+\.mp4[^"]*)"', html_text)
-                    if v_match:
-                        direct_url = v_match.group(1).replace("&amp;", "&")
-                        async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
-                            if v_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    f.write(await v_resp.read())
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                    return output_path, "video"
-
-                    img_match = re.search(r'<meta property="og:image" content="([^"]+)"', html_text)
-                    if img_match:
-                        direct_img = img_match.group(1).replace("&amp;", "&")
-                        photo_path = output_path.replace(".mp4", ".jpg")
-                        async with session.get(direct_img, headers=headers, timeout=20) as i_resp:
-                            if i_resp.status == 200:
-                                with open(photo_path, "wb") as f:
-                                    f.write(await i_resp.read())
-                                if os.path.exists(photo_path) and os.path.getsize(photo_path) > 1000:
-                                    return photo_path, "photo"
-        except Exception:
-            pass
-
     return None, ""
 
 
-# --- PINTEREST (ФОТО И ВИДЕО, ВКЛЮЧАЯ PIN.IT) ---
+# --- PINTEREST (PIN.IT) ---
 async def download_pinterest_media(url: str, output_path: str) -> tuple[Optional[str], str]:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -3498,19 +3453,6 @@ async def download_pinterest_media(url: str, output_path: str) -> tuple[Optional
             return short_url
 
     real_url = await asyncio.to_thread(resolve_pin_url, url)
-
-    try:
-        ydl_opts = {
-            'outtmpl': output_path,
-            'format': 'bestvideo+bestaudio/best',
-            'quiet': True,
-            'no_warnings': True,
-        }
-        await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).download([real_url]))
-        if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            return output_path, "video"
-    except Exception:
-        pass
 
     async with aiohttp.ClientSession(headers=headers) as session:
         try:
@@ -3661,7 +3603,7 @@ async def download_telegram_story(user_id: int, url: str, output_path: str) -> t
     return None, ""
 
 
-# --- РЕЗЕРВНЫЙ ЗАГРУЗЧИК YT-DLP ---
+# --- УНИВЕРСАЛЬНЫЙ YT-DLP ЗАГРУЗЧИК ---
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
     is_instagram = any(x in url.lower() for x in ["instagram.com", "instagr.am"])
     is_vk = any(x in url.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru"])
@@ -3702,6 +3644,9 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
 
     if is_youtube:
         ydl_opts['extractor_args'] = {'youtube': {'player_client': ['ios', 'android', 'web']}}
+
+    if os.path.exists("cookies.txt"):
+        ydl_opts['cookiefile'] = "cookies.txt"
 
     proxy_str = get_ytdlp_proxy_str()
     if proxy_str:
@@ -3799,6 +3744,15 @@ async def handle_video_download_links(message: types.Message):
             if downloaded_file and downloaded_file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
                 media_type = "photo"
 
+        # Автоматическое создание cookies.txt из переменных окружения
+YOUTUBE_COOKIES_ENV = os.getenv("YOUTUBE_COOKIES", "")
+if YOUTUBE_COOKIES_ENV:
+    try:
+        with open("cookies.txt", "w", encoding="utf-8") as f:
+            f.write(YOUTUBE_COOKIES_ENV)
+    except Exception as e:
+        print(f"Ошибка записи cookies.txt: {e}")
+
         # Отправка контента пользователю
         if downloaded_file and os.path.exists(downloaded_file):
             if media_type == "photo":
@@ -3822,6 +3776,8 @@ async def handle_video_download_links(message: types.Message):
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
+
+
 
 
 # =========================================================
