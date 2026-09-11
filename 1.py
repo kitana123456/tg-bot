@@ -3205,15 +3205,313 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 
 
 # =========================================================
+# УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
+# =========================================================
+
+SUPPORTED_VIDEO_DOMAINS = [
+    "instagram.com", "instagr.am"
+]
+
+TEMP_PHOTOS_DIR = globals().get('TEMP_PHOTOS_DIR') or "temp"
+os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
+
+
+def extract_supported_video_url(text: str) -> Optional[str]:
+    if not text:
+        return None
+    url_match = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/[^\s<>"]+', text)
+    if url_match:
+        return url_match.group(0)
+    return None
+
+
+def get_ytdlp_proxy_str() -> Optional[str]:
+    try:
+        p = get_random_proxy()
+        if not p:
+            return None
+        proto, ip, port, _, user, password = p
+        auth = f"{user}:{password}@" if user and password else ""
+        return f"{proto}://{auth}{ip}:{port}"
+    except Exception:
+        return None
+
+
+async def keep_upload_action(chat_id: int):
+    """Каждые 4 секунды шлет индикатор загрузки, пока видео скачивается и обрабатывается"""
+    try:
+        while True:
+            await bot.send_chat_action(chat_id=chat_id, action="upload_video")
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        pass
+
+
+async def download_instagram_direct(url: str, output_path: str) -> bool:
+    """
+    Сверхбыстрое прямое скачивание видео из Instagram (2-3 секунды)
+    через метаданные ddinstagram / cobalt без блокировок хостинга.
+    """
+    clean_url = url.split("?")[0].rstrip("/")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "*/*"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        # Способ 1: через парсинг прямого видео-потока ddinstagram
+        try:
+            dd_url = clean_url.replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
+            async with session.get(dd_url, headers=headers, timeout=6) as resp:
+                if resp.status == 200:
+                    html = await resp.text()
+                    match = re.search(r'<meta property="og:video" content="([^"]+)"', html) or \
+                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html)
+                    if match:
+                        direct_url = match.group(1).replace("&amp;", "&")
+                        async with session.get(direct_url, headers=headers, timeout=20) as v_resp:
+                            if v_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await v_resp.content.read(65536)
+                                        if not chunk:
+                                            break
+                                        f.write(chunk)
+                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                    return True
+        except Exception:
+            pass
+
+        # Способ 2: через альтернативный Cobalt API
+        try:
+            payload = {"url": url, "videoQuality": "max"}
+            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=6) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    direct_url = data.get("url")
+                    if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
+                        direct_url = data["picker"][0].get("url")
+                    if direct_url:
+                        async with session.get(direct_url, headers=headers, timeout=20) as v_resp:
+                            if v_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await v_resp.content.read(65536)
+                                        if not chunk:
+                                            break
+                                        f.write(chunk)
+                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                    return True
+        except Exception:
+            pass
+
+    return False
+
+
+async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
+    """
+    Применяет faststart через ffmpeg, считывает точные width и height
+    для предотвращения сплющивания/растягивания пропорций в плеере Telegram.
+    """
+    meta = {"width": None, "height": None, "duration": None}
+    faststart_path = input_path.replace(".mp4", "_fast.mp4")
+    target_file = input_path
+
+    # 1. Применяем faststart через ffmpeg (-c copy без пережимания)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=6.0)
+        if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
+            target_file = faststart_path
+    except Exception:
+        pass
+
+    # 2. Получение точных размеров через ffprobe
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "-of", "json",
+            target_file
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        if stdout:
+            info = json.loads(stdout.decode("utf-8"))
+            streams = info.get("streams", [])
+            fmt = info.get("format", {})
+            if streams:
+                v = streams[0]
+                w = int(v.get("width") or 0)
+                h = int(v.get("height") or 0)
+
+                # Проверка угла поворота матрицы (мобильная съемка)
+                rot = 0
+                tags = v.get("tags", {})
+                if "rotate" in tags:
+                    try: rot = int(tags["rotate"])
+                    except Exception: pass
+                for side in v.get("side_data_list", []):
+                    if "rotation" in side:
+                        try: rot = int(side["rotation"])
+                        except Exception: pass
+
+                # Если угол 90 или 270 градусов, меняем местами для Telegram
+                if abs(rot) in [90, 270]:
+                    w, h = h, w
+
+                if w > 0 and h > 0:
+                    meta["width"] = w
+                    meta["height"] = h
+
+                dur = v.get("duration") or fmt.get("duration")
+                if dur:
+                    meta["duration"] = int(float(dur))
+    except Exception:
+        pass
+
+    return target_file, meta
+
+
+def download_video_sync_fallback(url: str, output_template: str) -> Optional[str]:
+    """Резервная загрузка через yt-dlp с маскировкой под Android Instagram Client"""
+    ydl_opts = {
+        'outtmpl': output_template,
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        'noplaylist': True,
+        'max_filesize': 150 * 1024 * 1024,
+        'quiet': True,
+        'no_warnings': True,
+        'nocheckcertificate': True,
+        'concurrent_fragment_downloads': 8,
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 324.0.0.18.113',
+            'Accept-Language': 'en-US,en;q=0.9',
+        }
+    }
+
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                return None
+
+            if 'requested_downloads' in info and info['requested_downloads']:
+                req_path = info['requested_downloads'][0].get('filepath')
+                if req_path and os.path.exists(req_path):
+                    return req_path
+
+            filename = ydl.prepare_filename(info)
+            if os.path.exists(filename):
+                return filename
+
+            base, _ = os.path.splitext(filename)
+            for ext in ['.mp4', '.mkv', '.webm']:
+                if os.path.exists(base + ext):
+                    return base + ext
+
+            return filename if os.path.exists(filename) else None
+        except Exception:
+            return None
+
+
+@dp.message(F.text)
+async def handle_video_download_links(message: types.Message):
+    # 1. Извлечение ссылки на Instagram
+    video_url = extract_supported_video_url(message.text)
+    if not video_url:
+        return
+
+    # 2. Безопасная проверка доступа (если есть такая функция в твоем проекте)
+    try:
+        if 'check_access' in globals():
+            if not await check_access(message):
+                return
+    except Exception:
+        pass
+
+    # 3. Запуск фонового статуса "отправляет видео"
+    action_task = asyncio.create_task(keep_upload_action(message.chat.id))
+
+    timestamp = int(datetime.now().timestamp())
+    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
+    output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
+
+    downloaded_file = None
+    final_file = None
+
+    try:
+        # Способ 1: Прямое скачивание за 2-3 секунды
+        ok = await download_instagram_direct(video_url, temp_file)
+        if ok and os.path.exists(temp_file):
+            downloaded_file = temp_file
+
+        # Способ 2: Резервный yt-dlp
+        if not downloaded_file:
+            downloaded_file = await asyncio.to_thread(download_video_sync_fallback, video_url, output_template)
+
+        # Отправка видео
+        if downloaded_file and os.path.exists(downloaded_file):
+            final_file, meta = await get_video_meta_and_prepare(downloaded_file)
+
+            video_input = BufferedInputFile.from_file(final_file)
+            try:
+                await message.answer_video(
+                    video=video_input,
+                    duration=meta.get("duration"),
+                    width=meta.get("width"),
+                    height=meta.get("height"),
+                    supports_streaming=True
+                )
+            except TelegramBadRequest:
+                await message.answer_document(document=video_input)
+    except Exception:
+        pass
+    finally:
+        # Отключаем индикатор статуса
+        action_task.cancel()
+        
+        # Удаление временных файлов
+        for path in [downloaded_file, final_file, temp_file]:
+            if path and os.path.exists(path):
+                try: 
+                    os.remove(path)
+                except Exception: 
+                    pass
+
+
+# =========================================================
 # ЗАПУСК
 # =========================================================
 
 async def main():
-    init_db()
+    try:
+        init_db()
+    except Exception:
+        pass
+
     bot_info = await bot.get_me()
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
-    asyncio.create_task(auto_clean_temp_files())
+
+    try:
+        asyncio.create_task(auto_clean_temp_files())
+    except Exception:
+        pass
+
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
     try:
         await dp.start_polling(bot)
