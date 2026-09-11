@@ -3211,13 +3211,12 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 
 SUPPORTED_VIDEO_DOMAINS = [
     "tiktok.com", "douyin.com", "reddit.com", "redd.it",
-    "bilibili.com", "b23.tv",
+    "bilibili.com", "b23.tv", "youtube.com", "youtu.be",
     "instagram.com", "instagr.am", "pin.it", "pinterest.com", 
     "x.com", "twitter.com", "facebook.com", "fb.watch", 
-    "threads.net", "kuaishou.com", "vimeo.com"
+    "threads.net", "kuaishou.com", "vimeo.com",
+    "vk.com", "vk.ru", "vk.me", "vkvideo.ru"
 ]
-
-yt_pending_requests: Dict[str, str] = {}
 
 
 def extract_supported_video_url(text: str) -> Optional[str]:
@@ -3230,15 +3229,6 @@ def extract_supported_video_url(text: str) -> Optional[str]:
     found_url_lower = found_url.lower()
     if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
         return found_url
-    return None
-
-
-def extract_youtube_url(text: str) -> Optional[str]:
-    if not text:
-        return None
-    url_match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s<>"]+', text)
-    if url_match:
-        return url_match.group(0)
     return None
 
 
@@ -3375,46 +3365,73 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
     return False
 
 
-async def download_youtube_direct_stream(url: str, output_path: str, quality: str) -> bool:
-    """Прямая загрузка YouTube через мульти-шлюз (Invidious / Piped / Cobalt)"""
+async def download_vk_video_direct(url: str, output_path: str) -> bool:
+    """Прямое скачивание видео и клипов ВКонтакте"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 VKClient/8.58",
+        "Accept": "*/*"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            m_url = url.replace("vk.com", "m.vk.com").replace("vkvideo.ru", "m.vk.com")
+            async with session.get(m_url, headers=headers, timeout=8) as resp:
+                if resp.status == 200:
+                    html = await resp.text()
+                    direct_url = None
+                    for q in ["1080", "720", "480", "360", "240"]:
+                        match = re.search(rf'"url{q}":"([^"]+)"', html) or re.search(rf'src_{q}="([^"]+)"', html)
+                        if match:
+                            direct_url = match.group(1).replace("\\/", "/").replace("&amp;", "&")
+                            break
+
+                    if not direct_url:
+                        vid_match = re.search(r'<video[^>]+src="([^"]+)"', html) or re.search(r'<source[^>]+src="([^"]+)"', html)
+                        if vid_match:
+                            direct_url = vid_match.group(1).replace("&amp;", "&")
+
+                    if direct_url:
+                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=40) as v_resp:
+                            if v_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await v_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                                    return True
+        except Exception:
+            pass
+
+    return False
+
+
+async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
+    """Прямое скачивание YouTube (Shorts и видео) в обход Sign In"""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "*/*"
     }
-
     video_id = extract_youtube_video_id(url)
-    is_audio = (quality == "audio")
-    target_quality = "1080" if quality == "1080" else ("720" if quality == "720" else "480")
 
     async with aiohttp.ClientSession() as session:
-        # Способ 1: Прямые проксированные шлюзы Invidious / Piped API
+        # Способ 1: Прямые потоки через Invidious API
         if video_id:
-            invidious_instances = [
+            invidious_nodes = [
                 f"https://invidious.privacydev.net/api/v1/videos/{video_id}",
                 f"https://vid.puffyan.us/api/v1/videos/{video_id}",
                 f"https://inv.tux.pizza/api/v1/videos/{video_id}"
             ]
-            for inv_url in invidious_instances:
+            for inv_url in invidious_nodes:
                 try:
                     async with session.get(inv_url, headers=headers, timeout=6) as resp:
                         if resp.status == 200:
                             data = await resp.json()
                             direct_url = None
-                            
-                            if is_audio:
-                                audio_streams = data.get("adaptiveFormats", [])
-                                for stream in audio_streams:
-                                    if "audio" in stream.get("type", ""):
-                                        direct_url = stream.get("url")
-                                        break
-                            else:
-                                format_streams = data.get("formatStreams", [])
-                                for stream in format_streams:
-                                    if quality in stream.get("qualityLabel", "") or quality in stream.get("resolution", ""):
-                                        direct_url = stream.get("url")
-                                        break
-                                if not direct_url and format_streams:
-                                    direct_url = format_streams[-1].get("url")
+                            format_streams = data.get("formatStreams", [])
+                            if format_streams:
+                                # Берем лучшее доступное видео со звуком
+                                direct_url = format_streams[-1].get("url")
 
                             if direct_url:
                                 async with session.get(direct_url, headers=headers, timeout=35) as v_resp:
@@ -3429,7 +3446,7 @@ async def download_youtube_direct_stream(url: str, output_path: str, quality: st
                 except Exception:
                     continue
 
-        # Способ 2: Cobalt API инстансы
+        # Способ 2: Cobalt API
         cobalt_nodes = [
             "https://co.wuk.sh",
             "https://api.cobalt.tools",
@@ -3437,11 +3454,7 @@ async def download_youtube_direct_stream(url: str, output_path: str, quality: st
         ]
         for base in cobalt_nodes:
             try:
-                payload = {
-                    "url": url,
-                    "videoQuality": target_quality,
-                    "isAudioOnly": is_audio
-                }
+                payload = {"url": url, "videoQuality": "720"}
                 async with session.post(f"{base}/", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=7) as resp:
                     if resp.status == 200:
                         data = await resp.json()
@@ -3529,11 +3542,16 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
 
 
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
-    clean_url = url.split("?")[0] if "instagram.com" in url.lower() or "instagr.am" in url.lower() else url
     is_instagram = "instagram.com" in url.lower() or "instagr.am" in url.lower()
+    is_vk = any(x in url.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru"])
+    is_youtube = any(x in url.lower() for x in ["youtube.com", "youtu.be"])
 
-    if is_instagram:
+    clean_url = url.split("?")[0] if is_instagram else url
+
+    if is_instagram or is_vk:
         fmt_string = 'best[ext=mp4]/best'
+    elif is_youtube:
+        fmt_string = 'best[height<=720][ext=mp4]/best[ext=mp4]/best'
     else:
         fmt_string = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
 
@@ -3545,13 +3563,12 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 16,
-        'buffersize': 1024 * 512,
-        'http_chunk_size': 20971520,
+        'concurrent_fragment_downloads': 8,
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
             'X-IG-App-ID': '936619743392459'
         },
+        'extractor_args': {'youtube': {'player_client': ['ios', 'android', 'web']}},
         'postprocessor_args': {
             'merger': ['-c', 'copy', '-movflags', '+faststart'],
             'video-remuxer': ['-c', 'copy', '-movflags', '+faststart'],
@@ -3587,103 +3604,7 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
             return None
 
 
-# --- ХЭНДЛЕР ДЛЯ YOUTUBE (С ВЫБОРОМ КАЧЕСТВА) ---
-@dp.message(F.text & ~F.state, lambda msg: extract_youtube_url(msg.text) is not None)
-async def handle_youtube_link(message: types.Message):
-    yt_url = extract_youtube_url(message.text)
-    if not yt_url:
-        return
-
-    try:
-        if not await check_access(message):
-            return
-    except Exception:
-        pass
-
-    req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
-    yt_pending_requests[req_key] = yt_url
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="1080p (Full HD)", callback_data=f"yt_dl:{req_key}:1080"),
-            InlineKeyboardButton(text="720p (HD)", callback_data=f"yt_dl:{req_key}:720")
-        ],
-        [
-            InlineKeyboardButton(text="480p", callback_data=f"yt_dl:{req_key}:480"),
-            InlineKeyboardButton(text="360p", callback_data=f"yt_dl:{req_key}:360")
-        ],
-        [
-            InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")
-        ],
-        [
-            InlineKeyboardButton(text="Отмена", callback_data="menu:close")
-        ]
-    ])
-
-    await message.answer("Выберите качество видео для скачивания:", reply_markup=kb)
-
-
-@dp.callback_query(F.data.startswith("yt_dl:"))
-async def process_youtube_download_choice(callback: types.CallbackQuery):
-    _, req_key, quality = callback.data.split(":")
-    yt_url = yt_pending_requests.pop(req_key, None)
-
-    if not yt_url:
-        await callback.answer("Ссылка устарела, отправьте её заново", show_alert=True)
-        try: await callback.message.delete()
-        except Exception: pass
-        return
-
-    try:
-        await callback.message.delete()
-    except Exception:
-        pass
-
-    action_type = "upload_document" if quality == "audio" else "upload_video"
-    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
-
-    timestamp = int(datetime.now().timestamp())
-    ext = "mp3" if quality == "audio" else "mp4"
-    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}.{ext}")
-
-    downloaded_file = None
-    final_file = None
-    is_audio = (quality == "audio")
-
-    try:
-        # Прямое скачивание через мульти-шлюз
-        ok = await download_youtube_direct_stream(yt_url, temp_file, quality)
-        if ok and os.path.exists(temp_file):
-            downloaded_file = temp_file
-
-        if downloaded_file and os.path.exists(downloaded_file):
-            if is_audio:
-                audio_file = BufferedInputFile.from_file(downloaded_file)
-                await callback.message.answer_audio(audio=audio_file)
-            else:
-                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
-                video_file = BufferedInputFile.from_file(final_file)
-                try:
-                    await callback.message.answer_video(
-                        video=video_file,
-                        duration=meta.get('duration') or None,
-                        width=meta.get('width') or None,
-                        height=meta.get('height') or None,
-                        supports_streaming=True
-                    )
-                except TelegramBadRequest:
-                    await callback.message.answer_document(document=video_file)
-    except Exception as e:
-        print(f"[LOG YouTube Error]: {e}")
-    finally:
-        action_task.cancel()
-        for path in [downloaded_file, final_file, temp_file]:
-            if path and os.path.exists(path):
-                try: os.remove(path)
-                except Exception: pass
-
-
-# --- ХЭНДЛЕР ДЛЯ INSTAGRAM, TIKTOK И ДРУГИХ СЕРВИСОВ ---
+# --- УНИВЕРСАЛЬНЫЙ ХЭНДЛЕР ДЛЯ ВСЕХ ВИДЕО ---
 @dp.message(F.text & ~F.state)
 async def handle_video_download_links(message: types.Message):
     video_url = extract_supported_video_url(message.text)
@@ -3691,7 +3612,7 @@ async def handle_video_download_links(message: types.Message):
         return
 
     try:
-        if not await check_access(message):
+        if 'check_access' in globals() and not await check_access(message):
             return
     except Exception:
         pass
@@ -3708,17 +3629,35 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_tiktok = any(x in url_lower for x in ["tiktok.com", "douyin.com"])
     is_instagram = any(x in url_lower for x in ["instagram.com", "instagr.am"])
+    is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
+    is_youtube = any(x in url_lower for x in ["youtube.com", "youtu.be"])
 
     try:
+        # 1. Instagram
         if is_instagram:
             ok = await download_instagram_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
+                
+        # 2. VK
+        elif is_vk:
+            ok = await download_vk_video_direct(video_url, temp_file)
+            if ok and os.path.exists(temp_file):
+                downloaded_file = temp_file
+
+        # 3. YouTube
+        elif is_youtube:
+            ok = await download_youtube_direct_stream(video_url, temp_file)
+            if ok and os.path.exists(temp_file):
+                downloaded_file = temp_file
+
+        # 4. TikTok
         elif is_tiktok:
             ok = await download_tiktok_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
+        # 5. Резервный универсальный загрузчик
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
@@ -3737,215 +3676,6 @@ async def handle_video_download_links(message: types.Message):
                 await message.answer_document(document=video_file)
     except Exception as e:
         print(f"[LOG Handler Error]: {e}")
-    finally:
-        action_task.cancel()
-        for path in [downloaded_file, final_file, temp_file]:
-            if path and os.path.exists(path):
-                try: os.remove(path)
-                except Exception: pass
-
-
-# =========================================================
-# МОДУЛЬ: ЗАГРУЗЧИК YOUTUBE С ВЫБОРОМ КАЧЕСТВА
-# =========================================================
-
-def extract_youtube_url(text: str) -> Optional[str]:
-    if not text:
-        return None
-    url_match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s<>"]+', text)
-    if url_match:
-        return url_match.group(0)
-    return None
-
-
-def extract_youtube_video_id(url: str) -> Optional[str]:
-    match = re.search(r'(?:v=|\/shorts\/|youtu\.be\/|\/embed\/|\/v\/)([A-Za-z0-9_-]{11})', url)
-    return match.group(1) if match else None
-
-
-async def download_youtube_direct_stream(video_id: str, output_path: str, quality: str) -> tuple[bool, str]:
-    """Скачивание напрямую через рабочие видеопотоки"""
-    is_audio = (quality == "audio")
-    yt_full_url = f"https://www.youtube.com/watch?v={video_id}"
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "*/*"
-    }
-
-    async with aiohttp.ClientSession() as session:
-        # Способ 1: Прямые проксированные видеопотоки Invidious API
-        invidious_nodes = [
-            f"https://invidious.privacydev.net/api/v1/videos/{video_id}",
-            f"https://vid.puffyan.us/api/v1/videos/{video_id}",
-            f"https://inv.tux.pizza/api/v1/videos/{video_id}"
-        ]
-        for node in invidious_nodes:
-            try:
-                async with session.get(node, headers=headers, timeout=8) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        direct_url = None
-
-                        if is_audio:
-                            audio_streams = data.get("adaptiveFormats", [])
-                            for s in audio_streams:
-                                if "audio" in s.get("type", ""):
-                                    direct_url = s.get("url")
-                                    break
-                        else:
-                            format_streams = data.get("formatStreams", [])
-                            for vs in format_streams:
-                                q_label = vs.get("qualityLabel", "") or vs.get("resolution", "")
-                                if quality in q_label:
-                                    direct_url = vs.get("url")
-                                    break
-                            if not direct_url and format_streams:
-                                direct_url = format_streams[-1].get("url")
-
-                        if direct_url:
-                            async with session.get(direct_url, timeout=60) as v_resp:
-                                if v_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        while True:
-                                            chunk = await v_resp.content.read(65536)
-                                            if not chunk: break
-                                            f.write(chunk)
-                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
-                                        return True, "ok"
-            except Exception:
-                continue
-
-        # Способ 2: Cobalt API v10
-        cobalt_nodes = [
-            "https://co.wuk.sh",
-            "https://api.cobalt.tools",
-            "https://cobalt-api.kwiatekm.tokyo"
-        ]
-        for base in cobalt_nodes:
-            try:
-                payload = {
-                    "url": yt_full_url,
-                    "videoQuality": "max" if quality == "1080" else quality,
-                    "isAudioOnly": is_audio
-                }
-                async with session.post(f"{base}/", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json", "Origin": "https://cobalt.tools"}, timeout=8) as resp:
-                    if resp.status == 200:
-                        c_data = await resp.json()
-                        direct_url = c_data.get("url")
-                        if direct_url:
-                            async with session.get(direct_url, timeout=60) as v_resp:
-                                if v_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        while True:
-                                            chunk = await v_resp.content.read(65536)
-                                            if not chunk: break
-                                            f.write(chunk)
-                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
-                                        return True, "ok"
-            except Exception:
-                continue
-
-    return False, "Не удалось скачать видео с YouTube. Попробуйте другое качество."
-
-
-# ХЭНДЛЕР ССЫЛКИ YOUTUBE
-@dp.message(F.text & ~F.state)
-async def handle_youtube_message(message: types.Message):
-    yt_url = extract_youtube_url(message.text)
-    if not yt_url:
-        return
-
-    video_id = extract_youtube_video_id(yt_url)
-    if not video_id:
-        return
-
-    try:
-        if 'check_access' in globals() and not await check_access(message):
-            return
-    except Exception:
-        pass
-
-    # Передаем video_id прямо внутрь callback_data (до 64 байт, безопасно)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="1080p (Full HD)", callback_data=f"ytdl:{video_id}:1080"),
-            InlineKeyboardButton(text="720p (HD)", callback_data=f"ytdl:{video_id}:720")
-        ],
-        [
-            InlineKeyboardButton(text="480p", callback_data=f"ytdl:{video_id}:480"),
-            InlineKeyboardButton(text="360p", callback_data=f"ytdl:{video_id}:360")
-        ],
-        [
-            InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"ytdl:{video_id}:audio")
-        ],
-        [
-            InlineKeyboardButton(text="Отмена", callback_data="menu:close")
-        ]
-    ])
-
-    await message.answer("Выберите качество видео для скачивания:", reply_markup=kb)
-
-
-# ХЭНДЛЕР НАЖАТИЯ НА КНОПКУ КАЧЕСТВА
-@dp.callback_query(F.data.startswith("ytdl:"))
-async def process_youtube_download(callback: types.CallbackQuery):
-    await callback.answer()
-    
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        return
-        
-    _, video_id, quality = parts
-
-    # Удаляем меню с кнопками
-    try: await callback.message.delete()
-    except Exception: pass
-
-    # Отправляем текстовый статус
-    status_msg = await callback.message.answer("Скачиваю с YouTube...")
-
-    action_type = "upload_document" if quality == "audio" else "upload_video"
-    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
-
-    timestamp = int(datetime.now().timestamp())
-    ext = "mp3" if quality == "audio" else "mp4"
-    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}.{ext}")
-
-    downloaded_file = None
-    final_file = None
-    is_audio = (quality == "audio")
-
-    try:
-        ok, err_msg = await download_youtube_direct_stream(video_id, temp_file, quality)
-        
-        if ok and os.path.exists(temp_file):
-            downloaded_file = temp_file
-            
-            if is_audio:
-                audio_file = BufferedInputFile.from_file(downloaded_file)
-                await callback.message.answer_audio(audio=audio_file)
-                await status_msg.delete()
-            else:
-                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
-                video_file = BufferedInputFile.from_file(final_file)
-                try:
-                    await callback.message.answer_video(
-                        video=video_file,
-                        duration=meta.get('duration') or None,
-                        width=meta.get('width') or None,
-                        height=meta.get('height') or None,
-                        supports_streaming=True
-                    )
-                    await status_msg.delete()
-                except TelegramBadRequest:
-                    await callback.message.answer_document(document=video_file)
-                    await status_msg.delete()
-        else:
-            await status_msg.edit_text(f"Ошибка: {err_msg}")
-            
-    except Exception as e:
-        await status_msg.edit_text(f"Системная ошибка: {str(e)}")
     finally:
         action_task.cancel()
         for path in [downloaded_file, final_file, temp_file]:
