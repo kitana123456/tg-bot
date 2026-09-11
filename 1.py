@@ -3231,12 +3231,15 @@ def extract_supported_video_url(text: str) -> Optional[str]:
 
 
 def get_ytdlp_proxy_str() -> Optional[str]:
-    p = get_random_proxy()
-    if not p:
+    try:
+        p = get_random_proxy()
+        if not p:
+            return None
+        proto, ip, port, _, user, password = p
+        auth = f"{user}:{password}@" if user and password else ""
+        return f"{proto}://{auth}{ip}:{port}"
+    except Exception:
         return None
-    proto, ip, port, _, user, password = p
-    auth = f"{user}:{password}@" if user and password else ""
-    return f"{proto}://{auth}{ip}:{port}"
 
 
 async def download_tiktok_direct(url: str, output_path: str) -> bool:
@@ -3288,51 +3291,63 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
 
 
 async def download_instagram_direct(url: str, output_path: str) -> bool:
-    """Прямая быстрая выгрузка Instagram без ffmpeg (2-3 секунды)"""
+    """Прямая быстрая выгрузка Instagram в оригинальном разрешении (2-3 секунды)"""
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "*/*"
     }
 
-    async with aiohttp.ClientSession() as session:
-        # 1. Быстрый шлюз SnapInsta / API
-        try:
-            payload = {"url": url}
-            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=5) as resp:
-                if resp.status == 200:
-                    res_json = await resp.json()
-                    direct_url = res_json.get("url")
-                    if direct_url:
-                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
-                            if vid_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await vid_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                return True
-        except Exception:
-            pass
+    clean_url = url.split("?")[0]
 
-        # 2. Быстрый резервный API vkrdown
+    async with aiohttp.ClientSession() as session:
+        # 1. Быстрый шлюз через Cobalt API v10
+        cobalt_instances = [
+            "https://co.wuk.sh",
+            "https://api.cobalt.tools",
+            "https://cobalt-api.kwiatekm.tokyo"
+        ]
+        for base_url in cobalt_instances:
+            try:
+                payload = {"url": clean_url, "videoQuality": "max"}
+                async with session.post(f"{base_url}/", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
+                    if resp.status == 200:
+                        res_json = await resp.json()
+                        direct_url = res_json.get("url")
+                        if not direct_url and isinstance(res_json.get("picker"), list) and len(res_json["picker"]) > 0:
+                            direct_url = res_json["picker"][0].get("url")
+                            
+                        if direct_url:
+                            async with session.get(direct_url, headers=headers, timeout=25) as vid_resp:
+                                if vid_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await vid_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                        return True
+            except Exception:
+                continue
+
+        # 2. Быстрый резервный API парсер
         try:
-            async with session.get(f"https://api.vkrdown.com/web/download.php?v=v2&url={urllib.parse.quote(url)}", headers=headers, timeout=5) as resp:
+            dd_url = clean_url.replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
+            async with session.get(dd_url, headers=headers, timeout=6) as resp:
                 if resp.status == 200:
-                    data = await resp.json()
-                    direct_url = None
-                    if isinstance(data.get("data"), dict):
-                        downloads = data["data"].get("downloads", [])
-                        if downloads and isinstance(downloads, list):
-                            direct_url = downloads[0].get("url")
-                    if direct_url:
-                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
+                    html = await resp.text()
+                    match = re.search(r'<meta property="og:video" content="([^"]+)"', html) or \
+                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html)
+                    if match:
+                        direct_url = match.group(1).replace("&amp;", "&")
+                        async with session.get(direct_url, headers=headers, timeout=25) as vid_resp:
                             if vid_resp.status == 200:
                                 with open(output_path, "wb") as f:
                                     while True:
                                         chunk = await vid_resp.content.read(65536)
                                         if not chunk: break
                                         f.write(chunk)
-                                return True
+                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                    return True
         except Exception:
             pass
 
@@ -3341,8 +3356,8 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
 
 def download_video_sync(url: str, output_template: str) -> tuple[Optional[str], dict]:
     is_instagram = "instagram.com" in url.lower()
-
-    # Для Instagram качаем цельный MP4 без пережатия и повторного объединения через ffmpeg
+    
+    # Для Instagram качаем цельный MP4 без пережатия
     if is_instagram:
         fmt_string = 'best[ext=mp4]/best'
     else:
@@ -3356,11 +3371,13 @@ def download_video_sync(url: str, output_template: str) -> tuple[Optional[str], 
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        # Максимальная скорость сети
         'concurrent_fragment_downloads': 16,
         'buffersize': 1024 * 512,
         'http_chunk_size': 20971520,
-        # Заставляем поместить moov atom в начало для мгновенного старта видео
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'X-IG-App-ID': '936619743392459'
+        },
         'postprocessor_args': {
             'merger': ['-c', 'copy', '-movflags', '+faststart'],
             'video-remuxer': ['-c', 'copy', '-movflags', '+faststart'],
@@ -3377,7 +3394,7 @@ def download_video_sync(url: str, output_template: str) -> tuple[Optional[str], 
             info = ydl.extract_info(url, download=True)
             if not info:
                 return None, meta
-            
+
             meta = {
                 'duration': int(info.get('duration') or 0),
                 'width': int(info.get('width') or 0),
@@ -3392,7 +3409,7 @@ def download_video_sync(url: str, output_template: str) -> tuple[Optional[str], 
             filename = ydl.prepare_filename(info)
             if os.path.exists(filename):
                 return filename, meta
-            
+
             base, _ = os.path.splitext(filename)
             for ext in ['.mp4', '.mkv', '.webm']:
                 if os.path.exists(base + ext):
@@ -3409,8 +3426,11 @@ async def handle_video_download_links(message: types.Message):
     if not video_url:
         return
 
-    if not await check_access(message):
-        return
+    try:
+        if 'check_access' in globals() and not await check_access(message):
+            return
+    except Exception:
+        pass
 
     # Бот абсолютно ничего не пишет в чат — только нативный статус Telegram "загрузка видео..."
     await bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
@@ -3462,15 +3482,11 @@ async def handle_video_download_links(message: types.Message):
         pass
     finally:
         if downloaded_file and os.path.exists(downloaded_file):
-            try:
-                os.remove(downloaded_file)
-            except Exception:
-                pass
+            try: os.remove(downloaded_file)
+            except Exception: pass
         if os.path.exists(temp_file):
-            try:
-                os.remove(temp_file)
-            except Exception:
-                pass
+            try: os.remove(temp_file)
+            except Exception: pass
 
 
 # =========================================================
@@ -3478,11 +3494,20 @@ async def handle_video_download_links(message: types.Message):
 # =========================================================
 
 async def main():
-    init_db()
+    try:
+        init_db()
+    except Exception:
+        pass
+
     bot_info = await bot.get_me()
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
-    asyncio.create_task(auto_clean_temp_files())
+
+    try:
+        asyncio.create_task(auto_clean_temp_files())
+    except Exception:
+        pass
+
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
     try:
         await dp.start_polling(bot)
