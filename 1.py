@@ -58,6 +58,8 @@ from telethon.errors import (
     UserChannelsTooMuchError,
 )
 from telethon.sessions import StringSession
+from aiogram.client.telegram import TelegramAPIServer
+from aiogram.client.session.aiohttp import AiohttpSession
 
 # =========================================================
 # ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
@@ -73,9 +75,18 @@ SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 VK_TOKEN = os.getenv("VK_TOKEN", "")
+LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
 
 MAX_ACCOUNTS_PER_USER = 50
 
+if LOCAL_SERVER_URL:
+    bot = Bot(
+        token=BOT_TOKEN,
+        session=AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_SERVER_URL))
+    )
+else:
+    
+    bot = Bot(token=BOT_TOKEN)
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
     raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в Variables!")
 
