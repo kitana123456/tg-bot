@@ -3746,6 +3746,197 @@ async def handle_video_download_links(message: types.Message):
 
 
 # =========================================================
+# МОДУЛЬ: ЗАГРУЗЧИК YOUTUBE С ВЫБОРОМ КАЧЕСТВА
+# =========================================================
+
+yt_pending_requests: Dict[str, str] = {}
+
+def extract_youtube_url(text: str) -> Optional[str]:
+    if not text:
+        return None
+    url_match = re.search(r'https?://(?:www\.)?(?:youtube\.com|youtu\.be)/[^\s<>"]+', text)
+    if url_match:
+        return url_match.group(0)
+    return None
+
+async def download_youtube_cobalt(url: str, output_path: str, quality: str) -> tuple[bool, str]:
+    """Скачивание через официальные API Cobalt с правильными заголовками"""
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Origin": "https://cobalt.tools",
+        "Referer": "https://cobalt.tools/",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    }
+    
+    is_audio = (quality == "audio")
+    v_quality = "max" if quality == "1080" else (quality if not is_audio else "max")
+
+    instances = [
+        "https://api.cobalt.tools",
+        "https://co.wuk.sh",
+        "https://cobalt-api.kwiatekm.tokyo"
+    ]
+
+    async with aiohttp.ClientSession() as session:
+        for base_url in instances:
+            try:
+                payload = {
+                    "url": url,
+                    "videoQuality": v_quality,
+                    "isAudioOnly": is_audio
+                }
+                async with session.post(f"{base_url}/", json=payload, headers=headers, timeout=10) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        direct_url = data.get("url")
+                        if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
+                            direct_url = data["picker"][0].get("url")
+                            
+                        if direct_url:
+                            async with session.get(direct_url, timeout=45) as v_resp:
+                                if v_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await v_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                        return True, "ok"
+            except Exception as e:
+                print(f"[Cobalt API Error on {base_url}]: {e}")
+                continue
+
+        # Резервный шлюз VKRDown для YouTube
+        try:
+            vkr_url = f"https://api.vkrdown.com/web/download.php?v=v2&url={urllib.parse.quote(url)}"
+            async with session.get(vkr_url, headers={"User-Agent": headers["User-Agent"]}, timeout=10) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    direct_url = None
+                    if isinstance(data.get("data"), dict):
+                        downloads = data["data"].get("downloads", [])
+                        if downloads:
+                            # Для аудио берем последний формат (обычно mp3/m4a), для видео - первый (mp4)
+                            target_item = downloads[-1] if is_audio else downloads[0]
+                            direct_url = target_item.get("url")
+                    
+                    if direct_url:
+                        async with session.get(direct_url, timeout=45) as v_resp:
+                            if v_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await v_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                    return True, "ok"
+        except Exception as e:
+            print(f"[VKRDown API Error]: {e}")
+
+    return False, "Не удалось получить доступ к YouTube (все API заблокированы)."
+
+@dp.message(F.text & ~F.state, lambda msg: extract_youtube_url(msg.text) is not None)
+async def handle_youtube_link(message: types.Message):
+    yt_url = extract_youtube_url(message.text)
+    if not yt_url:
+        return
+
+    try:
+        if 'check_access' in globals() and not await check_access(message):
+            return
+    except Exception:
+        pass
+
+    req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
+    yt_pending_requests[req_key] = yt_url
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="1080p (Full HD)", callback_data=f"yt_dl:{req_key}:1080"),
+            InlineKeyboardButton(text="720p (HD)", callback_data=f"yt_dl:{req_key}:720")
+        ],
+        [
+            InlineKeyboardButton(text="480p", callback_data=f"yt_dl:{req_key}:480"),
+            InlineKeyboardButton(text="360p", callback_data=f"yt_dl:{req_key}:360")
+        ],
+        [
+            InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")
+        ],
+        [
+            InlineKeyboardButton(text="Отмена", callback_data="menu:close")
+        ]
+    ])
+
+    await message.answer("Выберите качество видео для скачивания:", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("yt_dl:"))
+async def process_youtube_download_choice(callback: types.CallbackQuery):
+    _, req_key, quality = callback.data.split(":")
+    yt_url = yt_pending_requests.pop(req_key, None)
+
+    if not yt_url:
+        await callback.answer("Ссылка устарела. Отправьте ее заново.", show_alert=True)
+        try: await callback.message.delete()
+        except Exception: pass
+        return
+
+    # Заменяем кнопки на текст статуса, чтобы видеть, что процесс пошел
+    status_msg = await callback.message.edit_text("Загрузка с YouTube... Пожалуйста, подождите.")
+
+    action_type = "upload_document" if quality == "audio" else "upload_video"
+    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
+
+    timestamp = int(datetime.now().timestamp())
+    ext = "mp3" if quality == "audio" else "mp4"
+    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}.{ext}")
+
+    downloaded_file = None
+    final_file = None
+    is_audio = (quality == "audio")
+
+    try:
+        # Пробуем скачать через API шлюзы
+        ok, err_msg = await download_youtube_cobalt(yt_url, temp_file, quality)
+        
+        if ok and os.path.exists(temp_file):
+            downloaded_file = temp_file
+            
+            if is_audio:
+                audio_file = BufferedInputFile.from_file(downloaded_file)
+                await callback.message.answer_audio(audio=audio_file)
+                await status_msg.delete()
+            else:
+                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
+                video_file = BufferedInputFile.from_file(final_file)
+                try:
+                    await callback.message.answer_video(
+                        video=video_file,
+                        duration=meta.get('duration') or None,
+                        width=meta.get('width') or None,
+                        height=meta.get('height') or None,
+                        supports_streaming=True
+                    )
+                    await status_msg.delete()
+                except TelegramBadRequest:
+                    await callback.message.answer_document(document=video_file)
+                    await status_msg.delete()
+        else:
+            # Выводим реальную ошибку в чат, а не молчим!
+            await status_msg.edit_text(f"Ошибка загрузки: {err_msg}")
+            
+    except Exception as e:
+        await status_msg.edit_text(f"Системная ошибка: {str(e)}")
+    finally:
+        action_task.cancel()
+        for path in [downloaded_file, final_file, temp_file]:
+            if path and os.path.exists(path):
+                try: os.remove(path)
+                except Exception: pass
+
+
+# =========================================================
 # ЗАПУСК
 # =========================================================
 
