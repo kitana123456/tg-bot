@@ -3227,7 +3227,7 @@ SUPPORTED_VIDEO_DOMAINS = [
 ]
 
 yt_pending_requests: Dict[str, str] = {}
-vk_pending_requests: Dict[str, dict] = {}
+vk_pending_requests: Dict[str, str] = {} # Храним только URL для ВК
 
 
 def extract_supported_video_url(text: str) -> Optional[str]:
@@ -3513,141 +3513,70 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
     return False
 
 
-# --- VK: ИНФО О ВИДЕО (ПРОГРЕСС И КНОПКИ ДЛЯ >50 МБ) ---
-def get_vk_video_info(url: str) -> Optional[dict]:
-    clean_url = url.replace("vkvideo.ru", "vk.com")
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'skip_download': True,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-        }
-    }
-    proxy_str = get_ytdlp_proxy_str()
-    if proxy_str:
-        ydl_opts['proxy'] = proxy_str
-
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(clean_url, download=False)
-            if not info:
-                return None
-
-            formats = info.get('formats', [])
-            available_qualities = {}
-
-            for f in formats:
-                h = f.get('height')
-                direct_url = f.get('url', '')
-                if h and h in [1080, 720, 480, 360, 240] and "mp4" in direct_url:
-                    size = f.get('filesize') or f.get('filesize_approx') or 0
-                    size_mb = round(size / (1024 * 1024), 1) if size else 0
-                    
-                    if h not in available_qualities or (size_mb > 0 and available_qualities[h]['size_mb'] == 0):
-                        available_qualities[h] = {
-                            'url': direct_url,
-                            'size_mb': size_mb
-                        }
-
-            return {
-                'title': info.get('title', 'VK Video'),
-                'duration': info.get('duration', 0),
-                'qualities': available_qualities,
-                'clean_url': clean_url
-            }
-    except Exception as e:
-        print(f"[VK Info Error]: {e}")
-        return None
-
-async def download_vk_with_progress(direct_url: str, output_path: str, status_msg: types.Message) -> bool:
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-    }
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(direct_url, headers=headers, timeout=15) as resp:
-                if resp.status != 200:
-                    return False
-                
-                total_size = int(resp.headers.get('Content-Length', 0))
-                downloaded = 0
-                last_update_time = datetime.now().timestamp()
-                
-                with open(output_path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(1024 * 1024): 
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        
-                        now = datetime.now().timestamp()
-                        if total_size > 0 and (now - last_update_time) > 2.5:
-                            last_update_time = now
-                            percent = (downloaded / total_size) * 100
-                            down_mb = round(downloaded / (1024 * 1024), 1)
-                            total_mb = round(total_size / (1024 * 1024), 1)
-                            
-                            text = (
-                                f"Скачивание: <a href='tg://btn'>{percent:.1f}%</a>\n"
-                                f"Загружено: {down_mb} МБ из {total_mb} МБ"
-                            )
-                            try:
-                                await status_msg.edit_text(text, parse_mode="HTML")
-                            except Exception:
-                                pass 
-                                
-        return os.path.exists(output_path) and os.path.getsize(output_path) > 1000
-    except Exception as e:
-        print(f"[VK Progress Download Error]: {e}")
-        return False
-
-async def download_vk_video_instant(url: str, output_path: str) -> bool:
-    info = await asyncio.to_thread(get_vk_video_info, url)
-    if info and info.get('qualities'):
-        best_q = max(info['qualities'].keys())
-        direct_url = info['qualities'][best_q]['url']
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(direct_url, headers=headers, timeout=60) as resp:
-                    if resp.status == 200:
-                        with open(output_path, "wb") as f:
-                            f.write(await resp.read())
-                        return True
-        except: pass
-    return False
+# --- VK: ЖИВОЙ ПРОГРЕСС-БАР И КНОПКИ КАЧЕСТВА ---
 
 @dp.callback_query(F.data.startswith("vk_dl:"))
 async def process_vk_quality_download(callback: types.CallbackQuery):
     await callback.answer()
     parts = callback.data.split(":")
-    if len(parts) != 3:
-        return
+    if len(parts) != 3: return
     _, req_key, quality = parts
 
-    req_data = vk_pending_requests.pop(req_key, None)
-    if not req_data:
+    vk_url = vk_pending_requests.pop(req_key, None)
+    if not vk_url:
         await callback.message.edit_text("Ссылка устарела. Отправьте её заново.")
         return
 
-    direct_url = req_data['qualities'].get(int(quality), {}).get('url')
-    if not direct_url:
-        await callback.message.edit_text("Ошибка: Не найдена прямая ссылка на этот формат.")
-        return
-    
     status_msg = await callback.message.edit_text(f"Подключение к VK... [Качество: {quality}p]")
     action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video"))
 
     timestamp = int(datetime.now().timestamp())
     output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
 
+    last_update_time = 0
+    loop = asyncio.get_event_loop()
+
+    def progress_hook(d):
+        nonlocal last_update_time
+        if d['status'] == 'downloading':
+            now = datetime.now().timestamp()
+            # Обновляем сообщение раз в 2 секунды
+            if now - last_update_time > 2.0:
+                last_update_time = now
+                percent = d.get('_percent_str', '0%').strip()
+                speed = d.get('_speed_str', '0B/s').strip()
+                
+                # Синие цифры: в Telegram тег <a> дает системный синий цвет
+                text = f"Скачивание VK: <a href='tg://btn'>{percent}</a>\nСкорость: {speed}"
+                try:
+                    asyncio.run_coroutine_threadsafe(status_msg.edit_text(text, parse_mode="HTML"), loop)
+                except Exception:
+                    pass
+
+    def run_vk_dl():
+        ydl_opts = {
+            'outtmpl': output_path,
+            'format': f'bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/best[height<={quality}]/best',
+            'noplaylist': True,
+            'quiet': True,
+            'no_warnings': True,
+            'nocheckcertificate': True,
+            'concurrent_fragment_downloads': 8,
+            'progress_hooks': [progress_hook],
+        }
+        proxy_str = get_ytdlp_proxy_str()
+        if proxy_str: ydl_opts['proxy'] = proxy_str
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([vk_url])
+        return output_path
+
     try:
-        ok = await download_vk_with_progress(direct_url, output_path, status_msg)
+        await asyncio.to_thread(run_vk_dl)
         
-        if ok and os.path.exists(output_path):
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
-            await status_msg.edit_text(f"Скачивание завершено. Отправляю в Telegram...")
+            await status_msg.edit_text(f"Скачивание завершено ({int(file_size_mb)} МБ). Отправляю в Telegram...")
 
             if file_size_mb > 48:
                 client, should_disc = await get_parser_client(callback.from_user.id)
@@ -3678,7 +3607,7 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
             except Exception: pass
 
 
-# --- YOUTUBE: ЗАГРУЗКА ЧЕРЕЗ YT-DLP + КУКИ (С ВЫБОРОМ КАЧЕСТВА) ---
+# --- YOUTUBE ---
 def download_youtube_with_quality(url: str, output_template: str, quality: str) -> tuple[Optional[str], bool]:
     is_audio = (quality == "audio")
     
@@ -3726,7 +3655,7 @@ def download_youtube_with_quality(url: str, output_template: str, quality: str) 
             return None, is_audio
 
 
-# --- УНИВЕРСАЛЬНЫЙ YT-DLP ЗАГРУЗЧИК (PINTEREST, BILIBILI) ---
+# --- УНИВЕРСАЛЬНЫЙ YT-DLP ЗАГРУЗЧИК ---
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
     is_bilibili = any(x in url.lower() for x in ["bilibili.com", "b23.tv"])
     clean_url = url.split("?")[0] if is_bilibili else url
@@ -3849,32 +3778,44 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-    # 1. ОБРАБОТКА VK (ПРОВЕРКА ВЕСА И КНОПКИ ДЛЯ >48 МБ)
+    # 1. ОБРАБОТКА VK (ПРОВЕРКА ВЕСА И КНОПКИ)
     if is_vk:
         status_check = await message.answer("Проверяю видео VK...")
-        vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
-
-        if not vk_info or not vk_info.get('qualities'):
+        
+        def get_vk_info():
+            ydl_opts = {'quiet': True, 'nocheckcertificate': True}
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                return ydl.extract_info(video_url, download=False)
+        
+        try:
+            vk_info = await asyncio.to_thread(get_vk_info)
+        except Exception as e:
             await status_check.edit_text("Не удалось получить данные о видео VK. Возможно, оно приватное.")
             return
 
-        qualities = vk_info['qualities']
-        is_heavy = any(q_data['size_mb'] > 48 for q_data in qualities.values()) or vk_info['duration'] > 600
+        if not vk_info:
+            await status_check.edit_text("Не удалось получить данные о видео VK. Возможно, оно приватное.")
+            return
 
-        if is_heavy:
+        duration = vk_info.get('duration', 0)
+        title = vk_info.get('title', 'VK Video')
+
+        # Если видео длиннее 10 минут, выдаем кнопки
+        if duration > 600:
             req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
-            vk_pending_requests[req_key] = vk_info
+            vk_pending_requests[req_key] = video_url
 
-            buttons = []
-            for h in sorted(qualities.keys(), reverse=True):
-                size_str = f"~{int(qualities[h]['size_mb'])} МБ" if qualities[h]['size_mb'] > 0 else "HD"
-                buttons.append([InlineKeyboardButton(text=f"{h}p ({size_str})", callback_data=f"vk_dl:{req_key}:{h}")])
-            buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
-            kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="1080p", callback_data=f"vk_dl:{req_key}:1080"),
+                 InlineKeyboardButton(text="720p", callback_data=f"vk_dl:{req_key}:720")],
+                [InlineKeyboardButton(text="480p", callback_data=f"vk_dl:{req_key}:480"),
+                 InlineKeyboardButton(text="360p", callback_data=f"vk_dl:{req_key}:360")],
+                [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
+            ])
 
-            dur_min = int(vk_info['duration'] // 60)
+            dur_min = int(duration // 60)
             await status_check.edit_text(
-                f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\n"
+                f"Видео VK: <b>{html.escape(title[:50])}</b>\n"
                 f"Длительность: <b>{dur_min} мин.</b>\n\n"
                 f"Выберите качество для скачивания:",
                 reply_markup=kb,
@@ -3902,29 +3843,42 @@ async def handle_video_download_links(message: types.Message):
     is_pinterest = any(x in url_lower for x in ["pin.it", "pinterest.com"])
 
     try:
+        # 1. Telegram Stories
         if is_tg_story: 
             downloaded_file, media_type = await download_telegram_story(message.from_user.id, video_url, temp_file)
+            
+        # 2. Reddit (фото и видео)
         elif is_reddit: 
             downloaded_file, media_type = await download_reddit_media(video_url, temp_file)
+            
+        # 3. Instagram
         elif is_instagram: 
             downloaded_file, media_type = await download_instagram_direct(video_url, temp_file)
+            
+        # 4. TikTok
         elif is_tiktok:
             if await download_tiktok_direct(video_url, temp_file): 
                 downloaded_file = temp_file
+                
+        # 5. VK (Короткие ролики скачиваем напрямую)
         elif is_vk:
-            if await download_vk_video_instant(video_url, temp_file):
-                downloaded_file = temp_file
-
+            if await asyncio.to_thread(lambda: yt_dlp.YoutubeDL({'outtmpl': temp_file, 'format': 'best', 'quiet': True}).download([video_url])):
+                if os.path.exists(temp_file):
+                    downloaded_file = temp_file
+                
+        # 6. Pinterest, Bilibili и остальное
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
             if downloaded_file and downloaded_file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')): 
                 media_type = "photo"
 
+        # Отправка контента
         if downloaded_file and os.path.exists(downloaded_file):
             if media_type == "photo":
                 photo_file = types.FSInputFile(downloaded_file)
                 await message.answer_photo(photo=photo_file)
             else:
+                # ДЛЯ ВК: не пережимаем, сразу шлем оригинал через FSInputFile без забивания памяти
                 if is_vk:
                     video_file = types.FSInputFile(downloaded_file)
                     try:
@@ -3932,6 +3886,7 @@ async def handle_video_download_links(message: types.Message):
                     except TelegramBadRequest:
                         await message.answer_document(document=video_file)
                 else:
+                    # Для коротких видео сжимаем вес и фиксируем пропорции
                     final_file = await optimize_and_compress_video(downloaded_file)
                     video_file = types.FSInputFile(final_file)
                     try:
