@@ -3242,7 +3242,6 @@ def get_ytdlp_proxy_str() -> Optional[str]:
 
 
 async def keep_upload_action(chat_id: int):
-    """Каждые 4 секунды шлет индикатор загрузки, пока видео скачивается"""
     try:
         while True:
             await bot.send_chat_action(chat_id=chat_id, action="upload_video")
@@ -3257,10 +3256,6 @@ def extract_instagram_shortcode(url: str) -> Optional[str]:
 
 
 async def download_instagram_direct(url: str, output_path: str) -> bool:
-    """
-    Прямое скачивание Instagram через проверенные публичные Cobalt инстансы.
-    Использует V10/V7 протокол с обработкой 'redirect', 'tunnel', 'picker'.
-    """
     instances = [
         "https://api.cobalt.tools",
         "https://cobalt-api.kwiatekm.tokyo",
@@ -3299,7 +3294,6 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
             except Exception:
                 continue
                 
-        # Если Cobalt не ответил, пробуем быстрый DDInstagram HTML парсинг
         try:
             dd_url = url.split("?")[0].replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
             async with session.get(dd_url, headers={"User-Agent": headers["User-Agent"]}, timeout=5) as resp:
@@ -3326,15 +3320,10 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
 
 
 async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
-    """
-    Применяет faststart через ffmpeg, считывает реальные width и height
-    для предотвращения искажений пропорций в плеере Telegram.
-    """
     meta = {"width": None, "height": None, "duration": None}
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
     target_file = input_path
 
-    # Faststart для моментального запуска видео
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
@@ -3347,7 +3336,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     except Exception:
         pass
 
-    # Считывание параметров через ffprobe
     try:
         cmd = [
             "ffprobe", "-v", "error",
@@ -3398,7 +3386,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
 
 
 def download_video_sync_fallback(url: str, output_template: str) -> Optional[str]:
-    """Резервный yt-dlp с подменой официального App-ID Instagram"""
     ydl_opts = {
         'outtmpl': output_template,
         'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
@@ -3456,8 +3443,7 @@ async def handle_video_download_links(message: types.Message):
     except Exception:
         pass
 
-    # Отправляем временное сообщение-статус
-    status_msg = await message.answer("📥 Скачиваю...")
+    status_msg = await message.answer("Скачиваю...")
 
     action_task = asyncio.create_task(keep_upload_action(message.chat.id))
 
@@ -3469,22 +3455,20 @@ async def handle_video_download_links(message: types.Message):
     final_file = None
 
     try:
-        # 1. Прямая выгрузка по Instagram API (2-3 секунды)
         ok = await download_instagram_direct(video_url, temp_file)
         if ok and os.path.exists(temp_file):
             downloaded_file = temp_file
 
-        # 2. Резервный yt-dlp
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync_fallback, video_url, output_template)
 
-        # 3. Отправка пользователю
         if downloaded_file and os.path.exists(downloaded_file):
             final_file, meta = await get_video_meta_and_prepare(downloaded_file)
 
-            video_input = FSInputFile(final_file)
+            with open(final_file, "rb") as video_bytes:
+                video_input = BufferedInputFile(video_bytes.read(), filename="video.mp4")
+
             try:
-                # Отправляем видео
                 await message.answer_video(
                     video=video_input,
                     duration=meta.get("duration"),
@@ -3492,15 +3476,16 @@ async def handle_video_download_links(message: types.Message):
                     height=meta.get("height"),
                     supports_streaming=True
                 )
-                # Удаляем временное сообщение, чтобы чат остался чистым от лишнего текста!
                 await status_msg.delete()
-            except TelegramBadRequest:
-                await message.answer_document(document=video_input)
+            except Exception:
+                with open(final_file, "rb") as doc_bytes:
+                    doc_input = BufferedInputFile(doc_bytes.read(), filename="video.mp4")
+                await message.answer_document(document=doc_input)
                 await status_msg.delete()
         else:
-            await status_msg.edit_text("❌ Не удалось скачать видео. Ссылка приватная или недоступна.")
+            await status_msg.edit_text("Не удалось скачать видео. Ссылка приватная или недоступна.")
     except Exception as e:
-        await status_msg.edit_text(f"❌ Произошла ошибка при обработке или отправке.")
+        await status_msg.edit_text(f"Произошла ошибка при обработке: {e}")
     finally:
         action_task.cancel()
         
