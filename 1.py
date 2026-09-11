@@ -3219,13 +3219,9 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 def extract_supported_video_url(text: str) -> Optional[str]:
     if not text:
         return None
-    url_match = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/(?:reel|p|tv|reels)/([A-Za-z0-9_-]+)', text)
+    url_match = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/[^\s<>"]+', text)
     if url_match:
         return url_match.group(0)
-    
-    url_match_fallback = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/[^\s<>"]+', text)
-    if url_match_fallback:
-        return url_match_fallback.group(0)
     return None
 
 
@@ -3238,28 +3234,41 @@ async def keep_upload_action(chat_id: int):
         pass
 
 
+def decode_snapsave_token(data_str: str) -> Optional[str]:
+    """Декодер обфусцированных ссылок SnapSave / SaveIG"""
+    try:
+        match = re.search(r'data-src="([^"]+)"', data_str) or re.search(r'href="([^"]+)"[^>]*class="[^"]*button', data_str)
+        if match:
+            return match.group(1).replace("&amp;", "&")
+    except Exception:
+        pass
+    return None
+
+
 async def download_instagram_direct(url: str, output_path: str) -> bool:
-    """
-    Прямое гарантированное скачивание видео из Instagram через мобильные шлюзы.
-    """
     clean_url = url.split("?")[0]
+    
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "*/*"
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "X-Requested-With": "XMLHttpRequest"
     }
 
     async with aiohttp.ClientSession() as session:
-        # Способ 1: Шлюз SnapInsta API
+        # Способ 1: SaveIG / SnapSave API v2
         try:
-            snap_payload = {"url": clean_url, "action": "post"}
-            async with session.post("https://snapinsta.app/action.php", data=snap_payload, headers=headers, timeout=6) as resp:
+            payload = {"url": clean_url}
+            async with session.post("https://saveig.app/api/ajaxSearch", data=payload, headers=headers, timeout=7) as resp:
                 if resp.status == 200:
-                    html = await resp.text()
-                    match = re.search(r'href="([^"]+)"[^>]*class="[^"]*download-media', html) or \
-                            re.search(r'<a[^>]+href="([^"]+)"[^>]*download', html)
-                    if match:
-                        direct_url = match.group(1).replace("&amp;", "&")
-                        async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                    res = await resp.json()
+                    html_data = res.get("data", "")
+                    direct_url = decode_snapsave_token(html_data)
+                    if not direct_url:
+                        vid_match = re.search(r'href="([^"]+\.mp4[^"]*)"', html_data)
+                        if vid_match:
+                            direct_url = vid_match.group(1).replace("&amp;", "&")
+                    if direct_url:
+                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
                             if v_resp.status == 200:
                                 with open(output_path, "wb") as f:
                                     while True:
@@ -3271,17 +3280,37 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
         except Exception:
             pass
 
-        # Способ 2: FastDL Gateway
+        # Способ 2: SnapInsta Web API Gateway
+        try:
+            payload = {"url": clean_url, "action": "post"}
+            async with session.post("https://snapinsta.app/action.php", data=payload, headers=headers, timeout=7) as resp:
+                if resp.status == 200:
+                    html_data = await resp.text()
+                    vid_match = re.search(r'href="([^"]+\.mp4[^"]*)"', html_data) or re.search(r'href="([^"]+)"[^>]*class="[^"]*download-media', html_data)
+                    if vid_match:
+                        direct_url = vid_match.group(1).replace("&amp;", "&")
+                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
+                            if v_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await v_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                    return True
+        except Exception:
+            pass
+
+        # Способ 3: FastDL Pro Direct
         try:
             fast_payload = {"url": clean_url, "lang_code": "en"}
-            async with session.post("https://fastdl.app/c/", data=fast_payload, headers=headers, timeout=6) as resp:
+            async with session.post("https://fastdl.app/c/", data=fast_payload, headers=headers, timeout=7) as resp:
                 if resp.status == 200:
-                    html = await resp.text()
-                    match = re.search(r'href="([^"]+)"[^>]*class="[^"]*button--filled', html) or \
-                            re.search(r'href="([^"]+)"[^>]*download', html)
-                    if match:
-                        direct_url = match.group(1).replace("&amp;", "&")
-                        async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                    html_data = await resp.text()
+                    vid_match = re.search(r'href="([^"]+)"[^>]*class="[^"]*button--filled', html_data)
+                    if vid_match:
+                        direct_url = vid_match.group(1).replace("&amp;", "&")
+                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
                             if v_resp.status == 200:
                                 with open(output_path, "wb") as f:
                                     while True:
@@ -3292,34 +3321,6 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
                                     return True
         except Exception:
             pass
-
-        # Способ 3: Инстансы Cobalt API с точным парсингом редиректов
-        cobalt_nodes = [
-            "https://co.wuk.sh",
-            "https://api.cobalt.tools",
-            "https://cobalt-api.kwiatekm.tokyo"
-        ]
-        for base in cobalt_nodes:
-            try:
-                payload = {"url": clean_url, "videoQuality": "max"}
-                async with session.post(f"{base}/", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        direct_url = data.get("url")
-                        if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
-                            direct_url = data["picker"][0].get("url")
-                        if direct_url:
-                            async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
-                                if v_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        while True:
-                                            chunk = await v_resp.content.read(65536)
-                                            if not chunk: break
-                                            f.write(chunk)
-                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                        return True
-            except Exception:
-                continue
 
     return False
 
@@ -3329,7 +3330,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
     target_file = input_path
 
-    # Faststart для мгновенного запуска
+    # Faststart для моментального запуска в плеере
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
@@ -3342,7 +3343,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     except Exception:
         pass
 
-    # Получение реальных размеров без сплющивания
+    # Точные пропорции
     try:
         cmd = [
             "ffprobe", "-v", "error",
