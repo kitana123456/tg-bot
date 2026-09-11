@@ -3357,7 +3357,7 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
                                     if os.path.exists(target_file): return target_file, "photo" if target_file.endswith(".jpg") else "video"
             except Exception: pass
 
-        for base in ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]:
+        for base in ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"] :
             try:
                 async with session.post(f"{base}/", json={"url": clean_url, "videoQuality": "max"}, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
                     if resp.status == 200:
@@ -3496,6 +3496,7 @@ def get_vk_video_info(url: str) -> Optional[dict]:
         return None
 
 
+# --- ТУРБО-СКАЧИВАНИЕ VK В 16 ПОТОКОВ ---
 def download_vk_video_sync_worker(url: str, output_path: str, quality: str, progress_dict: dict) -> bool:
     def hook(d):
         if d['status'] == 'downloading':
@@ -3512,11 +3513,21 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'progress_hooks': [hook]
+        'concurrent_fragment_downloads': 16,
+        'http_chunk_size': 10485760,
+        'buffersize': 1048576,
+        'retries': 10,
+        'fragment_retries': 10,
+        'progress_hooks': [hook],
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+        }
     }
-    if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
+    if os.path.exists("cookies.txt"): 
+        ydl_opts['cookiefile'] = "cookies.txt"
     proxy_str = get_ytdlp_proxy_str()
-    if proxy_str: ydl_opts['proxy'] = proxy_str
+    if proxy_str: 
+        ydl_opts['proxy'] = proxy_str
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -3564,7 +3575,8 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
         return
 
     status_msg = await callback.message.edit_text("Выкачиваю с YouTube... Пожалуйста, подождите.")
-    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video"))
+    action_type = "upload_document" if quality == "audio" else "upload_video"
+    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
 
     timestamp = int(datetime.now().timestamp())
     ext = "mp3" if quality == "audio" else "mp4"
@@ -3613,7 +3625,6 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
     output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
     progress_dict = {'percent': 0.0, 'speed': ''}
 
-    # Фоновое обновление процентов в чате раз в 2 секунды
     async def progress_loop():
         last_val = -1
         while True:
@@ -3679,7 +3690,6 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-    # Включаем постоянный статус "отправляет видео"
     action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
 
     # 1. ОБРАБОТКА VK
