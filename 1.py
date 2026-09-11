@@ -3258,68 +3258,55 @@ def extract_instagram_shortcode(url: str) -> Optional[str]:
 
 async def download_instagram_direct(url: str, output_path: str) -> bool:
     """
-    Прямое скачивание Instagram через GraphQL API & зеркала без авторизации.
+    Прямое скачивание Instagram через проверенные публичные Cobalt инстансы.
+    Использует V10/V7 протокол с обработкой 'redirect', 'tunnel', 'picker'.
     """
-    shortcode = extract_instagram_shortcode(url)
+    instances = [
+        "https://api.cobalt.tools",
+        "https://cobalt-api.kwiatekm.tokyo",
+        "https://co.wuk.sh"
+    ]
     
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "*/*",
-        "X-IG-App-ID": "936619743392459",
-        "X-ASBD-ID": "198387",
-        "X-Requested-With": "XMLHttpRequest",
-        "Referer": "https://www.instagram.com/",
-        "Sec-Fetch-Site": "same-origin"
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     }
 
     async with aiohttp.ClientSession() as session:
-        # Способ 1: Прямой Instagram GraphQL API (самый быстрый и оригинальное качество)
-        if shortcode:
+        for api_base in instances:
             try:
-                graphql_url = "https://www.instagram.com/graphql/query"
-                params = {
-                    "doc_id": "8845758582119845",
-                    "variables": json.dumps({
-                        "shortcode": shortcode,
-                        "fetch_tagged_user_count": None,
-                        "hoisted_comment_id": None,
-                        "hoisted_reply_id": None
-                    })
-                }
-                async with session.post(graphql_url, data=params, headers=headers, timeout=5) as resp:
+                payload = {"url": url, "videoQuality": "max"}
+                async with session.post(f"{api_base}/", json=payload, headers=headers, timeout=6) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        media_data = data.get("data", {}).get("xdt_shortcode_media") or data.get("data", {}).get("shortcode_media")
-                        if media_data:
-                            video_url = media_data.get("video_url")
-                            if not video_url and "edge_sidecar_to_children" in media_data:
-                                edges = media_data["edge_sidecar_to_children"].get("edges", [])
-                                if edges:
-                                    video_url = edges[0].get("node", {}).get("video_url")
-                                    
-                            if video_url:
-                                async with session.get(video_url, headers=headers, timeout=25) as v_resp:
-                                    if v_resp.status == 200:
-                                        with open(output_path, "wb") as f:
-                                            while True:
-                                                chunk = await v_resp.content.read(65536)
-                                                if not chunk:
-                                                    break
-                                                f.write(chunk)
-                                        if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                            return True
+                        direct_url = data.get("url")
+                        
+                        if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
+                            direct_url = data["picker"][0].get("url")
+                            
+                        if direct_url:
+                            async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
+                                if v_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await v_resp.content.read(65536)
+                                            if not chunk:
+                                                break
+                                            f.write(chunk)
+                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                                        return True
             except Exception:
-                pass
-
-        # Способ 2: DDInstagram Gateway
+                continue
+                
+        # Если Cobalt не ответил, пробуем быстрый DDInstagram HTML парсинг
         try:
             dd_url = url.split("?")[0].replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
             async with session.get(dd_url, headers={"User-Agent": headers["User-Agent"]}, timeout=5) as resp:
                 if resp.status == 200:
                     html = await resp.text()
                     match = re.search(r'<meta property="og:video" content="([^"]+)"', html) or \
-                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html) or \
-                            re.search(r'src="([^"]+\.mp4[^"]*)"', html)
+                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html)
                     if match:
                         direct_url = match.group(1).replace("&amp;", "&")
                         async with session.get(direct_url, timeout=25) as v_resp:
@@ -3469,6 +3456,9 @@ async def handle_video_download_links(message: types.Message):
     except Exception:
         pass
 
+    # Отправляем временное сообщение-статус
+    status_msg = await message.answer("📥 Скачиваю...")
+
     action_task = asyncio.create_task(keep_upload_action(message.chat.id))
 
     timestamp = int(datetime.now().timestamp())
@@ -3494,6 +3484,7 @@ async def handle_video_download_links(message: types.Message):
 
             video_input = FSInputFile(final_file)
             try:
+                # Отправляем видео
                 await message.answer_video(
                     video=video_input,
                     duration=meta.get("duration"),
@@ -3501,10 +3492,15 @@ async def handle_video_download_links(message: types.Message):
                     height=meta.get("height"),
                     supports_streaming=True
                 )
+                # Удаляем временное сообщение, чтобы чат остался чистым от лишнего текста!
+                await status_msg.delete()
             except TelegramBadRequest:
                 await message.answer_document(document=video_input)
-    except Exception:
-        pass
+                await status_msg.delete()
+        else:
+            await status_msg.edit_text("❌ Не удалось скачать видео. Ссылка приватная или недоступна.")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ Произошла ошибка при обработке или отправке.")
     finally:
         action_task.cancel()
         
