@@ -2741,6 +2741,8 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         await status_msg.edit_text("<b>Номера телефонов не обнаружены в отправленных данных.</b>", parse_mode="HTML")
         return
 
+    await status_msg.edit_text(f"Начинаем поиск для <b>{len(unique_clean_phones)}</b> номеров...", parse_mode="HTML")
+
     sessions_to_use = []
     if SYSTEM_SESSION_ENV:
         sessions_to_use.append(SYSTEM_SESSION_ENV)
@@ -2749,16 +2751,11 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
     for acc in user_accs:
         sessions_to_use.append(acc[2])
 
-    if not sessions_to_use and user_id != ADMIN_ID:
-        admin_accs = get_user_accounts(ADMIN_ID)
-        for acc in admin_accs:
-            sessions_to_use.append(acc[2])
-
     sessions_to_use = list(dict.fromkeys(sessions_to_use))
 
     if not sessions_to_use:
         await status_msg.edit_text(
-            "<b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через «Добавить аккаунт» или настройте SYSTEM_SESSION.</b>",
+            "<b>Нет доступных аккаунтов. Добавьте хотя бы 1 аккаунт через «Добавить аккаунт».</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
             parse_mode="HTML"
         )
@@ -2771,6 +2768,13 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         if not unresolved_phones:
             break
 
+        await status_msg.edit_text(
+            f"<b>Проход аккаунта {s_idx + 1} из {len(sessions_to_use)}...</b>\n"
+            f"Осталось проверить номеров: <b>{len(unresolved_phones)}</b>\n"
+            f"Уже найдено юзернеймов: <b>{len(found_usernames)}</b>",
+            parse_mode="HTML"
+        )
+
         client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=1)
         try:
             await client.connect()
@@ -2780,14 +2784,17 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         except Exception:
             continue
 
-        try: await client(ResetSavedRequest())
-        except Exception: pass
+        try:
+            await client(ResetSavedRequest())
+        except Exception:
+            pass
 
         try:
             saved = await client(GetContactsRequest(hash=0))
             if hasattr(saved, 'users') and saved.users:
                 await client(DeleteContactsRequest(id=[u.id for u in saved.users]))
-        except Exception: pass
+        except Exception:
+            pass
 
         chunk_size = 50
         still_unresolved = []
@@ -2817,21 +2824,26 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                 imported_user_ids = {imp.client_id: imp.user_id for imp in imported_list}
                 imported_users_map = {u.id: u for u in users_list if u}
 
+                chunk_found = set()
                 found_user_objects = []
 
-                # Сопоставление через client_id — работает даже при скрытом в профиле номере телефона
                 for cid, uid in imported_user_ids.items():
                     if cid in client_id_to_phone:
                         ph = client_id_to_phone[cid]
+                        chunk_found.add(ph)
+
                         u_obj = imported_users_map.get(uid)
                         if u_obj:
                             found_user_objects.append((ph, u_obj))
 
                 for u in users_list:
-                    if not u: continue
+                    if not u:
+                        continue
                     u_phone = getattr(u, 'phone', '') or ''
                     u_phone_clean = normalize_phone_number(u_phone)
+
                     if u_phone_clean and u_phone_clean in chunk:
+                        chunk_found.add(u_phone_clean)
                         found_user_objects.append((u_phone_clean, u))
 
                 user_inputs = []
@@ -2841,9 +2853,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                         found_usernames[ph] = f"@{username.lstrip('@')}"
                     elif getattr(u_obj, 'access_hash', None):
                         user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
-                    else:
-                        full_name = f"{getattr(u_obj, 'first_name', '')} {getattr(u_obj, 'last_name', '')}".strip()
-                        found_usernames[ph] = f"ID:{u_obj.id} ({full_name})"
 
                 if user_inputs:
                     try:
@@ -2852,14 +2861,27 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
                             ph = user_inputs[idx_inp][0]
                             if getattr(full_u, 'username', None):
                                 found_usernames[ph] = f"@{full_u.username.lstrip('@')}"
-                            else:
-                                full_name = f"{getattr(full_u, 'first_name', '')} {getattr(full_u, 'last_name', '')}".strip()
-                                found_usernames[ph] = f"ID:{full_u.id} ({full_name})"
-                    except Exception: pass
+                    except Exception:
+                        pass
+
+                try:
+                    contacts_res = await client(GetContactsRequest(hash=0))
+                    if hasattr(contacts_res, 'users') and contacts_res.users:
+                        for c_user in contacts_res.users:
+                            c_phone = getattr(c_user, 'phone', '') or ''
+                            c_phone_clean = normalize_phone_number(c_phone)
+
+                            if c_phone_clean and c_phone_clean in chunk and c_phone_clean not in found_usernames:
+                                if getattr(c_user, 'username', None):
+                                    found_usernames[c_phone_clean] = f"@{c_user.username.lstrip('@')}"
+                except Exception:
+                    pass
 
                 if users_list:
-                    try: await client(DeleteContactsRequest(id=[u.id for u in users_list]))
-                    except Exception: pass
+                    try:
+                        await client(DeleteContactsRequest(id=[u.id for u in users_list]))
+                    except Exception:
+                        pass
 
                 for ph in chunk:
                     if ph not in found_usernames:
@@ -2876,16 +2898,21 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
             await asyncio.sleep(random.uniform(1.2, 2.0))
 
         unresolved_phones = still_unresolved
-        try: await client.disconnect()
-        except Exception: pass
+
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
 
     result_lines = []
     for line in lines:
         line_str = line.rstrip()
         line_clean = line_str.strip()
+
         if not line_clean:
             result_lines.append("")
             continue
+
         digits = normalize_phone_number(line_clean)
         if digits and digits in found_usernames:
             username = found_usernames[digits]
@@ -2894,10 +2921,16 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
             result_lines.append(line_str)
 
     output_text = "\n".join(result_lines)
-    doc = BufferedInputFile(output_text.encode("utf-8"), filename=f"phone_results_{user_id}.txt")
-    await status_msg.answer_document(doc)
-    try: await status_msg.delete()
-    except Exception: pass
+    doc = BufferedInputFile(
+        output_text.encode("utf-8"),
+        filename=f"phone_results_{user_id}.txt"
+    )
+
+    await status_msg.answer_document(doc, caption="Готово")
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 @dp.message(PhoneSearchSG.waiting_for_phones, F.text | F.document)
@@ -2908,8 +2941,8 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
     raw_text = ""
     if message.document:
-        if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
-            await message.answer("Отправьте текстовый файл формата .txt")
+        if not message.document.file_name.endswith(('.txt', '.csv')):
+            await message.answer("Отправьте файл формата .txt")
             return
         file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_in_{message.from_user.id}.txt")
         await bot.download(message.document, destination=file_path)
@@ -2921,7 +2954,7 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     elif message.text:
         raw_text = message.text
 
-    status_msg = await message.answer("Поиск...")
+    status_msg = await message.answer("Анализ данных...")
     await state.clear()
     await execute_phone_search_process(message.from_user.id, raw_text, status_msg)
 
