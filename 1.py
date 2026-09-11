@@ -3520,20 +3520,18 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
     return False
 
 
-# --- VK: МОМЕНТАЛЬНОЕ СКАЧИВАНИЕ ДЛЯ 2-3 ЧАСОВЫХ ВИДЕО ---
+# --- VK: ОПТИМИЗИРОВАННАЯ ЗАГРУЗКА БЕЗ СБОЕВ ДЛЯ ДЛИННЫХ ВИДЕО (2-3 ЧАСА) ---
 async def download_vk_video_instant(url: str, output_path: str) -> bool:
-    """
-    Скачивает видео любой длины из ВК на максимальной скорости.
-    Берет готовый поток MP4 без склейки и сжатия.
-    """
     ydl_opts = {
         'outtmpl': output_path,
-        'format': 'best[ext=mp4]/best',
+        'format': 'best[height<=720][ext=mp4]/bestvideo[height<=720]+bestaudio/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 8,
+        'socket_timeout': 30,
+        'retries': 10,
+        'fragment_retries': 10,
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
         }
@@ -3617,7 +3615,8 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
         ydl_opts['cookiefile'] = "cookies.txt"
 
     proxy_str = get_ytdlp_proxy_str()
-    if proxy_str: ydl_opts['proxy'] = proxy_str
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         try:
