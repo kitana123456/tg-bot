@@ -3558,10 +3558,9 @@ async def handle_video_download_links(message: types.Message):
 
 
 # =========================================================
-# МОДУЛЬ: ЗАГРУЗЧИК YOUTUBE С ВЫБОРОМ КАЧЕСТВА КНОПКАМИ
+# МОДУЛЬ: ЗАГРУЗЧИК YOUTUBE С ВЫБОРОМ КАЧЕСТВА
 # =========================================================
 
-# Временное хранилище ссылок для инлайн-кнопок
 yt_pending_requests: Dict[str, str] = {}
 
 
@@ -3574,46 +3573,50 @@ def extract_youtube_url(text: str) -> Optional[str]:
     return None
 
 
-def get_available_youtube_qualities(url: str) -> tuple[Optional[str], List[str]]:
-    """Быстро получает название видео и список реально доступных разрешений"""
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'skip_download': True,
-        'nocheckcertificate': True
+async def download_youtube_via_api(url: str, output_path: str, quality: str) -> bool:
+    """Прямое скачивание через быстрые инстансы без блокировок YouTube"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "*/*"
     }
-    proxy_str = get_ytdlp_proxy_str()
-    if proxy_str:
-        ydl_opts['proxy'] = proxy_str
+    
+    is_audio = (quality == "audio")
+    target_quality = "max" if quality == "1080" else (quality if not is_audio else "max")
 
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not info:
-                return None, []
-            
-            title = info.get('title', 'YouTube Video')
-            formats = info.get('formats', [])
-            
-            available_heights = set()
-            for f in formats:
-                h = f.get('height')
-                if h and f.get('vcodec') != 'none':
-                    available_heights.add(h)
-                    
-            target_list = [1080, 720, 480, 360]
-            valid_qualities = [str(q) for q in target_list if any(h >= q for h in available_heights)]
-            
-            if not valid_qualities:
-                valid_qualities = ["720", "360"]
-                
-            return title, valid_qualities
-    except Exception:
-        return "YouTube Video", ["1080", "720", "480", "360"]
+    async with aiohttp.ClientSession() as session:
+        instances = [
+            "https://co.wuk.sh",
+            "https://api.cobalt.tools",
+            "https://cobalt-api.kwiatekm.tokyo"
+        ]
+        for base in instances:
+            try:
+                payload = {
+                    "url": url,
+                    "videoQuality": target_quality,
+                    "isAudioOnly": is_audio
+                }
+                async with session.post(f"{base}/", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=6) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        direct_url = data.get("url")
+                        if direct_url:
+                            async with session.get(direct_url, headers=headers, timeout=30) as v_resp:
+                                if v_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await v_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                                        return True
+            except Exception:
+                continue
+    return False
 
 
-def download_youtube_with_quality(url: str, output_template: str, quality: str) -> tuple[Optional[str], bool]:
-    """Скачивает видео в выбранном качестве или как MP3-аудио"""
+def download_youtube_ytdlp_fallback(url: str, output_template: str, quality: str) -> tuple[Optional[str], bool]:
+    """Резервный загрузчик yt-dlp с подменой клиента под Android (обход Sign in)"""
     is_audio = (quality == "audio")
     
     if is_audio:
@@ -3628,6 +3631,7 @@ def download_youtube_with_quality(url: str, output_template: str, quality: str) 
             'quiet': True,
             'no_warnings': True,
             'nocheckcertificate': True,
+            'extractor_args': {'youtube': {'player_client': ['android', 'web']}}
         }
     else:
         q_int = int(quality)
@@ -3643,6 +3647,7 @@ def download_youtube_with_quality(url: str, output_template: str, quality: str) 
             'concurrent_fragment_downloads': 16,
             'buffersize': 1024 * 512,
             'http_chunk_size': 20971520,
+            'extractor_args': {'youtube': {'player_client': ['android', 'web']}},
             'postprocessor_args': {
                 'merger': ['-c', 'copy', '-movflags', '+faststart'],
                 'video-remuxer': ['-c', 'copy', '-movflags', '+faststart'],
@@ -3698,35 +3703,28 @@ async def handle_youtube_link(message: types.Message):
     except Exception:
         pass
 
-    # Генерируем уникальный ключ для инлайн-кнопок
+    # Мгновенная генерация кнопок качества без ожидания
     req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
     yt_pending_requests[req_key] = yt_url
 
-    # Быстро считываем доступные разрешения
-    title, qualities = await asyncio.to_thread(get_available_youtube_qualities, yt_url)
-    clean_title = (title[:55] + "...") if title and len(title) > 55 else (title or "YouTube Video")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="1080p (Full HD)", callback_data=f"yt_dl:{req_key}:1080"),
+            InlineKeyboardButton(text="720p (HD)", callback_data=f"yt_dl:{req_key}:720")
+        ],
+        [
+            InlineKeyboardButton(text="480p", callback_data=f"yt_dl:{req_key}:480"),
+            InlineKeyboardButton(text="360p", callback_data=f"yt_dl:{req_key}:360")
+        ],
+        [
+            InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")
+        ],
+        [
+            InlineKeyboardButton(text="Отмена", callback_data="menu:close")
+        ]
+    ])
 
-    kb_buttons = []
-    # Кнопки качества видео в ряд
-    row = []
-    labels = {"1080": "1080p Full HD", "720": "720p HD", "480": "480p", "360": "360p"}
-    for q in qualities:
-        row.append(InlineKeyboardButton(text=labels.get(q, f"{q}p"), callback_data=f"yt_dl:{req_key}:{q}"))
-        if len(row) == 2:
-            kb_buttons.append(row)
-            row = []
-    if row:
-        kb_buttons.append(row)
-
-    # Кнопка скачивания только аудио (MP3) и кнопка закрытия
-    kb_buttons.append([InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")])
-    kb_buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
-
-    await message.answer(
-        f"<b>{html.escape(clean_title)}</b>\n\nВыберите качество для загрузки:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_buttons),
-        parse_mode="HTML"
-    )
+    await message.answer("Выберите качество видео для скачивания:", reply_markup=kb)
 
 
 @dp.callback_query(F.data.startswith("yt_dl:"))
@@ -3740,32 +3738,39 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
         except Exception: pass
         return
 
-    # Удаляем меню выбора, чтобы чат остался чистым
+    # Удаляем меню выбора
     try:
         await callback.message.delete()
     except Exception:
         pass
 
-    # Запускаем нативный индикатор Telegram "отправляет видео / аудио"
     action_type = "upload_document" if quality == "audio" else "upload_video"
     await bot.send_chat_action(chat_id=callback.message.chat.id, action=action_type)
 
     timestamp = int(datetime.now().timestamp())
+    ext = "mp3" if quality == "audio" else "mp4"
+    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}.{ext}")
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
     downloaded_file = None
     final_file = None
+    is_audio = (quality == "audio")
 
     try:
-        downloaded_file, is_audio = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
+        # 1. Быстрый шлюз
+        ok = await download_youtube_via_api(yt_url, temp_file, quality)
+        if ok and os.path.exists(temp_file):
+            downloaded_file = temp_file
+
+        # 2. Резервный yt-dlp
+        if not downloaded_file:
+            downloaded_file, is_audio = await asyncio.to_thread(download_youtube_ytdlp_fallback, yt_url, output_template, quality)
 
         if downloaded_file and os.path.exists(downloaded_file):
             if is_audio:
-                # Отправка как MP3 аудио
                 audio_file = BufferedInputFile.from_file(downloaded_file)
                 await callback.message.answer_audio(audio=audio_file)
             else:
-                # Отправка как оптимизированное видео со стримингом и точными пропорциями
                 final_file, meta = await get_video_meta_and_prepare(downloaded_file)
                 video_file = BufferedInputFile.from_file(final_file)
                 try:
@@ -3781,11 +3786,10 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
     except Exception:
         pass
     finally:
-        for path in [downloaded_file, final_file]:
+        for path in [downloaded_file, final_file, temp_file]:
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
-
 
 # =========================================================
 # ЗАПУСК
