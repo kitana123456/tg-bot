@@ -3205,12 +3205,10 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК (INSTA, TIKTOK, VK, YT, REDDIT, TG)
+# УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО И ФОТО БЕЗ ВОДЯНЫХ ЗНАКОВ
 # =========================================================
 
-# --- [ВСТАВЬ СЮДА ВСЕ ИМПОРТЫ И ИНИЦИАЛИЗАЦИЮ ИЗ ТВОЕГО ФАЙЛА] ---
-
-# Автоматически создаем файл с куками для YouTube и Reddit из переменной Railway
+# Автоматически создаем файл с куками для YouTube и Reddit
 YOUTUBE_COOKIES_ENV = os.getenv("YOUTUBE_COOKIES", "")
 if YOUTUBE_COOKIES_ENV:
     try:
@@ -3219,100 +3217,585 @@ if YOUTUBE_COOKIES_ENV:
     except Exception as e:
         print(f"Ошибка записи cookies.txt: {e}")
 
-# --- ФУНКЦИИ ЗАГРУЗКИ ---
+try:
+    from telethon.tl.functions.stories import GetStoriesByIDRequest
+except ImportError:
+    GetStoriesByIDRequest = None
 
+SUPPORTED_VIDEO_DOMAINS = [
+    "tiktok.com", "douyin.com", "reddit.com", "redd.it",
+    "bilibili.com", "b23.tv", "youtube.com", "youtu.be",
+    "instagram.com", "instagr.am", "pin.it", "pinterest.com", 
+    "x.com", "twitter.com", "facebook.com", "fb.watch", 
+    "threads.net", "kuaishou.com", "vimeo.com",
+    "vk.com", "vk.ru", "vk.me", "vkvideo.ru", "t.me"
+]
+
+yt_pending_requests: Dict[str, str] = {}
+
+
+def extract_supported_video_url(text: str) -> Optional[str]:
+    if not text:
+        return None
+    url_match = re.search(r'https?://[^\s<>"]+', text)
+    if not url_match:
+        return None
+    found_url = url_match.group(0)
+    found_url_lower = found_url.lower()
+
+    if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
+        return found_url
+    return None
+
+
+def get_ytdlp_proxy_str() -> Optional[str]:
+    try:
+        p = get_random_proxy()
+        if not p:
+            return None
+        proto, ip, port, _, user, password = p
+        auth = f"{user}:{password}@" if user and password else ""
+        return f"{proto}://{auth}{ip}:{port}"
+    except Exception:
+        return None
+
+
+async def keep_upload_action(chat_id: int, action: str = "upload_video"):
+    try:
+        while True:
+            await bot.send_chat_action(chat_id=chat_id, action=action)
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        pass
+
+
+# --- СВЕРХБЫСТРОЕ СЖАТИЕ ВЕСА И ФИКС ПРОПОРЦИЙ ---
 async def optimize_and_compress_video(input_path: str) -> str:
-    # Сжимаем только если файл меньше 200МБ, чтобы не вешать сервер
+    # Защита: файлы больше 200МБ не жмем, чтобы бот не зависал на часовых видео
     if os.path.getsize(input_path) > 200 * 1024 * 1024:
         return input_path
+        
     compressed_path = input_path.replace(".mp4", "_opt.mp4")
-    cmd = ["ffmpeg", "-y", "-i", input_path, "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1:1", "-c:v", "libx264", "-crf", "24", "-preset", "ultrafast", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", compressed_path]
+    cmd = [
+        "ffmpeg", "-y", "-i", input_path,
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1:1",
+        "-c:v", "libx264",
+        "-crf", "24",
+        "-preset", "ultrafast",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-movflags", "+faststart",
+        compressed_path
+    ]
     try:
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        await asyncio.wait_for(proc.communicate(), timeout=60.0)
-        if os.path.exists(compressed_path) and os.path.getsize(compressed_path) < os.path.getsize(input_path):
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=35.0)
+        if os.path.exists(compressed_path) and os.path.getsize(compressed_path) > 1000:
             return compressed_path
-    except: pass
+    except Exception as e:
+        print(f"[FFmpeg Warning]: {e}")
     return input_path
 
-async def download_vk_video_direct(url: str, output_path: str) -> bool:
-    headers = {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 VKClient/8.58'}
-    ydl_opts = {'outtmpl': output_path, 'format': 'best[ext=mp4]/best', 'quiet': True, 'http_headers': headers}
-    if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
+
+async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
+    meta = {"width": None, "height": None, "duration": None}
+    faststart_path = input_path.replace(".mp4", "_fast.mp4")
+    target_file = input_path
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
+            target_file = faststart_path
+    except Exception:
+        pass
+
+    try:
+        cmd = [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,duration,display_aspect_ratio:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "-of", "json", target_file
+        ]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        if stdout:
+            info = json.loads(stdout.decode("utf-8"))
+            streams = info.get("streams", [])
+            fmt = info.get("format", {})
+            if streams:
+                v = streams[0]
+                w = int(v.get("width") or 0)
+                h = int(v.get("height") or 0)
+
+                rot = 0
+                tags = v.get("tags", {})
+                if "rotate" in tags:
+                    try: rot = int(tags["rotate"])
+                    except Exception: pass
+                for side in v.get("side_data_list", []):
+                    if "rotation" in side:
+                        try: rot = int(side["rotation"])
+                        except Exception: pass
+
+                if abs(rot) in [90, 270]:
+                    w, h = h, w
+
+                if w > 0 and h > 0:
+                    meta["width"] = w
+                    meta["height"] = h
+
+                dur = v.get("duration") or fmt.get("duration")
+                if dur:
+                    meta["duration"] = int(float(dur))
+    except Exception:
+        pass
+    return target_file, meta
+
+
+# --- СКАЧИВАНИЕ TELEGRAM STORIES ---
+async def download_telegram_story(user_id: int, url: str, output_path: str) -> tuple[Optional[str], str]:
+    match = re.search(r't\.me/([a-zA-Z0-9_]+)/s/(\d+)', url) or re.search(r't\.me/c/(\d+)/s/(\d+)', url)
+    if not match:
+        return None, ""
+    target_peer = match.group(1)
+    story_id = int(match.group(2))
+    client, should_disconnect = await get_parser_client(user_id)
+    if not client:
+        return None, ""
+    try:
+        peer_entity = int(target_peer) if target_peer.isdigit() else await client.get_input_entity(target_peer)
+        if GetStoriesByIDRequest:
+            res = await client(GetStoriesByIDRequest(peer=peer_entity, id=[story_id]))
+            stories = getattr(res, 'stories', [])
+            if stories:
+                media = getattr(stories[0], 'media', None)
+                if media:
+                    downloaded = await client.download_media(media, file=output_path)
+                    if downloaded and os.path.exists(downloaded):
+                        media_type = "photo" if downloaded.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')) else "video"
+                        return downloaded, media_type
+    except Exception as e:
+        print(f"[Telegram Story Error]: {e}")
+    finally:
+        if should_disconnect:
+            try: await client.disconnect()
+            except Exception: pass
+    return None, ""
+
+
+# --- REDDIT ---
+async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[str], str]:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "*/*"}
+    def resolve_reddit_url(short_url: str) -> str:
+        try:
+            req = urllib.request.Request(short_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=8) as response:
+                return response.geturl()
+        except Exception:
+            return short_url
+
+    real_url = await asyncio.to_thread(resolve_reddit_url, url)
+    clean_real_url = real_url.split("?")[0].rstrip("/")
+
+    # RedLib JSON
+    redlib_instances = ["https://redlib.tux.pizza", "https://redlib.catsarch.com"]
+    async with aiohttp.ClientSession(headers=headers) as session:
+        for r_base in redlib_instances:
+            try:
+                sub_path = clean_real_url.replace("https://www.reddit.com", "").replace("https://reddit.com", "")
+                api_url = f"{r_base}{sub_path}.json"
+                async with session.get(api_url, timeout=7) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        post_data = data[0]["data"]["children"][0]["data"]
+                        if post_data.get("is_video") and "secure_media" in post_data and post_data["secure_media"]:
+                            hls_url = post_data["secure_media"]["reddit_video"].get("fallback_url") or post_data["secure_media"]["reddit_video"].get("hls_url")
+                            if hls_url:
+                                base_url = hls_url.split("?")[0].rsplit("/", 1)[0]
+                                temp_v = output_path.replace(".mp4", "_v.mp4")
+                                temp_a = output_path.replace(".mp4", "_a.mp4")
+                                async with session.get(f"{base_url}/DASH_720.mp4", timeout=15) as vr, session.get(f"{base_url}/DASH_AUDIO_128.mp4", timeout=15) as ar:
+                                    if vr.status == 200:
+                                        with open(temp_v, "wb") as f: f.write(await vr.read())
+                                    if ar.status == 200:
+                                        with open(temp_a, "wb") as f: f.write(await ar.read())
+                                if os.path.exists(temp_v) and os.path.exists(temp_a):
+                                    cmd = ["ffmpeg", "-y", "-i", temp_v, "-i", temp_a, "-c", "copy", output_path]
+                                    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                                    await proc.communicate()
+                                    for p in [temp_v, temp_a]:
+                                        if os.path.exists(p): os.remove(p)
+                                    if os.path.exists(output_path):
+                                        return output_path, "video"
+                        img_url = post_data.get("url", "")
+                        if "i.redd.it" in img_url or any(img_url.lower().endswith(ext) for ext in [".jpg", ".png", ".webp", ".jpeg"]):
+                            photo_path = output_path.replace(".mp4", ".jpg")
+                            async with session.get(img_url, timeout=15) as ir:
+                                if ir.status == 200:
+                                    with open(photo_path, "wb") as f: f.write(await ir.read())
+                                    if os.path.exists(photo_path): return photo_path, "photo"
+            except Exception:
+                continue
+
+    # Резервный yt-dlp для Reddit (куки подхватываются автоматически)
+    try:
+        ydl_opts = {'outtmpl': output_path, 'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', 'quiet': True, 'no_warnings': True}
+        if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
+        proxy_str = get_ytdlp_proxy_str()
+        if proxy_str: ydl_opts['proxy'] = proxy_str
+        await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).download([clean_real_url]))
+        if os.path.exists(output_path): return output_path, "video"
+    except Exception:
+        pass
+    return None, ""
+
+
+# --- INSTAGRAM ---
+async def download_instagram_direct(url: str, output_path: str) -> tuple[Optional[str], str]:
+    headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)", "Accept": "*/*"}
+    clean_url = url.split("?")[0].rstrip("/")
+    story_match = re.search(r'/stories/([^/]+)/(\d+)', url)
+
+    async with aiohttp.ClientSession() as session:
+        if story_match:
+            try:
+                api_url = f"https://api.storiesig.info/api/story?username={story_match.group(1)}&media_id={story_match.group(2)}"
+                async with session.get(api_url, headers=headers, timeout=8) as resp:
+                    if resp.status == 200:
+                        s_data = await resp.json()
+                        direct_url = s_data.get("video_url") or s_data.get("image_url") or s_data.get("url")
+                        if direct_url:
+                            target_file = output_path if not any(direct_url.lower().endswith(ext) for ext in [".jpg", ".png", ".webp"]) else output_path.replace(".mp4", ".jpg")
+                            async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                                if v_resp.status == 200:
+                                    with open(target_file, "wb") as f: f.write(await v_resp.read())
+                                    if os.path.exists(target_file):
+                                        return target_file, "photo" if target_file.endswith(".jpg") else "video"
+            except Exception: pass
+
+        cobalt_nodes = ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]
+        for base in cobalt_nodes:
+            try:
+                async with session.post(f"{base}/", json={"url": clean_url, "videoQuality": "max"}, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        direct_url = data.get("url")
+                        if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
+                            direct_url = data["picker"][0].get("url")
+                        if direct_url:
+                            target_file = output_path if not any(direct_url.lower().endswith(ext) for ext in [".jpg", ".png", ".webp"]) else output_path.replace(".mp4", ".jpg")
+                            async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                                if v_resp.status == 200:
+                                    with open(target_file, "wb") as f: f.write(await v_resp.read())
+                                    if os.path.exists(target_file):
+                                        return target_file, "photo" if target_file.endswith(".jpg") else "video"
+            except Exception: continue
+
+    return None, ""
+
+
+# --- TIKTOK ---
+async def download_tiktok_direct(url: str, output_path: str) -> bool:
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json, text/javascript, */*; q=0.01"}
+    async with aiohttp.ClientSession() as session:
+        try:
+            async with session.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1}, headers=headers, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    video_url = data.get("data", {}).get("play") or data.get("data", {}).get("wmplay")
+                    if video_url:
+                        async with session.get(video_url, headers=headers, timeout=25) as vid_resp:
+                            if vid_resp.status == 200:
+                                with open(output_path, "wb") as f: f.write(await vid_resp.read())
+                                return True
+        except Exception: pass
+    return False
+
+
+# --- VK: МОМЕНТАЛЬНОЕ СКАЧИВАНИЕ ДЛЯ 2-3 ЧАСОВЫХ ВИДЕО ---
+async def download_vk_video_instant(url: str, output_path: str) -> bool:
+    """
+    Скачивает видео любой длины из ВК на максимальной скорости.
+    Берет готовый поток MP4 без склейки и сжатия.
+    """
+    ydl_opts = {
+        'outtmpl': output_path,
+        'format': 'best[ext=mp4]/best',
+        'noplaylist': True,
+        'quiet': True,
+        'no_warnings': True,
+        'nocheckcertificate': True,
+        'concurrent_fragment_downloads': 8,
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+        }
+    }
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
+
     try:
         await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).download([url]))
-        return os.path.exists(output_path)
-    except: return False
+        return os.path.exists(output_path) and os.path.getsize(output_path) > 1000
+    except Exception as e:
+        print(f"[VK Download Error]: {e}")
+        return False
 
-# --- ОБРАБОТЧИКИ ХЭНДЛЕРОВ ---
 
-# YouTube хэндлер с выбором качества
-@dp.message(F.text & ~F.state, lambda msg: extract_youtube_url(msg.text) is not None)
+# --- YOUTUBE: ЗАГРУЗКА ЧЕРЕЗ YT-DLP + КУКИ (С ВЫБОРОМ КАЧЕСТВА) ---
+def download_youtube_with_quality(url: str, output_template: str, quality: str) -> tuple[Optional[str], bool]:
+    is_audio = (quality == "audio")
+    
+    if is_audio:
+        ydl_opts = {
+            'outtmpl': output_template.replace(".%(ext)s", ".mp3"),
+            'format': 'bestaudio/best',
+            'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'}],
+            'quiet': True, 'no_warnings': True, 'nocheckcertificate': True
+        }
+    else:
+        q_int = int(quality)
+        ydl_opts = {
+            'outtmpl': output_template,
+            'format': f'bestvideo[height<={q_int}][ext=mp4]+bestaudio[ext=m4a]/best[height<={q_int}][ext=mp4]/best',
+            'noplaylist': True,
+            'max_filesize': 2000 * 1024 * 1024,
+            'quiet': True, 'no_warnings': True, 'nocheckcertificate': True,
+            'postprocessor_args': {'merger': ['-c', 'copy', '-movflags', '+faststart']},
+        }
+
+    if os.path.exists("cookies.txt"):
+        ydl_opts['cookiefile'] = "cookies.txt"
+
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            info = ydl.extract_info(url, download=True)
+            if not info: return None, is_audio
+
+            if is_audio:
+                base = ydl.prepare_filename(info).rsplit(".", 1)[0] + ".mp3"
+                if os.path.exists(base): return base, True
+
+            filename = ydl.prepare_filename(info)
+            base, _ = os.path.splitext(filename)
+            for ext in ['.mp4', '.mkv', '.webm', '.mp3']:
+                if os.path.exists(base + ext): return base + ext, is_audio
+            return None, is_audio
+        except Exception as e:
+            print(f"[YouTube yt-dlp Error]: {e}")
+            return None, is_audio
+
+
+# --- УНИВЕРСАЛЬНЫЙ YT-DLP ЗАГРУЗЧИК (PINTEREST, BILIBILI) ---
+def download_video_sync(url: str, output_template: str) -> Optional[str]:
+    is_bilibili = any(x in url.lower() for x in ["bilibili.com", "b23.tv"])
+    clean_url = url.split("?")[0] if is_bilibili else url
+
+    ydl_opts = {
+        'outtmpl': output_template,
+        'format': 'bestvideo+bestaudio/best' if is_bilibili else 'best[ext=mp4]/bestvideo+bestaudio/best',
+        'noplaylist': True,
+        'max_filesize': 2000 * 1024 * 1024,
+        'quiet': True, 'no_warnings': True, 'nocheckcertificate': True,
+        'http_headers': {'Referer': 'https://www.bilibili.com/'} if is_bilibili else {},
+        'postprocessor_args': {'merger': ['-c', 'copy', '-movflags', '+faststart']},
+    }
+
+    if os.path.exists("cookies.txt"):
+        ydl_opts['cookiefile'] = "cookies.txt"
+
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str: ydl_opts['proxy'] = proxy_str
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            info = ydl.extract_info(clean_url, download=True)
+            filename = ydl.prepare_filename(info)
+            base, _ = os.path.splitext(filename)
+            for ext in ['.mp4', '.mkv', '.webm', '.jpg', '.png']:
+                if os.path.exists(base + ext): return base + ext
+        except Exception:
+            return None
+
+
+# --- ХЭНДЛЕР ДЛЯ YOUTUBE (С КНОПКАМИ КАЧЕСТВА) ---
+@dp.message(F.text & ~F.state, lambda msg: any(x in msg.text.lower() for x in ["youtube.com", "youtu.be"]))
 async def handle_youtube_link(message: types.Message):
-    yt_url = extract_youtube_url(message.text)
-    req_key = f"yt_{message.from_user.id}_{datetime.now().timestamp()}"
+    yt_url = extract_supported_video_url(message.text)
+    if not yt_url: return
+
+    try:
+        if 'check_access' in globals() and not await check_access(message): return
+    except Exception: pass
+
+    req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
     yt_pending_requests[req_key] = yt_url
+
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="1080p", callback_data=f"ytdl:{req_key}:1080"), InlineKeyboardButton(text="720p", callback_data=f"ytdl:{req_key}:720")],
-        [InlineKeyboardButton(text="360p", callback_data=f"ytdl:{req_key}:360"), InlineKeyboardButton(text="MP3", callback_data=f"ytdl:{req_key}:audio")],
+        [InlineKeyboardButton(text="1080p (Full HD)", callback_data=f"yt_dl:{req_key}:1080"),
+         InlineKeyboardButton(text="720p (HD)", callback_data=f"yt_dl:{req_key}:720")],
+        [InlineKeyboardButton(text="480p", callback_data=f"yt_dl:{req_key}:480"),
+         InlineKeyboardButton(text="360p", callback_data=f"yt_dl:{req_key}:360")],
+        [InlineKeyboardButton(text="Скачать MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")],
         [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
     ])
-    await message.answer("Выберите качество:", reply_markup=kb)
+    await message.answer("Выберите качество видео для скачивания:", reply_markup=kb)
 
-@dp.callback_query(F.data.startswith("ytdl:"))
-async def process_youtube_download(callback: types.CallbackQuery):
+
+@dp.callback_query(F.data.startswith("yt_dl:"))
+async def process_youtube_download_choice(callback: types.CallbackQuery):
     await callback.answer()
     parts = callback.data.split(":")
+    if len(parts) != 3: return
     _, req_key, quality = parts
     yt_url = yt_pending_requests.pop(req_key, None)
-    if not yt_url: return
-    await callback.message.delete()
-    status_msg = await callback.message.answer("Скачиваю...")
-    action = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video" if quality != "audio" else "upload_document"))
-    
-    path = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}.mp4")
-    ext = ".mp3" if quality == "audio" else ".mp4"
-    
-    def run_dl():
-        opts = {'outtmpl': path.replace(".mp4", ext), 'format': 'bestaudio/best' if quality == "audio" else f'best[height<={quality}][ext=mp4]/best', 'cookiefile': "cookies.txt" if os.path.exists("cookies.txt") else None}
-        with yt_dlp.YoutubeDL(opts) as ydl: ydl.download([yt_url])
-        return path.replace(".mp4", ext)
 
-    dl_file = await asyncio.to_thread(run_dl)
-    if dl_file and os.path.exists(dl_file):
-        try:
-            if quality == "audio": await callback.message.answer_audio(audio=types.FSInputFile(dl_file))
-            else: await callback.message.answer_video(video=types.FSInputFile(await optimize_and_compress_video(dl_file)), supports_streaming=True)
-            await status_msg.delete()
-        except: await callback.message.answer_document(document=types.FSInputFile(dl_file))
-    action.cancel()
-    if dl_file and os.path.exists(dl_file): os.remove(dl_file)
+    if not yt_url:
+        await callback.message.answer("Ссылка устарела. Отправьте ее заново.")
+        try: await callback.message.delete()
+        except Exception: pass
+        return
 
-# Хэндлер для остальных
+    status_msg = await callback.message.edit_text("Выкачиваю с YouTube... Пожалуйста, подождите.")
+    action_type = "upload_document" if quality == "audio" else "upload_video"
+    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
+
+    timestamp = int(datetime.now().timestamp())
+    ext = "mp3" if quality == "audio" else "mp4"
+    output_template = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}_%(id)s.%(ext)s")
+
+    downloaded_file = None
+    final_file = None
+
+    try:
+        downloaded_file, is_audio = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
+
+        if downloaded_file and os.path.exists(downloaded_file):
+            if is_audio:
+                audio_file = types.FSInputFile(downloaded_file)
+                await callback.message.answer_audio(audio=audio_file)
+                await status_msg.delete()
+            else:
+                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
+                video_file = types.FSInputFile(final_file)
+                try:
+                    await callback.message.answer_video(video=video_file, duration=meta.get('duration'), width=meta.get('width'), height=meta.get('height'), supports_streaming=True)
+                    await status_msg.delete()
+                except TelegramBadRequest:
+                    await callback.message.answer_document(document=video_file)
+                    await status_msg.delete()
+        else:
+            await status_msg.edit_text("Не удалось скачать видео. Проверьте правильность куки (cookies.txt).")
+    except Exception as e:
+        await status_msg.edit_text(f"Системная ошибка: {e}")
+    finally:
+        action_task.cancel()
+        for path in [downloaded_file, final_file]:
+            if path and os.path.exists(path):
+                try: os.remove(path)
+                except Exception: pass
+
+
+# --- ОБРАБОТЧИК ДЛЯ ОСТАЛЬНЫХ ССЫЛОК (IG, TIKTOK, VK, REDDIT, TG) ---
 @dp.message(F.text & ~F.state)
 async def handle_video_download_links(message: types.Message):
-    url = extract_supported_video_url(message.text)
-    if not url: return
-    action = asyncio.create_task(keep_upload_action(message.chat.id))
-    temp = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}.mp4")
-    
+    video_url = extract_supported_video_url(message.text)
+    if not video_url: return
+
     try:
-        if "t.me/" in url and "/s/" in url: file, m_type = await download_telegram_story(message.from_user.id, url, temp)
-        elif "reddit.com" in url: file, m_type = await download_reddit_media(url, temp)
-        elif "instagram.com" in url: file, m_type = await download_instagram_direct(url, temp)
-        elif "tiktok.com" in url: 
-            if await download_tiktok_direct(url, temp): file, m_type = temp, "video"
-        elif any(x in url.lower() for x in ["vk.com", "vk.ru"]):
-            if await download_vk_video_direct(url, temp): file, m_type = temp, "video"
-        else: file, m_type = await asyncio.to_thread(download_video_sync, url, temp), "video"
-        
-        if file and os.path.exists(file):
-            if m_type == "photo": await message.answer_photo(photo=types.FSInputFile(file))
+        if 'check_access' in globals() and not await check_access(message): return
+    except Exception: pass
+
+    action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
+
+    timestamp = int(datetime.now().timestamp())
+    target_ext = "mp4"
+    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.{target_ext}")
+    output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
+
+    downloaded_file = None
+    final_file = None
+    media_type = "video"
+
+    url_lower = video_url.lower()
+    is_tg_story = "t.me/" in url_lower and "/s/" in url_lower
+    is_tiktok = any(x in url_lower for x in ["tiktok.com", "douyin.com"])
+    is_instagram = any(x in url_lower for x in ["instagram.com", "instagr.am"])
+    is_reddit = any(x in url_lower for x in ["reddit.com", "redd.it"])
+    is_pinterest = any(x in url_lower for x in ["pin.it", "pinterest.com"])
+    is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
+
+    try:
+        # 1. Telegram Stories
+        if is_tg_story: 
+            downloaded_file, media_type = await download_telegram_story(message.from_user.id, video_url, temp_file)
+            
+        # 2. Reddit (фото и видео)
+        elif is_reddit: 
+            downloaded_file, media_type = await download_reddit_media(video_url, temp_file)
+            
+        # 3. Instagram
+        elif is_instagram: 
+            downloaded_file, media_type = await download_instagram_direct(video_url, temp_file)
+            
+        # 4. TikTok
+        elif is_tiktok:
+            if await download_tiktok_direct(video_url, temp_file): 
+                downloaded_file = temp_file
+                
+        # 5. VK (МОМЕНТАЛЬНО для 2-3 часовых видео, без сжатия)
+        elif is_vk:
+            if await download_vk_video_instant(video_url, temp_file):
+                downloaded_file = temp_file
+                
+        # 6. Pinterest, Bilibili и остальное
+        if not downloaded_file:
+            downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
+            if downloaded_file and downloaded_file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')): 
+                media_type = "photo"
+
+        # Отправка контента
+        if downloaded_file and os.path.exists(downloaded_file):
+            if media_type == "photo":
+                photo_file = types.FSInputFile(downloaded_file)
+                await message.answer_photo(photo=photo_file)
             else:
-                final = await optimize_and_compress_video(file)
-                await message.answer_video(video=types.FSInputFile(final), supports_streaming=True)
-            os.remove(file)
-    finally: action.cancel()
+                # ДЛЯ ВК: не пережимаем, сразу шлем оригинал через FSInputFile без забивания памяти
+                if is_vk:
+                    video_file = types.FSInputFile(downloaded_file)
+                    try:
+                        await message.answer_video(video=video_file, supports_streaming=True)
+                    except TelegramBadRequest:
+                        await message.answer_document(document=video_file)
+                else:
+                    # Для коротких видео сжимаем вес и фиксируем пропорции
+                    final_file = await optimize_and_compress_video(downloaded_file)
+                    video_file = types.FSInputFile(final_file)
+                    try:
+                        await message.answer_video(video=video_file, supports_streaming=True)
+                    except TelegramBadRequest:
+                        await message.answer_document(document=video_file)
+    except Exception as e:
+        print(f"[LOG Handler Error]: {e}")
+    finally:
+        action_task.cancel()
+        for path in [downloaded_file, final_file, temp_file]:
+            if path and os.path.exists(path):
+                try: os.remove(path)
+                except Exception: pass
+
 
 # =========================================================
 # ЗАПУСК
@@ -3321,14 +3804,18 @@ async def handle_video_download_links(message: types.Message):
 async def main():
     try: init_db()
     except Exception: pass
+
     bot_info = await bot.get_me()
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
+
     try: asyncio.create_task(auto_clean_temp_files())
     except Exception: pass
+
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
     try: await dp.start_polling(bot)
     finally: await bot.session.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
