@@ -3364,47 +3364,6 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
     return False
 
 
-async def download_vk_video_direct(url: str, output_path: str) -> bool:
-    """Прямое скачивание видео и клипов ВКонтакте в максимальном качестве"""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 VKClient/8.58",
-        "Accept": "*/*"
-    }
-
-    async with aiohttp.ClientSession() as session:
-        try:
-            m_url = url.replace("vk.com", "m.vk.com").replace("vkvideo.ru", "m.vk.com")
-            async with session.get(m_url, headers=headers, timeout=8) as resp:
-                if resp.status == 200:
-                    html = await resp.text()
-                    direct_url = None
-                    for q in ["1080", "720", "480", "360", "240"]:
-                        match = re.search(rf'"url{q}":"([^"]+)"', html) or re.search(rf'src_{q}="([^"]+)"', html)
-                        if match:
-                            direct_url = match.group(1).replace("\\/", "/").replace("&amp;", "&")
-                            break
-
-                    if not direct_url:
-                        vid_match = re.search(r'<video[^>]+src="([^"]+)"', html) or re.search(r'<source[^>]+src="([^"]+)"', html)
-                        if vid_match:
-                            direct_url = vid_match.group(1).replace("&amp;", "&")
-
-                    if direct_url:
-                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=40) as v_resp:
-                            if v_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await v_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
-                                    return True
-        except Exception:
-            pass
-
-    return False
-
-
 async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
@@ -3472,8 +3431,8 @@ async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
 
 async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     """
-    Применяет faststart и вычисляет реальные дисплейные пропорции (DAR) видео, 
-    чтобы вертикальные клипы из ВК и Shorts не сплющивались на смартфонах.
+    Применяет faststart и вычисляет реальные дисплейные пропорции (DAR),
+    чтобы видео из VK, Shorts и Reels не растягивались на смартфонах.
     """
     meta = {"width": None, "height": None, "duration": None}
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
@@ -3495,7 +3454,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
         cmd = [
             "ffprobe", "-v", "error",
             "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,duration,sample_aspect_ratio,display_aspect_ratio:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "-show_entries", "stream=width,height,duration,display_aspect_ratio:stream_tags=rotate:stream_side_data=rotation:format=duration",
             "-of", "json",
             target_file
         ]
@@ -3514,7 +3473,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 w = int(v.get("width") or 0)
                 h = int(v.get("height") or 0)
 
-                # Проверяем поворот матрицы
                 rot = 0
                 tags = v.get("tags", {})
                 if "rotate" in tags:
@@ -3528,15 +3486,14 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 if abs(rot) in [90, 270]:
                     w, h = h, w
 
-                # Корректировка пропорций при искажённом SAR/DAR
                 dar = v.get("display_aspect_ratio")
                 if dar and ":" in dar:
                     try:
                         dar_w, dar_h = map(float, dar.split(":"))
                         if dar_h > 0:
-                            calculated_w = int(h * (dar_w / dar_h))
-                            if abs(calculated_w - w) > 10:
-                                w = calculated_w
+                            calc_w = int(h * (dar_w / dar_h))
+                            if abs(calc_w - w) > 10:
+                                w = calc_w
                     except Exception:
                         pass
 
@@ -3555,7 +3512,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
 
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
     is_instagram = any(x in url.lower() for x in ["instagram.com", "instagr.am"])
-    is_vk = any(x in url.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru"])
+    is_vk = any(x in url.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
     is_youtube = any(x in url.lower() for x in ["youtube.com", "youtu.be"])
     is_bilibili = any(x in url.lower() for x in ["bilibili.com", "b23.tv"])
 
@@ -3569,7 +3526,8 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
         headers['Referer'] = 'https://www.bilibili.com/'
         fmt_string = 'bestvideo+bestaudio/best'
     elif is_vk:
-        fmt_string = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+        # Для ВК берем лучший поток с сохранением оригинальных пропорций
+        fmt_string = 'best[ext=mp4]/bestvideo+bestaudio/best'
     elif is_instagram:
         headers['X-IG-App-ID'] = '936619743392459'
         fmt_string = 'best[ext=mp4]/best'
@@ -3622,7 +3580,8 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
                     return base + ext
 
             return filename if os.path.exists(filename) else None
-        except Exception:
+        except Exception as e:
+            print(f"[yt-dlp error]: {e}")
             return None
 
 
@@ -3651,7 +3610,6 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_tiktok = any(x in url_lower for x in ["tiktok.com", "douyin.com"])
     is_instagram = any(x in url_lower for x in ["instagram.com", "instagr.am"])
-    is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
     is_youtube = any(x in url_lower for x in ["youtube.com", "youtu.be"])
 
     try:
@@ -3660,26 +3618,20 @@ async def handle_video_download_links(message: types.Message):
             ok = await download_instagram_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
-                
-        # 2. VK (ВКонтакте видео и клипы с сохранением пропорций)
-        elif is_vk:
-            ok = await download_vk_video_direct(video_url, temp_file)
-            if ok and os.path.exists(temp_file):
-                downloaded_file = temp_file
 
-        # 3. YouTube
+        # 2. YouTube
         elif is_youtube:
             ok = await download_youtube_direct_stream(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
-        # 4. TikTok
+        # 3. TikTok
         elif is_tiktok:
             ok = await download_tiktok_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
-        # 5. Bilibili и другие сервисы
+        # 4. VK, Bilibili и другие платформы через yt-dlp
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
