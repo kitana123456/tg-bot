@@ -3242,6 +3242,16 @@ def get_ytdlp_proxy_str() -> Optional[str]:
     return f"{proto}://{auth}{ip}:{port}"
 
 
+async def keep_upload_action(bot, chat_id):
+    """Фоновая задача, чтобы статус 'отправляет видео' не гас через 5 секунд"""
+    try:
+        while True:
+            await bot.send_chat_action(chat_id=chat_id, action="upload_video")
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        pass
+
+
 async def download_tiktok_direct(url: str, output_path: str) -> bool:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
@@ -3291,44 +3301,27 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
 
 
 async def download_instagram_direct(url: str, output_path: str) -> bool:
-    """Прямая быстрая выгрузка Instagram без ffmpeg (2-3 секунды)"""
+    """Прямая быстрая выгрузка Instagram через Cobalt API (версия с подменой User-Agent)"""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept": "*/*"
+        "Accept": "application/json",
+        "Content-Type": "application/json"
     }
 
     async with aiohttp.ClientSession() as session:
-        # 1. Быстрый шлюз SnapInsta / API
         try:
-            payload = {"url": url}
-            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=5) as resp:
+            payload = {"url": url, "videoQuality": "max"}
+            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers=headers, timeout=6) as resp:
                 if resp.status == 200:
                     res_json = await resp.json()
                     direct_url = res_json.get("url")
-                    if direct_url:
-                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
-                            if vid_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await vid_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                return True
-        except Exception:
-            pass
+                    
+                    # Если пришел список (карусель/несколько медиа)
+                    if not direct_url and isinstance(res_json.get("picker"), list) and len(res_json["picker"]) > 0:
+                        direct_url = res_json["picker"][0].get("url")
 
-        # 2. Быстрый резервный API vkrdown
-        try:
-            async with session.get(f"https://api.vkrdown.com/web/download.php?v=v2&url={urllib.parse.quote(url)}", headers=headers, timeout=5) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    direct_url = None
-                    if isinstance(data.get("data"), dict):
-                        downloads = data["data"].get("downloads", [])
-                        if downloads and isinstance(downloads, list):
-                            direct_url = downloads[0].get("url")
                     if direct_url:
-                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
+                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as vid_resp:
                             if vid_resp.status == 200:
                                 with open(output_path, "wb") as f:
                                     while True:
@@ -3344,28 +3337,27 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
 
 async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     """
-    Мгновенно (0.05-0.1 сек) считывает реальные width, height, duration с учетом поворота
-    и применяет faststart (видео начинает играть на телефоне моментально).
+    Считывает реальные width, height, duration и гарантированно применяет 
+    faststart для мгновенного запуска воспроизведения в Telegram без искажения пропорций.
     """
     meta = {"width": None, "height": None, "duration": None}
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
+    target_file = input_path
 
-    # 1. Применяем faststart через -c copy (копирование без потери качества и времени)
+    # 1. Применяем faststart через ffmpeg (с запасом времени до 8 секунд)
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL
         )
-        await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        await asyncio.wait_for(proc.communicate(), timeout=8.0)
         if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
             target_file = faststart_path
-        else:
-            target_file = input_path
     except Exception:
-        target_file = input_path
+        pass
 
-    # 2. Считываем оригинальные width/height/rotation через ffprobe
+    # 2. Считываем точные width/height/rotation через ffprobe
     try:
         cmd = [
             "ffprobe", "-v", "error",
@@ -3379,7 +3371,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
         if stdout:
             info = json.loads(stdout.decode("utf-8"))
             streams = info.get("streams", [])
@@ -3389,7 +3381,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 w = int(v.get("width") or 0)
                 h = int(v.get("height") or 0)
 
-                # Проверяем угол поворота (rotate)
+                # Проверяем угол поворота (rotate) мобильных видео
                 rot = 0
                 tags = v.get("tags", {})
                 if "rotate" in tags:
@@ -3400,7 +3392,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                         try: rot = int(side["rotation"])
                         except Exception: pass
 
-                # Если видео повернуто на 90° или 270°, меняем ширину и высоту местами для Telegram
                 if abs(rot) in [90, 270]:
                     w, h = h, w
 
@@ -3419,7 +3410,8 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
 
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
     is_instagram = "instagram.com" in url.lower()
-    fmt_string = 'best[ext=mp4]/best' if is_instagram else 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+    # Запрос лучшего оригинального качества без ухудшения пропорций
+    fmt_string = 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv*+ba/b' if is_instagram else 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
 
     ydl_opts = {
         'outtmpl': output_template,
@@ -3472,8 +3464,8 @@ async def handle_video_download_links(message: types.Message):
     if not await check_access(message):
         return
 
-    # Только нативный статус Telegram "отправляет видео..." без текста
-    await bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
+    # Запускаем фоновый статус "отправляет видео", который будет гореть до конца процесса
+    action_task = asyncio.create_task(keep_upload_action(bot, message.chat.id))
 
     timestamp = int(datetime.now().timestamp())
     temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
@@ -3503,7 +3495,7 @@ async def handle_video_download_links(message: types.Message):
             downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
         if downloaded_file and os.path.exists(downloaded_file):
-            # Извлекаем точные габариты и подготавливаем faststart для мгновенного запуска
+            # Извлекаем точные габариты оригинала и подготавливаем faststart
             final_file, meta = await get_video_meta_and_prepare(downloaded_file)
 
             video_input = BufferedInputFile.from_file(final_file)
@@ -3520,6 +3512,9 @@ async def handle_video_download_links(message: types.Message):
     except Exception:
         pass
     finally:
+        # Останавливаем фоновый индикатор отправки
+        action_task.cancel()
+        
         # Очистка временных файлов
         for path in [downloaded_file, final_file, temp_file]:
             if path and os.path.exists(path):
