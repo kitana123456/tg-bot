@@ -6,6 +6,7 @@ import re
 import random
 import sqlite3
 import aiohttp
+import yt_dlp
 from aiohttp_socks import ProxyConnector
 from datetime import datetime
 from typing import List, Optional, Dict, Union
