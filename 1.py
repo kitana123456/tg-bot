@@ -3425,169 +3425,311 @@ async def handle_video_download_links(message: types.Message):
 
 
 # =========================================================
-
-# INSTAGRAM — БЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО
-
+# УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
 # =========================================================
 
-def extract_instagram_url(text: str) -> Optional[str]:
-if not text:
-return None
 
-```
-match = re.search(
-    r'https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[^\s<>"]+',
-    text,
-    re.IGNORECASE
-)
+SUPPORTED_VIDEO_DOMAINS = [
+    "instagram.com"
+]
 
-if not match:
+# Определение временной папки (если переменная TEMP_PHOTOS_DIR не задана, используем "temp")
+TEMP_PHOTOS_DIR = globals().get('TEMP_PHOTOS_DIR') or "temp"
+if not os.path.exists(TEMP_PHOTOS_DIR):
+    os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
+
+
+def extract_supported_video_url(text: str) -> Optional[str]:
+    if not text:
+        return None
+    url_match = re.search(r'https?://[^\s<>"]+', text)
+    if not url_match:
+        return None
+    found_url = url_match.group(0)
+    found_url_lower = found_url.lower()
+    if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
+        return found_url
     return None
 
-return match.group(0).rstrip(".,!?)]}>")
-```
 
-def download_instagram_sync(
-url: str,
-output_template: str
-) -> Optional[str]:
+def get_ytdlp_proxy_str() -> Optional[str]:
+    try:
+        # Пытаемся вызвать внешнюю функцию прокси, если она есть
+        p = get_random_proxy()
+        if not p:
+            return None
+        proto, ip, port, _, user, password = p
+        auth = f"{user}:{password}@" if user and password else ""
+        return f"{proto}://{auth}{ip}:{port}"
+    except Exception:
+        return None
 
-```
-ydl_opts = {
-    "outtmpl": output_template,
-    "noplaylist": True,
-    "format": "bestvideo+bestaudio/best",
-    "merge_output_format": "mp4",
-    "concurrent_fragment_downloads": 8,
-    "buffersize": 1024 * 1024,
-    "quiet": True,
-    "no_warnings": True,
-    "max_filesize": 150 * 1024 * 1024,
-    "nocheckcertificate": True,
-}
 
-try:
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(
-            url,
-            download=True
+async def keep_upload_action(bot, chat_id):
+    """Фоновая задача: постоянно держит статус 'отправляет видео' активным"""
+    try:
+        while True:
+            await bot.send_chat_action(chat_id=chat_id, action="upload_video")
+            await asyncio.sleep(4)
+    except asyncio.CancelledError:
+        pass
+
+
+async def download_instagram_direct(url: str, output_path: str) -> bool:
+    """Прямая быстрая выгрузка Instagram без yt-dlp (через внешние быстрые шлюзы)"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "*/*"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        # Попытка 1: cobalt API
+        try:
+            print("[LOG] Попытка скачать через Cobalt API...")
+            payload = {"url": url, "videoQuality": "max"}
+            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=5) as resp:
+                if resp.status == 200:
+                    res_json = await resp.json()
+                    direct_url = res_json.get("url")
+                    if not direct_url and isinstance(res_json.get("picker"), list) and len(res_json["picker"]) > 0:
+                        direct_url = res_json["picker"][0].get("url")
+                        
+                    if direct_url:
+                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
+                            if vid_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await vid_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                print("[LOG] Видео скачано успешно через Cobalt API!")
+                                return True
+        except Exception as e:
+            print(f"[LOG] Ошибка Cobalt API: {e}")
+
+        # Попытка 2: vkrdown API
+        try:
+            print("[LOG] Попытка скачать через VKRdown API...")
+            async with session.get(f"https://api.vkrdown.com/web/download.php?v=v2&url={urllib.parse.quote(url)}", headers=headers, timeout=5) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    direct_url = None
+                    if isinstance(data.get("data"), dict):
+                        downloads = data["data"].get("downloads", [])
+                        if downloads and isinstance(downloads, list):
+                            direct_url = downloads[0].get("url")
+                    if direct_url:
+                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
+                            if vid_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await vid_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                print("[LOG] Видео скачано успешно через VKRdown API!")
+                                return True
+        except Exception as e:
+            print(f"[LOG] Ошибка VKRdown API: {e}")
+
+    return False
+
+
+async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
+    """Считывает пропорции и duration через ffprobe, а также применяет faststart"""
+    meta = {"width": None, "height": None, "duration": None}
+    faststart_path = input_path.replace(".mp4", "_fast.mp4")
+    target_file = input_path
+
+    # Применение faststart для мгновенного стриминга в плеере
+    try:
+        print("[LOG] Применение ffmpeg faststart...")
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
         )
+        await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
+            target_file = faststart_path
+            print("[LOG] Faststart успешно применен!")
+    except Exception as e:
+        print(f"[LOG] Ошибка при faststart: {e}")
 
-        if not info:
+    # Чтение метаданных
+    try:
+        print("[LOG] Чтение пропорций через ffprobe...")
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "-of", "json",
+            target_file
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        if stdout:
+            info = json.loads(stdout.decode("utf-8"))
+            streams = info.get("streams", [])
+            fmt = info.get("format", {})
+            if streams:
+                v = streams[0]
+                w = int(v.get("width") or 0)
+                h = int(v.get("height") or 0)
+
+                # Проверка поворота видео
+                rot = 0
+                tags = v.get("tags", {})
+                if "rotate" in tags:
+                    try: rot = int(tags["rotate"])
+                    except Exception: pass
+                for side in v.get("side_data_list", []):
+                    if "rotation" in side:
+                        try: rot = int(side["rotation"])
+                        except Exception: pass
+
+                if abs(rot) in [90, 270]:
+                    w, h = h, w
+
+                if w > 0 and h > 0:
+                    meta["width"] = w
+                    meta["height"] = h
+
+                dur = v.get("duration") or fmt.get("duration")
+                if dur:
+                    meta["duration"] = int(float(dur))
+                    
+                print(f"[LOG] Метаданные: Ширина={w}, Высота={h}, Продолжительность={meta['duration']}")
+    except Exception as e:
+        print(f"[LOG] Ошибка ffprobe: {e}")
+
+    return target_file, meta
+
+
+def download_video_sync_fallback(url: str, output_template: str) -> Optional[str]:
+    """Резервный загрузчик yt-dlp на случай сбоя быстрых API"""
+    print("[LOG] Запуск резервного yt-dlp...")
+    ydl_opts = {
+        'outtmpl': output_template,
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+        'noplaylist': True,
+        'max_filesize': 150 * 1024 * 1024,
+        'quiet': True,
+        'no_warnings': True,
+        'nocheckcertificate': True,
+        'concurrent_fragment_downloads': 16,
+    }
+
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                return None
+
+            if 'requested_downloads' in info and info['requested_downloads']:
+                req_path = info['requested_downloads'][0].get('filepath')
+                if req_path and os.path.exists(req_path):
+                    return req_path
+
+            filename = ydl.prepare_filename(info)
+            if os.path.exists(filename):
+                return filename
+
+            base, _ = os.path.splitext(filename)
+            for ext in ['.mp4', '.mkv', '.webm']:
+                if os.path.exists(base + ext):
+                    return base + ext
+
+            return filename if os.path.exists(filename) else None
+        except Exception as e:
+            print(f"[LOG] Ошибка yt-dlp: {e}")
             return None
 
-        requested = info.get("requested_downloads")
 
-        if requested:
-            for item in requested:
-                filepath = item.get("filepath")
-
-                if filepath and os.path.exists(filepath):
-                    return filepath
-
-        filename = ydl.prepare_filename(info)
-
-        if os.path.exists(filename):
-            return filename
-
-        base, _ = os.path.splitext(filename)
-
-        for ext in (".mp4", ".mkv", ".webm"):
-            filepath = base + ext
-
-            if os.path.exists(filepath):
-                return filepath
-
-except Exception as e:
-    print(f"[INSTAGRAM] Ошибка yt-dlp: {e}")
-
-return None
-```
-
-@dp.message(F.text)
-async def instagram_downloader(message: types.Message):
-url = extract_instagram_url(message.text)
-
-```
-if not url:
-    return
-
-print(f"[INSTAGRAM] Ссылка: {url}")
-
-os.makedirs(
-    TEMP_PHOTOS_DIR,
-    exist_ok=True
-)
-
-output_template = os.path.join(
-    TEMP_PHOTOS_DIR,
-    f"instagram_{message.from_user.id}_%(id)s.%(ext)s"
-)
-
-status = await message.answer(
-    "Скачиваю видео..."
-)
-
-downloaded_file = None
-
-try:
-    downloaded_file = await asyncio.to_thread(
-        download_instagram_sync,
-        url,
-        output_template
-    )
-
-    if not downloaded_file:
-        await status.edit_text(
-            "Не удалось скачать видео."
-        )
+@dp.message(F.text & ~F.state)
+async def handle_video_download_links(message: types.Message):
+    # 1. Извлекаем и фильтруем ссылку
+    video_url = extract_supported_video_url(message.text)
+    if not video_url:
         return
 
-    if not os.path.isfile(downloaded_file):
-        await status.edit_text(
-            "Скачанный файл не найден."
-        )
-        return
+    print(f"\n[LOG] Обнаружена ссылка на Instagram: {video_url}")
 
-    video = FSInputFile(
-        downloaded_file,
-        filename="instagram.mp4"
-    )
+    # 2. Безопасная проверка прав доступа (чтобы не падало молча)
+    try:
+        if 'check_access' in globals():
+            access_ok = await check_access(message)
+            if not access_ok:
+                print("[LOG] Пользователь не прошел проверку доступа (check_access)")
+                return
+    except Exception as e:
+        print(f"[LOG] Ошибка при проверке check_access: {e}")
 
-    await message.answer_video(
-        video=video,
-        supports_streaming=True
-    )
+    # 3. Запуск фоновой отправки статуса
+    action_task = asyncio.create_task(keep_upload_action(bot, message.chat.id))
+
+    timestamp = int(datetime.now().timestamp())
+    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
+    output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
+
+    downloaded_file = None
+    final_file = None
 
     try:
-        await status.delete()
-    except Exception:
-        pass
+        # Шаг 1: Пробуем быструю загрузку без ffmpeg и yt-dlp за 2-3 секунды
+        ok = await download_instagram_direct(video_url, temp_file)
+        if ok and os.path.exists(temp_file):
+            downloaded_file = temp_file
+            print("[LOG] Успешно скачано по быстрому каналу")
 
-    print("[INSTAGRAM] Видео успешно отправлено")
+        # Шаг 2: Если прямой API сбойнул, запускаем резервный yt-dlp
+        if not downloaded_file:
+            print("[LOG] Быстрые API не ответили, переключаемся на yt-dlp...")
+            downloaded_file = await asyncio.to_thread(download_video_sync_fallback, video_url, output_template)
 
-except Exception as e:
-    print(f"[INSTAGRAM] Ошибка: {e}")
+        # Шаг 3: Если файл успешно получен, подготавливаем к отправке
+        if downloaded_file and os.path.exists(downloaded_file):
+            print(f"[LOG] Видео найдено локально: {downloaded_file}. Начинаем подготовку...")
+            final_file, meta = await get_video_meta_and_prepare(downloaded_file)
 
-    try:
-        await status.edit_text(
-            f"Ошибка:\n<code>{str(e)[:1000]}</code>",
-            parse_mode="HTML"
-        )
-    except Exception:
-        pass
-
-finally:
-    if downloaded_file:
-        try:
-            if os.path.exists(downloaded_file):
-                os.remove(downloaded_file)
-        except Exception as e:
-            print(f"[INSTAGRAM] Ошибка удаления: {e}")
-```
-
-
-
+            video_input = BufferedInputFile.from_file(final_file)
+            print("[LOG] Отправка видео пользователю...")
+            try:
+                await message.answer_video(
+                    video=video_input,
+                    duration=meta.get("duration"),
+                    width=meta.get("width"),
+                    height=meta.get("height"),
+                    supports_streaming=True
+                )
+                print("[LOG] Видео успешно отправлено!")
+            except TelegramBadRequest as t_err:
+                print(f"[LOG] Ошибка отправки как видео (пробуем как документ): {t_err}")
+                await message.answer_document(document=video_input)
+        else:
+            print("[LOG] Не удалось скачать видео ни одним из способов.")
+            
+    except Exception as e:
+        print(f"[LOG] Ошибка выполнения хэндлера: {e}")
+    finally:
+        # Останавливаем бесконечный статус "отправляет видео"
+        action_task.cancel()
+        
+        # Полная очистка временных дисковых файлов
+        for path in [downloaded_file, final_file, temp_file]:
+            if path and os.path.exists(path):
+                try: 
+                    os.remove(path)
+                    print(f"[LOG] Файл удален: {path}")
+                except Exception as e: 
+                    print(f"[LOG] Ошибка удаления {path}: {e}")
 
 
 # =========================================================
@@ -3597,8 +3739,8 @@ finally:
 async def main():
     try:
         init_db()
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[LOG] Пропуск init_db (не определена): {e}")
         
     bot_info = await bot.get_me()
     global BOT_USERNAME
@@ -3606,10 +3748,10 @@ async def main():
     
     try:
         asyncio.create_task(auto_clean_temp_files())
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[LOG] Пропуск автоочистки файлов: {e}")
         
-    print(f"Бот @{BOT_USERNAME} успешно запущен.")
+    print(f"Бот @{BOT_USERNAME} успешно запущен на Instagram.")
     try:
         await dp.start_polling(bot)
     finally:
