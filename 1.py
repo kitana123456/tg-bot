@@ -3208,12 +3208,39 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 # УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
 # =========================================================
 
+# Укажи свои данные от аккаунта Instagram (лучше использовать фейковый/дополнительный аккаунт):
+INSTAGRAM_USERNAME = "твой_логин"
+INSTAGRAM_PASSWORD = "твой_пароль"
+
 SUPPORTED_VIDEO_DOMAINS = [
     "instagram.com", "instagr.am"
 ]
 
 TEMP_PHOTOS_DIR = globals().get('TEMP_PHOTOS_DIR') or "temp"
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
+
+# Инициализация сессии Instaloader
+import instaloader
+L = instaloader.Instaloader(
+    download_pictures=False,
+    download_videos=True,
+    download_video_thumbnails=False,
+    download_geotags=False,
+    download_comments=False,
+    save_metadata=False,
+    compress_json=False,
+    quiet=True
+)
+
+SESSION_FILE = os.path.join(TEMP_PHOTOS_DIR, f"session_{INSTAGRAM_USERNAME}")
+try:
+    if os.path.exists(SESSION_FILE):
+        L.load_session_from_file(INSTAGRAM_USERNAME, filename=SESSION_FILE)
+    elif INSTAGRAM_USERNAME and INSTAGRAM_PASSWORD and INSTAGRAM_USERNAME != "твой_логин":
+        L.login(INSTAGRAM_USERNAME, INSTAGRAM_PASSWORD)
+        L.save_session_to_file(filename=SESSION_FILE)
+except Exception as e:
+    print(f"Ошибка авторизации Instagram: {e}")
 
 
 def extract_supported_video_url(text: str) -> Optional[str]:
@@ -3239,104 +3266,21 @@ def extract_instagram_shortcode(url: str) -> Optional[str]:
     return match.group(1) if match else None
 
 
-async def download_instagram_direct(url: str, output_path: str) -> bool:
-    shortcode = extract_instagram_shortcode(url)
-    if not shortcode:
-        return False
-
-    clean_url = f"https://www.instagram.com/p/{shortcode}/"
-    
-    headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 324.0.0.18.113",
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "X-IG-App-ID": "936619743392459",
-        "X-ASBD-ID": "129477",
-        "X-Requested-With": "XMLHttpRequest",
-        "Origin": "https://www.instagram.com",
-        "Referer": "https://www.instagram.com/"
-    }
-
-    async with aiohttp.ClientSession() as session:
-        # Способ 1: Прямой нативный мобильный API Instagram (?__a=1&__d=dis)
-        try:
-            api_url = f"{clean_url}?__a=1&__d=dis"
-            async with session.get(api_url, headers=headers, timeout=6) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    items = data.get("items", [])
-                    if items:
-                        item = items[0]
-                        video_versions = item.get("video_versions", [])
-                        if video_versions:
-                            direct_url = video_versions[0].get("url")
-                            if direct_url:
-                                async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
-                                    if v_resp.status == 200:
-                                        with open(output_path, "wb") as f:
-                                            while True:
-                                                chunk = await v_resp.content.read(65536)
-                                                if not chunk: break
-                                                f.write(chunk)
-                                        if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                            return True
-        except Exception:
-            pass
-
-        # Способ 2: Нативный GraphQL с doc_id
-        try:
-            graphql_url = "https://www.instagram.com/graphql/query"
-            params = {
-                "doc_id": "8845758582119845",
-                "variables": json.dumps({
-                    "shortcode": shortcode,
-                    "fetch_tagged_user_count": None,
-                    "hoisted_comment_id": None,
-                    "hoisted_reply_id": None
-                })
-            }
-            async with session.post(graphql_url, data=params, headers=headers, timeout=6) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    media = data.get("data", {}).get("xdt_shortcode_media") or data.get("data", {}).get("shortcode_media")
-                    if media:
-                        direct_url = media.get("video_url")
-                        if direct_url:
-                            async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
-                                if v_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        while True:
-                                            chunk = await v_resp.content.read(65536)
-                                            if not chunk: break
-                                            f.write(chunk)
-                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                        return True
-        except Exception:
-            pass
-
-        # Способ 3: Открытый прокси-сервер Rapid API
-        try:
-            async with session.get(f"https://api.vkrdown.com/web/download.php?v=v2&url=https://www.instagram.com/reel/{shortcode}/", headers=headers, timeout=6) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    direct_url = None
-                    if isinstance(data.get("data"), dict):
-                        downloads = data["data"].get("downloads", [])
-                        if downloads:
-                            direct_url = downloads[0].get("url")
-                    if direct_url:
-                        async with session.get(direct_url, timeout=25) as v_resp:
-                            if v_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await v_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                    return True
-        except Exception:
-            pass
-
+def download_instagram_authenticated(shortcode: str, output_path: str) -> bool:
+    """Прямое скачивание авторизованной сессией через Instaloader"""
+    try:
+        post = instaloader.Post.from_shortcode(L.context, shortcode)
+        if post.is_video and post.video_url:
+            import urllib.request
+            req = urllib.request.Request(
+                post.video_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+            )
+            with urllib.request.urlopen(req, timeout=25) as response, open(output_path, 'wb') as out_file:
+                out_file.write(response.read())
+            return os.path.exists(output_path) and os.path.getsize(output_path) > 5000
+    except Exception as e:
+        print(f"Ошибка Instaloader: {e}")
     return False
 
 
@@ -3432,9 +3376,12 @@ async def handle_video_download_links(message: types.Message):
     final_file = None
 
     try:
-        ok = await download_instagram_direct(video_url, temp_file)
-        if ok and os.path.exists(temp_file):
-            downloaded_file = temp_file
+        shortcode = extract_instagram_shortcode(video_url)
+        if shortcode:
+            # Скачиваем через авторизованную сессию Instaloader
+            ok = await asyncio.to_thread(download_instagram_authenticated, shortcode, temp_file)
+            if ok and os.path.exists(temp_file):
+                downloaded_file = temp_file
 
         if downloaded_file and os.path.exists(downloaded_file):
             final_file, meta = await get_video_meta_and_prepare(downloaded_file)
