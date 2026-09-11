@@ -3207,10 +3207,6 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
             await client.disconnect()
 
 
-# =========================================================
-# УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
-# =========================================================
-
 SUPPORTED_VIDEO_DOMAINS = [
     "tiktok.com", "douyin.com", "reddit.com", "redd.it",
     "bilibili.com", "b23.tv", "youtube.com", "youtu.be",
@@ -3234,12 +3230,15 @@ def extract_supported_video_url(text: str) -> Optional[str]:
 
 
 def get_ytdlp_proxy_str() -> Optional[str]:
-    p = get_random_proxy()
-    if not p:
+    try:
+        p = get_random_proxy()
+        if not p:
+            return None
+        proto, ip, port, _, user, password = p
+        auth = f"{user}:{password}@" if user and password else ""
+        return f"{proto}://{auth}{ip}:{port}"
+    except Exception:
         return None
-    proto, ip, port, _, user, password = p
-    auth = f"{user}:{password}@" if user and password else ""
-    return f"{proto}://{auth}{ip}:{port}"
 
 
 async def keep_upload_action(bot, chat_id):
@@ -3252,99 +3251,16 @@ async def keep_upload_action(bot, chat_id):
         pass
 
 
-async def download_tiktok_direct(url: str, output_path: str) -> bool:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "application/json, text/javascript, */*; q=0.01"
-    }
-    
-    async with aiohttp.ClientSession() as session:
-        # TikWM
-        try:
-            async with session.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1}, headers=headers, timeout=8) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if data.get("code") == 0:
-                        video_url = data.get("data", {}).get("play") or data.get("data", {}).get("wmplay")
-                        if video_url:
-                            async with session.get(video_url, headers=headers, timeout=25) as vid_resp:
-                                if vid_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        while True:
-                                            chunk = await vid_resp.content.read(65536)
-                                            if not chunk: break
-                                            f.write(chunk)
-                                    return True
-        except Exception:
-            pass
-
-        # TiklyDown
-        try:
-            encoded_url = urllib.parse.quote(url)
-            async with session.get(f"https://api.tiklydown.eu.org/api/download?url={encoded_url}", headers=headers, timeout=8) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    video_url = data.get("video", {}).get("noWatermark")
-                    if video_url:
-                        async with session.get(video_url, headers=headers, timeout=25) as vid_resp:
-                            if vid_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        while True:
-                                            chunk = await vid_resp.content.read(65536)
-                                            if not chunk: break
-                                            f.write(chunk)
-                                    return True
-        except Exception:
-            pass
-
-    return False
-
-
-async def download_instagram_direct(url: str, output_path: str) -> bool:
-    """Прямая быстрая выгрузка Instagram через Cobalt API (версия с подменой User-Agent)"""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-        "Accept": "application/json",
-        "Content-Type": "application/json"
-    }
-
-    async with aiohttp.ClientSession() as session:
-        try:
-            payload = {"url": url, "videoQuality": "max"}
-            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers=headers, timeout=6) as resp:
-                if resp.status == 200:
-                    res_json = await resp.json()
-                    direct_url = res_json.get("url")
-                    
-                    # Если пришел список (карусель/несколько медиа)
-                    if not direct_url and isinstance(res_json.get("picker"), list) and len(res_json["picker"]) > 0:
-                        direct_url = res_json["picker"][0].get("url")
-
-                    if direct_url:
-                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as vid_resp:
-                            if vid_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await vid_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                return True
-        except Exception:
-            pass
-
-    return False
-
-
 async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     """
-    Считывает реальные width, height, duration и гарантированно применяет 
-    faststart для мгновенного запуска воспроизведения в Telegram без искажения пропорций.
+    Считывает реальные width, height, duration и применяет faststart 
+    для мгновенного воспроизведения видео в Telegram без искажения пропорций.
     """
     meta = {"width": None, "height": None, "duration": None}
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
     target_file = input_path
 
-    # 1. Применяем faststart через ffmpeg (с запасом времени до 8 секунд)
+    # Применяем faststart через ffmpeg
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
@@ -3354,10 +3270,10 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
         await asyncio.wait_for(proc.communicate(), timeout=8.0)
         if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
             target_file = faststart_path
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"FFmpeg faststart warning: {e}")
 
-    # 2. Считываем точные width/height/rotation через ffprobe
+    # Считываем точные размеры через ffprobe
     try:
         cmd = [
             "ffprobe", "-v", "error",
@@ -3381,7 +3297,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 w = int(v.get("width") or 0)
                 h = int(v.get("height") or 0)
 
-                # Проверяем угол поворота (rotate) мобильных видео
                 rot = 0
                 tags = v.get("tags", {})
                 if "rotate" in tags:
@@ -3402,20 +3317,16 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 dur = v.get("duration") or fmt.get("duration")
                 if dur:
                     meta["duration"] = int(float(dur))
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"FFprobe warning: {e}")
 
     return target_file, meta
 
 
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
-    is_instagram = "instagram.com" in url.lower()
-    # Запрос лучшего оригинального качества без ухудшения пропорций
-    fmt_string = 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4] / bv*+ba/b' if is_instagram else 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
-
     ydl_opts = {
         'outtmpl': output_template,
-        'format': fmt_string,
+        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
         'noplaylist': True,
         'max_filesize': 150 * 1024 * 1024,
         'quiet': True,
@@ -3451,7 +3362,8 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
                     return base + ext
 
             return filename if os.path.exists(filename) else None
-        except Exception:
+        except Exception as e:
+            print(f"yt-dlp error: {e}")
             return None
 
 
@@ -3461,41 +3373,27 @@ async def handle_video_download_links(message: types.Message):
     if not video_url:
         return
 
-    if not await check_access(message):
-        return
+    try:
+        if 'check_access' in globals() and not await check_access(message):
+            return
+    except Exception:
+        pass
 
-    # Запускаем фоновый статус "отправляет видео", который будет гореть до конца процесса
+    # Запускаем бесконечный статус "отправляет видео"
     action_task = asyncio.create_task(keep_upload_action(bot, message.chat.id))
 
     timestamp = int(datetime.now().timestamp())
-    temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
     downloaded_file = None
     final_file = None
-    url_lower = video_url.lower()
-    is_tiktok = any(x in url_lower for x in ["tiktok.com", "douyin.com"])
-    is_instagram = "instagram.com" in url_lower
 
     try:
-        # 1. Instagram: прямой шлюз
-        if is_instagram:
-            ok = await download_instagram_direct(video_url, temp_file)
-            if ok and os.path.exists(temp_file):
-                downloaded_file = temp_file
-
-        # 2. TikTok: прямой шлюз
-        elif is_tiktok:
-            ok = await download_tiktok_direct(video_url, temp_file)
-            if ok and os.path.exists(temp_file):
-                downloaded_file = temp_file
-
-        # 3. Резервный yt-dlp
-        if not downloaded_file:
-            downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
+        # Скачиваем через надежный yt-dlp
+        downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
         if downloaded_file and os.path.exists(downloaded_file):
-            # Извлекаем точные габариты оригинала и подготавливаем faststart
+            # Обрабатываем пропорции и быстрый запуск
             final_file, meta = await get_video_meta_and_prepare(downloaded_file)
 
             video_input = BufferedInputFile.from_file(final_file)
@@ -3509,14 +3407,16 @@ async def handle_video_download_links(message: types.Message):
                 )
             except TelegramBadRequest:
                 await message.answer_document(document=video_input)
-    except Exception:
-        pass
+        else:
+            print(f"Не удалось скачать видео по ссылке: {video_url}")
+    except Exception as e:
+        print(f"Main handler error: {e}")
     finally:
-        # Останавливаем фоновый индикатор отправки
+        # Выключаем статус отправки
         action_task.cancel()
         
-        # Очистка временных файлов
-        for path in [downloaded_file, final_file, temp_file]:
+        # Очистка файлов
+        for path in [downloaded_file, final_file]:
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
@@ -3527,11 +3427,20 @@ async def handle_video_download_links(message: types.Message):
 # =========================================================
 
 async def main():
-    init_db()
+    try:
+        init_db()
+    except Exception:
+        pass
+        
     bot_info = await bot.get_me()
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
-    asyncio.create_task(auto_clean_temp_files())
+    
+    try:
+        asyncio.create_task(auto_clean_temp_files())
+    except Exception:
+        pass
+        
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
     try:
         await dp.start_polling(bot)
