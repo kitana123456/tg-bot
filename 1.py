@@ -3423,6 +3423,233 @@ async def handle_video_download_links(message: types.Message):
 
 
 # =========================================================
+
+# INSTAGRAM — БЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО
+
+# =========================================================
+
+def extract_instagram_url(text: str) -> Optional[str]:
+if not text:
+return None
+
+```
+match = re.search(
+    r'https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/[^\s<>"]+',
+    text,
+    re.IGNORECASE
+)
+
+if not match:
+    return None
+
+return match.group(0).rstrip(".,!?)]}>")
+```
+
+def download_instagram_sync(
+url: str,
+output_template: str
+) -> Optional[str]:
+
+```
+ydl_opts = {
+    "outtmpl": output_template,
+
+    "noplaylist": True,
+
+    # Максимально качественный вариант
+    "format": "bestvideo+bestaudio/best",
+
+    # Если видео и аудио раздельные — объединить
+    "merge_output_format": "mp4",
+
+    # Ускорение
+    "concurrent_fragment_downloads": 8,
+    "buffersize": 1024 * 1024,
+
+    "quiet": True,
+    "no_warnings": True,
+
+    # Лимит размера
+    "max_filesize": 150 * 1024 * 1024,
+
+    "nocheckcertificate": True,
+
+    # Не выполнять лишнюю обработку
+    "postprocessors": [],
+}
+
+try:
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+
+        info = ydl.extract_info(
+            url,
+            download=True
+        )
+
+        if not info:
+            return None
+
+        # Проверяем фактический путь скачанного файла
+        requested = info.get("requested_downloads")
+
+        if requested:
+            for item in requested:
+
+                filepath = item.get("filepath")
+
+                if filepath and os.path.exists(filepath):
+                    return filepath
+
+        filename = ydl.prepare_filename(info)
+
+        if os.path.exists(filename):
+            return filename
+
+        base, _ = os.path.splitext(filename)
+
+        for ext in (
+            ".mp4",
+            ".mkv",
+            ".webm"
+        ):
+
+            filepath = base + ext
+
+            if os.path.exists(filepath):
+                return filepath
+
+except Exception as e:
+
+    print(
+        f"[INSTAGRAM] Ошибка yt-dlp: {e}"
+    )
+
+return None
+```
+
+@dp.message(F.text)
+async def instagram_downloader(
+message: types.Message
+):
+
+```
+url = extract_instagram_url(
+    message.text
+)
+
+if not url:
+    return
+
+print(
+    f"[INSTAGRAM] Ссылка: {url}"
+)
+
+os.makedirs(
+    TEMP_PHOTOS_DIR,
+    exist_ok=True
+)
+
+output_template = os.path.join(
+    TEMP_PHOTOS_DIR,
+    (
+        f"instagram_"
+        f"{message.from_user.id}_"
+        f"%(id)s.%(ext)s"
+    )
+)
+
+status = await message.answer(
+    "Скачиваю видео..."
+)
+
+downloaded_file = None
+
+try:
+
+    # Скачивание не блокирует Telegram-бота
+    downloaded_file = await asyncio.to_thread(
+        download_instagram_sync,
+        url,
+        output_template
+    )
+
+    if not downloaded_file:
+
+        await status.edit_text(
+            "Не удалось скачать видео."
+        )
+
+        return
+
+    if not os.path.isfile(
+        downloaded_file
+    ):
+
+        await status.edit_text(
+            "Скачанный файл не найден."
+        )
+
+        return
+
+    # Сразу отправляем готовый файл
+    video = FSInputFile(
+        downloaded_file,
+        filename="instagram.mp4"
+    )
+
+    await message.answer_video(
+        video=video,
+        supports_streaming=True
+    )
+
+    try:
+        await status.delete()
+    except Exception:
+        pass
+
+    print(
+        "[INSTAGRAM] Видео отправлено"
+    )
+
+except Exception as e:
+
+    print(
+        f"[INSTAGRAM] Ошибка: {e}"
+    )
+
+    try:
+
+        await status.edit_text(
+            f"Ошибка:\n"
+            f"<code>{str(e)[:1000]}</code>",
+            parse_mode="HTML"
+        )
+
+    except Exception:
+        pass
+
+finally:
+
+    if downloaded_file:
+
+        try:
+
+            if os.path.exists(
+                downloaded_file
+            ):
+                os.remove(
+                    downloaded_file
+                )
+
+        except Exception as e:
+
+            print(
+                f"[INSTAGRAM] Ошибка удаления: {e}"
+            )
+```
+
+
+# =========================================================
 # ЗАПУСК
 # =========================================================
 
