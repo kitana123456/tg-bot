@@ -3366,7 +3366,6 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
 
 
 async def download_vk_video_direct(url: str, output_path: str) -> bool:
-    """Прямое скачивание видео и клипов ВКонтакте"""
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 VKClient/8.58",
         "Accept": "*/*"
@@ -3407,7 +3406,6 @@ async def download_vk_video_direct(url: str, output_path: str) -> bool:
 
 
 async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
-    """Прямое скачивание YouTube (Shorts и видео) в обход Sign In"""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "*/*"
@@ -3415,7 +3413,6 @@ async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
     video_id = extract_youtube_video_id(url)
 
     async with aiohttp.ClientSession() as session:
-        # Способ 1: Прямые потоки через Invidious API
         if video_id:
             invidious_nodes = [
                 f"https://invidious.privacydev.net/api/v1/videos/{video_id}",
@@ -3430,7 +3427,6 @@ async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
                             direct_url = None
                             format_streams = data.get("formatStreams", [])
                             if format_streams:
-                                # Берем лучшее доступное видео со звуком
                                 direct_url = format_streams[-1].get("url")
 
                             if direct_url:
@@ -3446,7 +3442,6 @@ async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
                 except Exception:
                     continue
 
-        # Способ 2: Cobalt API
         cobalt_nodes = [
             "https://co.wuk.sh",
             "https://api.cobalt.tools",
@@ -3542,13 +3537,22 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
 
 
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
-    is_instagram = "instagram.com" in url.lower() or "instagr.am" in url.lower()
+    is_instagram = any(x in url.lower() for x in ["instagram.com", "instagr.am"])
     is_vk = any(x in url.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru"])
     is_youtube = any(x in url.lower() for x in ["youtube.com", "youtu.be"])
+    is_bilibili = any(x in url.lower() for x in ["bilibili.com", "b23.tv"])
 
-    clean_url = url.split("?")[0] if is_instagram else url
+    clean_url = url.split("?")[0] if (is_instagram or is_bilibili) else url
 
-    if is_instagram or is_vk:
+    headers = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+    }
+
+    if is_bilibili:
+        headers['Referer'] = 'https://www.bilibili.com/'
+        fmt_string = 'bestvideo+bestaudio/best'
+    elif is_instagram or is_vk:
+        headers['X-IG-App-ID'] = '936619743392459'
         fmt_string = 'best[ext=mp4]/best'
     elif is_youtube:
         fmt_string = 'best[height<=720][ext=mp4]/best[ext=mp4]/best'
@@ -3564,16 +3568,15 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
         'no_warnings': True,
         'nocheckcertificate': True,
         'concurrent_fragment_downloads': 8,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            'X-IG-App-ID': '936619743392459'
-        },
-        'extractor_args': {'youtube': {'player_client': ['ios', 'android', 'web']}},
+        'http_headers': headers,
         'postprocessor_args': {
             'merger': ['-c', 'copy', '-movflags', '+faststart'],
             'video-remuxer': ['-c', 'copy', '-movflags', '+faststart'],
         },
     }
+
+    if is_youtube:
+        ydl_opts['extractor_args'] = {'youtube': {'player_client': ['ios', 'android', 'web']}}
 
     proxy_str = get_ytdlp_proxy_str()
     if proxy_str:
@@ -3604,7 +3607,7 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
             return None
 
 
-# --- УНИВЕРСАЛЬНЫЙ ХЭНДЛЕР ДЛЯ ВСЕХ ВИДЕО ---
+# --- УНИВЕРСАЛЬНЫЙ ХЭНДЛЕР ДЛЯ ВСЕХ ВИДЕО (ИНСТА, ТИКТОК, ВК, ЮТУБ, БИЛИБИЛИ) ---
 @dp.message(F.text & ~F.state)
 async def handle_video_download_links(message: types.Message):
     video_url = extract_supported_video_url(message.text)
@@ -3657,7 +3660,7 @@ async def handle_video_download_links(message: types.Message):
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
-        # 5. Резервный универсальный загрузчик
+        # 5. Bilibili и другие сервисы через оптимизированный yt-dlp с Referer
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
@@ -3682,6 +3685,37 @@ async def handle_video_download_links(message: types.Message):
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
+
+
+# =========================================================
+# ЗАПУСК
+# =========================================================
+
+async def main():
+    try:
+        init_db()
+    except Exception:
+        pass
+
+    bot_info = await bot.get_me()
+    global BOT_USERNAME
+    BOT_USERNAME = bot_info.username
+
+    try:
+        asyncio.create_task(auto_clean_temp_files())
+    except Exception:
+        pass
+
+    print(f"Бот @{BOT_USERNAME} успешно запущен.")
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
 
 
 # =========================================================
