@@ -3234,83 +3234,98 @@ async def keep_upload_action(chat_id: int):
         pass
 
 
-def decode_snapsave_token(data_str: str) -> Optional[str]:
-    """Декодер обфусцированных ссылок SnapSave / SaveIG"""
-    try:
-        match = re.search(r'data-src="([^"]+)"', data_str) or re.search(r'href="([^"]+)"[^>]*class="[^"]*button', data_str)
-        if match:
-            return match.group(1).replace("&amp;", "&")
-    except Exception:
-        pass
-    return None
+def extract_instagram_shortcode(url: str) -> Optional[str]:
+    match = re.search(r'/(?:reel|p|tv|reels)/([A-Za-z0-9_-]+)', url)
+    return match.group(1) if match else None
 
 
 async def download_instagram_direct(url: str, output_path: str) -> bool:
-    clean_url = url.split("?")[0]
+    shortcode = extract_instagram_shortcode(url)
+    if not shortcode:
+        return False
+
+    clean_url = f"https://www.instagram.com/p/{shortcode}/"
     
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "application/json, text/javascript, */*; q=0.01",
-        "X-Requested-With": "XMLHttpRequest"
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 324.0.0.18.113",
+        "Accept": "*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "X-IG-App-ID": "936619743392459",
+        "X-ASBD-ID": "129477",
+        "X-Requested-With": "XMLHttpRequest",
+        "Origin": "https://www.instagram.com",
+        "Referer": "https://www.instagram.com/"
     }
 
     async with aiohttp.ClientSession() as session:
-        # Способ 1: SaveIG / SnapSave API v2
+        # Способ 1: Прямой нативный мобильный API Instagram (?__a=1&__d=dis)
         try:
-            payload = {"url": clean_url}
-            async with session.post("https://saveig.app/api/ajaxSearch", data=payload, headers=headers, timeout=7) as resp:
+            api_url = f"{clean_url}?__a=1&__d=dis"
+            async with session.get(api_url, headers=headers, timeout=6) as resp:
                 if resp.status == 200:
-                    res = await resp.json()
-                    html_data = res.get("data", "")
-                    direct_url = decode_snapsave_token(html_data)
-                    if not direct_url:
-                        vid_match = re.search(r'href="([^"]+\.mp4[^"]*)"', html_data)
-                        if vid_match:
-                            direct_url = vid_match.group(1).replace("&amp;", "&")
+                    data = await resp.json()
+                    items = data.get("items", [])
+                    if items:
+                        item = items[0]
+                        video_versions = item.get("video_versions", [])
+                        if video_versions:
+                            direct_url = video_versions[0].get("url")
+                            if direct_url:
+                                async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                                    if v_resp.status == 200:
+                                        with open(output_path, "wb") as f:
+                                            while True:
+                                                chunk = await v_resp.content.read(65536)
+                                                if not chunk: break
+                                                f.write(chunk)
+                                        if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                            return True
+        except Exception:
+            pass
+
+        # Способ 2: Нативный GraphQL с doc_id
+        try:
+            graphql_url = "https://www.instagram.com/graphql/query"
+            params = {
+                "doc_id": "8845758582119845",
+                "variables": json.dumps({
+                    "shortcode": shortcode,
+                    "fetch_tagged_user_count": None,
+                    "hoisted_comment_id": None,
+                    "hoisted_reply_id": None
+                })
+            }
+            async with session.post(graphql_url, data=params, headers=headers, timeout=6) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    media = data.get("data", {}).get("xdt_shortcode_media") or data.get("data", {}).get("shortcode_media")
+                    if media:
+                        direct_url = media.get("video_url")
+                        if direct_url:
+                            async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                                if v_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await v_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                        return True
+        except Exception:
+            pass
+
+        # Способ 3: Открытый прокси-сервер Rapid API
+        try:
+            async with session.get(f"https://api.vkrdown.com/web/download.php?v=v2&url=https://www.instagram.com/reel/{shortcode}/", headers=headers, timeout=6) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    direct_url = None
+                    if isinstance(data.get("data"), dict):
+                        downloads = data["data"].get("downloads", [])
+                        if downloads:
+                            direct_url = downloads[0].get("url")
                     if direct_url:
-                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
-                            if v_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await v_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                    return True
-        except Exception:
-            pass
-
-        # Способ 2: SnapInsta Web API Gateway
-        try:
-            payload = {"url": clean_url, "action": "post"}
-            async with session.post("https://snapinsta.app/action.php", data=payload, headers=headers, timeout=7) as resp:
-                if resp.status == 200:
-                    html_data = await resp.text()
-                    vid_match = re.search(r'href="([^"]+\.mp4[^"]*)"', html_data) or re.search(r'href="([^"]+)"[^>]*class="[^"]*download-media', html_data)
-                    if vid_match:
-                        direct_url = vid_match.group(1).replace("&amp;", "&")
-                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
-                            if v_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await v_resp.content.read(65536)
-                                        if not chunk: break
-                                        f.write(chunk)
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                    return True
-        except Exception:
-            pass
-
-        # Способ 3: FastDL Pro Direct
-        try:
-            fast_payload = {"url": clean_url, "lang_code": "en"}
-            async with session.post("https://fastdl.app/c/", data=fast_payload, headers=headers, timeout=7) as resp:
-                if resp.status == 200:
-                    html_data = await resp.text()
-                    vid_match = re.search(r'href="([^"]+)"[^>]*class="[^"]*button--filled', html_data)
-                    if vid_match:
-                        direct_url = vid_match.group(1).replace("&amp;", "&")
-                        async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
+                        async with session.get(direct_url, timeout=25) as v_resp:
                             if v_resp.status == 200:
                                 with open(output_path, "wb") as f:
                                     while True:
@@ -3330,7 +3345,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
     target_file = input_path
 
-    # Faststart для моментального запуска в плеере
+    # Faststart
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
@@ -3343,7 +3358,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     except Exception:
         pass
 
-    # Точные пропорции
+    # Пропорции
     try:
         cmd = [
             "ffprobe", "-v", "error",
