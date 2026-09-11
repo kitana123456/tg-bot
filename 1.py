@@ -3365,6 +3365,7 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
 
 
 async def download_vk_video_direct(url: str, output_path: str) -> bool:
+    """Прямое скачивание видео и клипов ВКонтакте в максимальном качестве"""
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 VKClient/8.58",
         "Accept": "*/*"
@@ -3470,6 +3471,10 @@ async def download_youtube_direct_stream(url: str, output_path: str) -> bool:
 
 
 async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
+    """
+    Применяет faststart и вычисляет реальные дисплейные пропорции (DAR) видео, 
+    чтобы вертикальные клипы из ВК и Shorts не сплющивались на смартфонах.
+    """
     meta = {"width": None, "height": None, "duration": None}
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
     target_file = input_path
@@ -3490,7 +3495,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
         cmd = [
             "ffprobe", "-v", "error",
             "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "-show_entries", "stream=width,height,duration,sample_aspect_ratio,display_aspect_ratio:stream_tags=rotate:stream_side_data=rotation:format=duration",
             "-of", "json",
             target_file
         ]
@@ -3509,6 +3514,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 w = int(v.get("width") or 0)
                 h = int(v.get("height") or 0)
 
+                # Проверяем поворот матрицы
                 rot = 0
                 tags = v.get("tags", {})
                 if "rotate" in tags:
@@ -3521,6 +3527,18 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
 
                 if abs(rot) in [90, 270]:
                     w, h = h, w
+
+                # Корректировка пропорций при искажённом SAR/DAR
+                dar = v.get("display_aspect_ratio")
+                if dar and ":" in dar:
+                    try:
+                        dar_w, dar_h = map(float, dar.split(":"))
+                        if dar_h > 0:
+                            calculated_w = int(h * (dar_w / dar_h))
+                            if abs(calculated_w - w) > 10:
+                                w = calculated_w
+                    except Exception:
+                        pass
 
                 if w > 0 and h > 0:
                     meta["width"] = w
@@ -3550,7 +3568,9 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
     if is_bilibili:
         headers['Referer'] = 'https://www.bilibili.com/'
         fmt_string = 'bestvideo+bestaudio/best'
-    elif is_instagram or is_vk:
+    elif is_vk:
+        fmt_string = 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+    elif is_instagram:
         headers['X-IG-App-ID'] = '936619743392459'
         fmt_string = 'best[ext=mp4]/best'
     elif is_youtube:
@@ -3606,7 +3626,7 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
             return None
 
 
-# --- УНИВЕРСАЛЬНЫЙ ХЭНДЛЕР ДЛЯ ВСЕХ ВИДЕО (ИНСТА, ТИКТОК, ВК, ЮТУБ, БИЛИБИЛИ) ---
+# --- УНИВЕРСАЛЬНЫЙ ХЭНДЛЕР ДЛЯ ВСЕХ ВИДЕО ---
 @dp.message(F.text & ~F.state)
 async def handle_video_download_links(message: types.Message):
     video_url = extract_supported_video_url(message.text)
@@ -3641,7 +3661,7 @@ async def handle_video_download_links(message: types.Message):
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
                 
-        # 2. VK
+        # 2. VK (ВКонтакте видео и клипы с сохранением пропорций)
         elif is_vk:
             ok = await download_vk_video_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
@@ -3659,7 +3679,7 @@ async def handle_video_download_links(message: types.Message):
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
-        # 5. Bilibili и другие сервисы через оптимизированный yt-dlp с Referer
+        # 5. Bilibili и другие сервисы
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
 
