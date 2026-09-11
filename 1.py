@@ -3715,34 +3715,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
-
-# =========================================================
-# ЗАПУСК
-# =========================================================
-
-async def main():
-    try:
-        init_db()
-    except Exception:
-        pass
-
-    bot_info = await bot.get_me()
-    global BOT_USERNAME
-    BOT_USERNAME = bot_info.username
-
-    try:
-        asyncio.create_task(auto_clean_temp_files())
-    except Exception:
-        pass
-
-    print(f"Бот @{BOT_USERNAME} успешно запущен.")
-    try:
-        await dp.start_polling(bot)
-    finally:
-        await bot.session.close()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
