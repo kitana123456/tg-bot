@@ -3229,18 +3229,6 @@ def extract_supported_video_url(text: str) -> Optional[str]:
     return None
 
 
-def get_ytdlp_proxy_str() -> Optional[str]:
-    try:
-        p = get_random_proxy()
-        if not p:
-            return None
-        proto, ip, port, _, user, password = p
-        auth = f"{user}:{password}@" if user and password else ""
-        return f"{proto}://{auth}{ip}:{port}"
-    except Exception:
-        return None
-
-
 async def keep_upload_action(chat_id: int):
     try:
         while True:
@@ -3256,51 +3244,71 @@ def extract_instagram_shortcode(url: str) -> Optional[str]:
 
 
 async def download_instagram_direct(url: str, output_path: str) -> bool:
-    instances = [
-        "https://api.cobalt.tools",
-        "https://cobalt-api.kwiatekm.tokyo",
-        "https://co.wuk.sh"
-    ]
+    """
+    Прямое скачивание Instagram без использования yt-dlp.
+    Использует несколько надежных API шлюзов + GraphQL.
+    """
+    shortcode = extract_instagram_shortcode(url)
     
     headers = {
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*"
     }
 
     async with aiohttp.ClientSession() as session:
-        for api_base in instances:
+        # Способ 1: Прямой опрос GraphQL Instagram
+        if shortcode:
             try:
-                payload = {"url": url, "videoQuality": "max"}
-                async with session.post(f"{api_base}/", json=payload, headers=headers, timeout=6) as resp:
+                graphql_headers = {
+                    "User-Agent": headers["User-Agent"],
+                    "Accept": "*/*",
+                    "X-IG-App-ID": "936619743392459",
+                    "X-ASBD-ID": "198387",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Referer": "https://www.instagram.com/",
+                    "Sec-Fetch-Site": "same-origin"
+                }
+                params = {
+                    "doc_id": "8845758582119845",
+                    "variables": json.dumps({
+                        "shortcode": shortcode,
+                        "fetch_tagged_user_count": None,
+                        "hoisted_comment_id": None,
+                        "hoisted_reply_id": None
+                    })
+                }
+                async with session.post("https://www.instagram.com/graphql/query", data=params, headers=graphql_headers, timeout=5) as resp:
                     if resp.status == 200:
                         data = await resp.json()
-                        direct_url = data.get("url")
-                        
-                        if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
-                            direct_url = data["picker"][0].get("url")
-                            
-                        if direct_url:
-                            async with session.get(direct_url, headers={"User-Agent": headers["User-Agent"]}, timeout=25) as v_resp:
-                                if v_resp.status == 200:
-                                    with open(output_path, "wb") as f:
-                                        while True:
-                                            chunk = await v_resp.content.read(65536)
-                                            if not chunk:
-                                                break
-                                            f.write(chunk)
-                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
-                                        return True
+                        media = data.get("data", {}).get("xdt_shortcode_media") or data.get("data", {}).get("shortcode_media")
+                        if media:
+                            vid_url = media.get("video_url")
+                            if not vid_url and "edge_sidecar_to_children" in media:
+                                edges = media["edge_sidecar_to_children"].get("edges", [])
+                                if edges:
+                                    vid_url = edges[0].get("node", {}).get("video_url")
+                            if vid_url:
+                                async with session.get(vid_url, headers=headers, timeout=25) as v_resp:
+                                    if v_resp.status == 200:
+                                        with open(output_path, "wb") as f:
+                                            while True:
+                                                chunk = await v_resp.content.read(65536)
+                                                if not chunk: break
+                                                f.write(chunk)
+                                        if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                            return True
             except Exception:
-                continue
-                
+                pass
+
+        # Способ 2: DDInstagram
         try:
             dd_url = url.split("?")[0].replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
-            async with session.get(dd_url, headers={"User-Agent": headers["User-Agent"]}, timeout=5) as resp:
+            async with session.get(dd_url, headers=headers, timeout=5) as resp:
                 if resp.status == 200:
                     html = await resp.text()
                     match = re.search(r'<meta property="og:video" content="([^"]+)"', html) or \
-                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html)
+                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html) or \
+                            re.search(r'src="([^"]+\.mp4[^"]*)"', html)
                     if match:
                         direct_url = match.group(1).replace("&amp;", "&")
                         async with session.get(direct_url, timeout=25) as v_resp:
@@ -3308,13 +3316,40 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
                                 with open(output_path, "wb") as f:
                                     while True:
                                         chunk = await v_resp.content.read(65536)
-                                        if not chunk:
-                                            break
+                                        if not chunk: break
                                         f.write(chunk)
                                 if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
                                     return True
         except Exception:
             pass
+
+        # Способ 3: Cobalt API инстансы
+        cobalt_instances = [
+            "https://api.cobalt.tools",
+            "https://cobalt-api.kwiatekm.tokyo",
+            "https://co.wuk.sh"
+        ]
+        for api_base in cobalt_instances:
+            try:
+                payload = {"url": url, "videoQuality": "max"}
+                async with session.post(f"{api_base}/", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        direct_url = data.get("url")
+                        if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
+                            direct_url = data["picker"][0].get("url")
+                        if direct_url:
+                            async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
+                                if v_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await v_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                        return True
+            except Exception:
+                continue
 
     return False
 
@@ -3385,51 +3420,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     return target_file, meta
 
 
-def download_video_sync_fallback(url: str, output_template: str) -> Optional[str]:
-    ydl_opts = {
-        'outtmpl': output_template,
-        'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-        'noplaylist': True,
-        'max_filesize': 150 * 1024 * 1024,
-        'quiet': True,
-        'no_warnings': True,
-        'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 8,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
-            'X-IG-App-ID': '936619743392459'
-        }
-    }
-
-    proxy_str = get_ytdlp_proxy_str()
-    if proxy_str:
-        ydl_opts['proxy'] = proxy_str
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        try:
-            info = ydl.extract_info(url, download=True)
-            if not info:
-                return None
-
-            if 'requested_downloads' in info and info['requested_downloads']:
-                req_path = info['requested_downloads'][0].get('filepath')
-                if req_path and os.path.exists(req_path):
-                    return req_path
-
-            filename = ydl.prepare_filename(info)
-            if os.path.exists(filename):
-                return filename
-
-            base, _ = os.path.splitext(filename)
-            for ext in ['.mp4', '.mkv', '.webm']:
-                if os.path.exists(base + ext):
-                    return base + ext
-
-            return filename if os.path.exists(filename) else None
-        except Exception:
-            return None
-
-
 @dp.message(F.text)
 async def handle_video_download_links(message: types.Message):
     video_url = extract_supported_video_url(message.text)
@@ -3449,7 +3439,6 @@ async def handle_video_download_links(message: types.Message):
 
     timestamp = int(datetime.now().timestamp())
     temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
-    output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
     downloaded_file = None
     final_file = None
@@ -3458,9 +3447,6 @@ async def handle_video_download_links(message: types.Message):
         ok = await download_instagram_direct(video_url, temp_file)
         if ok and os.path.exists(temp_file):
             downloaded_file = temp_file
-
-        if not downloaded_file:
-            downloaded_file = await asyncio.to_thread(download_video_sync_fallback, video_url, output_template)
 
         if downloaded_file and os.path.exists(downloaded_file):
             final_file, meta = await get_video_meta_and_prepare(downloaded_file)
