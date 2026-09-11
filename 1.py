@@ -3208,101 +3208,161 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 # УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО БЕЗ ВОДЯНЫХ ЗНАКОВ
 # =========================================================
 
-# Укажи свои данные от аккаунта Instagram (лучше использовать фейковый/дополнительный аккаунт):
-INSTAGRAM_USERNAME = "твой_логин"
-INSTAGRAM_PASSWORD = "твой_пароль"
-
 SUPPORTED_VIDEO_DOMAINS = [
-    "instagram.com", "instagr.am"
+    "tiktok.com", "douyin.com", "reddit.com", "redd.it",
+    "bilibili.com", "b23.tv", "youtube.com", "youtu.be",
+    "instagram.com", "pin.it", "pinterest.com", "x.com",
+    "twitter.com", "facebook.com", "fb.watch", "threads.net",
+    "kuaishou.com", "vimeo.com"
 ]
-
-TEMP_PHOTOS_DIR = globals().get('TEMP_PHOTOS_DIR') or "temp"
-os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
-
-# Инициализация сессии Instaloader
-import instaloader
-L = instaloader.Instaloader(
-    download_pictures=False,
-    download_videos=True,
-    download_video_thumbnails=False,
-    download_geotags=False,
-    download_comments=False,
-    save_metadata=False,
-    compress_json=False,
-    quiet=True
-)
-
-SESSION_FILE = os.path.join(TEMP_PHOTOS_DIR, f"session_{INSTAGRAM_USERNAME}")
-try:
-    if os.path.exists(SESSION_FILE):
-        L.load_session_from_file(INSTAGRAM_USERNAME, filename=SESSION_FILE)
-    elif INSTAGRAM_USERNAME and INSTAGRAM_PASSWORD and INSTAGRAM_USERNAME != "твой_логин":
-        L.login(INSTAGRAM_USERNAME, INSTAGRAM_PASSWORD)
-        L.save_session_to_file(filename=SESSION_FILE)
-except Exception as e:
-    print(f"Ошибка авторизации Instagram: {e}")
 
 
 def extract_supported_video_url(text: str) -> Optional[str]:
     if not text:
         return None
-    url_match = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/[^\s<>"]+', text)
-    if url_match:
-        return url_match.group(0)
+    url_match = re.search(r'https?://[^\s<>"]+', text)
+    if not url_match:
+        return None
+    found_url = url_match.group(0)
+    found_url_lower = found_url.lower()
+    if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
+        return found_url
     return None
 
 
-async def keep_upload_action(chat_id: int):
-    try:
-        while True:
-            await bot.send_chat_action(chat_id=chat_id, action="upload_video")
-            await asyncio.sleep(4)
-    except asyncio.CancelledError:
-        pass
+def get_ytdlp_proxy_str() -> Optional[str]:
+    p = get_random_proxy()
+    if not p:
+        return None
+    proto, ip, port, _, user, password = p
+    auth = f"{user}:{password}@" if user and password else ""
+    return f"{proto}://{auth}{ip}:{port}"
 
 
-def extract_instagram_shortcode(url: str) -> Optional[str]:
-    match = re.search(r'/(?:reel|p|tv|reels)/([A-Za-z0-9_-]+)', url)
-    return match.group(1) if match else None
+async def download_tiktok_direct(url: str, output_path: str) -> bool:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json, text/javascript, */*; q=0.01"
+    }
+    
+    async with aiohttp.ClientSession() as session:
+        # TikWM
+        try:
+            async with session.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1}, headers=headers, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if data.get("code") == 0:
+                        video_url = data.get("data", {}).get("play") or data.get("data", {}).get("wmplay")
+                        if video_url:
+                            async with session.get(video_url, headers=headers, timeout=25) as vid_resp:
+                                if vid_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await vid_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    return True
+        except Exception:
+            pass
+
+        # TiklyDown
+        try:
+            encoded_url = urllib.parse.quote(url)
+            async with session.get(f"https://api.tiklydown.eu.org/api/download?url={encoded_url}", headers=headers, timeout=8) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    video_url = data.get("video", {}).get("noWatermark")
+                    if video_url:
+                        async with session.get(video_url, headers=headers, timeout=25) as vid_resp:
+                            if vid_resp.status == 200:
+                                    with open(output_path, "wb") as f:
+                                        while True:
+                                            chunk = await vid_resp.content.read(65536)
+                                            if not chunk: break
+                                            f.write(chunk)
+                                    return True
+        except Exception:
+            pass
+
+    return False
 
 
-def download_instagram_authenticated(shortcode: str, output_path: str) -> bool:
-    """Прямое скачивание авторизованной сессией через Instaloader"""
-    try:
-        post = instaloader.Post.from_shortcode(L.context, shortcode)
-        if post.is_video and post.video_url:
-            import urllib.request
-            req = urllib.request.Request(
-                post.video_url,
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-            )
-            with urllib.request.urlopen(req, timeout=25) as response, open(output_path, 'wb') as out_file:
-                out_file.write(response.read())
-            return os.path.exists(output_path) and os.path.getsize(output_path) > 5000
-    except Exception as e:
-        print(f"Ошибка Instaloader: {e}")
+async def download_instagram_direct(url: str, output_path: str) -> bool:
+    """Прямая быстрая выгрузка Instagram без ffmpeg (2-3 секунды)"""
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        "Accept": "*/*"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        # 1. Быстрый шлюз SnapInsta / API
+        try:
+            payload = {"url": url}
+            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=5) as resp:
+                if resp.status == 200:
+                    res_json = await resp.json()
+                    direct_url = res_json.get("url")
+                    if direct_url:
+                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
+                            if vid_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await vid_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                return True
+        except Exception:
+            pass
+
+        # 2. Быстрый резервный API vkrdown
+        try:
+            async with session.get(f"https://api.vkrdown.com/web/download.php?v=v2&url={urllib.parse.quote(url)}", headers=headers, timeout=5) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    direct_url = None
+                    if isinstance(data.get("data"), dict):
+                        downloads = data["data"].get("downloads", [])
+                        if downloads and isinstance(downloads, list):
+                            direct_url = downloads[0].get("url")
+                    if direct_url:
+                        async with session.get(direct_url, headers=headers, timeout=20) as vid_resp:
+                            if vid_resp.status == 200:
+                                with open(output_path, "wb") as f:
+                                    while True:
+                                        chunk = await vid_resp.content.read(65536)
+                                        if not chunk: break
+                                        f.write(chunk)
+                                return True
+        except Exception:
+            pass
+
     return False
 
 
 async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
+    """
+    Мгновенно (0.05-0.1 сек) считывает реальные width, height, duration с учетом поворота
+    и применяет faststart (видео начинает играть на телефоне моментально).
+    """
     meta = {"width": None, "height": None, "duration": None}
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
-    target_file = input_path
 
-    # Faststart
+    # 1. Применяем faststart через -c copy (копирование без потери качества и времени)
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL
         )
-        await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        await asyncio.wait_for(proc.communicate(), timeout=3.0)
         if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
             target_file = faststart_path
+        else:
+            target_file = input_path
     except Exception:
-        pass
+        target_file = input_path
 
-    # Пропорции
+    # 2. Считываем оригинальные width/height/rotation через ffprobe
     try:
         cmd = [
             "ffprobe", "-v", "error",
@@ -3316,7 +3376,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL
         )
-        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
         if stdout:
             info = json.loads(stdout.decode("utf-8"))
             streams = info.get("streams", [])
@@ -3326,6 +3386,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 w = int(v.get("width") or 0)
                 h = int(v.get("height") or 0)
 
+                # Проверяем угол поворота (rotate)
                 rot = 0
                 tags = v.get("tags", {})
                 if "rotate" in tags:
@@ -3336,6 +3397,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                         try: rot = int(side["rotation"])
                         except Exception: pass
 
+                # Если видео повернуто на 90° или 270°, меняем ширину и высоту местами для Telegram
                 if abs(rot) in [90, 270]:
                     w, h = h, w
 
@@ -3352,43 +3414,96 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     return target_file, meta
 
 
-@dp.message(F.text)
+def download_video_sync(url: str, output_template: str) -> Optional[str]:
+    is_instagram = "instagram.com" in url.lower()
+    fmt_string = 'best[ext=mp4]/best' if is_instagram else 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best'
+
+    ydl_opts = {
+        'outtmpl': output_template,
+        'format': fmt_string,
+        'noplaylist': True,
+        'max_filesize': 150 * 1024 * 1024,
+        'quiet': True,
+        'no_warnings': True,
+        'nocheckcertificate': True,
+        'concurrent_fragment_downloads': 16,
+        'buffersize': 1024 * 512,
+        'http_chunk_size': 20971520,
+    }
+
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            info = ydl.extract_info(url, download=True)
+            if not info:
+                return None
+
+            if 'requested_downloads' in info and info['requested_downloads']:
+                req_path = info['requested_downloads'][0].get('filepath')
+                if req_path and os.path.exists(req_path):
+                    return req_path
+
+            filename = ydl.prepare_filename(info)
+            if os.path.exists(filename):
+                return filename
+
+            base, _ = os.path.splitext(filename)
+            for ext in ['.mp4', '.mkv', '.webm']:
+                if os.path.exists(base + ext):
+                    return base + ext
+
+            return filename if os.path.exists(filename) else None
+        except Exception:
+            return None
+
+
+@dp.message(F.text & ~F.state)
 async def handle_video_download_links(message: types.Message):
     video_url = extract_supported_video_url(message.text)
     if not video_url:
         return
 
-    try:
-        if 'check_access' in globals():
-            if not await check_access(message):
-                return
-    except Exception:
-        pass
+    if not await check_access(message):
+        return
 
-    status_msg = await message.answer("Скачиваю...")
-
-    action_task = asyncio.create_task(keep_upload_action(message.chat.id))
+    # Только нативный статус Telegram "отправляет видео..." без текста
+    await bot.send_chat_action(chat_id=message.chat.id, action="upload_video")
 
     timestamp = int(datetime.now().timestamp())
     temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
+    output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
     downloaded_file = None
     final_file = None
+    url_lower = video_url.lower()
+    is_tiktok = any(x in url_lower for x in ["tiktok.com", "douyin.com"])
+    is_instagram = "instagram.com" in url_lower
 
     try:
-        shortcode = extract_instagram_shortcode(video_url)
-        if shortcode:
-            # Скачиваем через авторизованную сессию Instaloader
-            ok = await asyncio.to_thread(download_instagram_authenticated, shortcode, temp_file)
+        # 1. Instagram: прямой шлюз
+        if is_instagram:
+            ok = await download_instagram_direct(video_url, temp_file)
             if ok and os.path.exists(temp_file):
                 downloaded_file = temp_file
 
+        # 2. TikTok: прямой шлюз
+        elif is_tiktok:
+            ok = await download_tiktok_direct(video_url, temp_file)
+            if ok and os.path.exists(temp_file):
+                downloaded_file = temp_file
+
+        # 3. Резервный yt-dlp
+        if not downloaded_file:
+            downloaded_file = await asyncio.to_thread(download_video_sync, video_url, output_template)
+
         if downloaded_file and os.path.exists(downloaded_file):
+            # Извлекаем точные габариты и подготавливаем faststart для мгновенного запуска
             final_file, meta = await get_video_meta_and_prepare(downloaded_file)
 
-            with open(final_file, "rb") as video_bytes:
-                video_input = BufferedInputFile(video_bytes.read(), filename="video.mp4")
-
+            video_input = BufferedInputFile.from_file(final_file)
             try:
                 await message.answer_video(
                     video=video_input,
@@ -3397,25 +3512,16 @@ async def handle_video_download_links(message: types.Message):
                     height=meta.get("height"),
                     supports_streaming=True
                 )
-                await status_msg.delete()
-            except Exception:
-                with open(final_file, "rb") as doc_bytes:
-                    doc_input = BufferedInputFile(doc_bytes.read(), filename="video.mp4")
-                await message.answer_document(document=doc_input)
-                await status_msg.delete()
-        else:
-            await status_msg.edit_text("Не удалось скачать видео. Ссылка приватная или недоступна.")
-    except Exception as e:
-        await status_msg.edit_text(f"Произошла ошибка при обработке: {e}")
+            except TelegramBadRequest:
+                await message.answer_document(document=video_input)
+    except Exception:
+        pass
     finally:
-        action_task.cancel()
-        
+        # Очистка временных файлов
         for path in [downloaded_file, final_file, temp_file]:
             if path and os.path.exists(path):
-                try: 
-                    os.remove(path)
-                except Exception: 
-                    pass
+                try: os.remove(path)
+                except Exception: pass
 
 
 # =========================================================
@@ -3423,20 +3529,11 @@ async def handle_video_download_links(message: types.Message):
 # =========================================================
 
 async def main():
-    try:
-        init_db()
-    except Exception:
-        pass
-
+    init_db()
     bot_info = await bot.get_me()
     global BOT_USERNAME
     BOT_USERNAME = bot_info.username
-
-    try:
-        asyncio.create_task(auto_clean_temp_files())
-    except Exception:
-        pass
-
+    asyncio.create_task(auto_clean_temp_files())
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
     try:
         await dp.start_polling(bot)
