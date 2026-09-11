@@ -3219,9 +3219,13 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 def extract_supported_video_url(text: str) -> Optional[str]:
     if not text:
         return None
-    url_match = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/[^\s<>"]+', text)
+    url_match = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/(?:reel|p|tv|reels)/([A-Za-z0-9_-]+)', text)
     if url_match:
         return url_match.group(0)
+    
+    url_match_fallback = re.search(r'https?://(?:www\.)?(?:instagram\.com|instagr\.am)/[^\s<>"]+', text)
+    if url_match_fallback:
+        return url_match_fallback.group(0)
     return None
 
 
@@ -3238,7 +3242,7 @@ def get_ytdlp_proxy_str() -> Optional[str]:
 
 
 async def keep_upload_action(chat_id: int):
-    """Каждые 4 секунды шлет индикатор загрузки, пока видео скачивается и обрабатывается"""
+    """Каждые 4 секунды шлет индикатор загрузки, пока видео скачивается"""
     try:
         while True:
             await bot.send_chat_action(chat_id=chat_id, action="upload_video")
@@ -3247,52 +3251,78 @@ async def keep_upload_action(chat_id: int):
         pass
 
 
+def extract_instagram_shortcode(url: str) -> Optional[str]:
+    match = re.search(r'/(?:reel|p|tv|reels)/([A-Za-z0-9_-]+)', url)
+    return match.group(1) if match else None
+
+
 async def download_instagram_direct(url: str, output_path: str) -> bool:
     """
-    Сверхбыстрое прямое скачивание видео из Instagram (2-3 секунды)
-    через метаданные ddinstagram / cobalt без блокировок хостинга.
+    Прямое скачивание Instagram через GraphQL API & зеркала без авторизации.
     """
-    clean_url = url.split("?")[0].rstrip("/")
+    shortcode = extract_instagram_shortcode(url)
+    
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "*/*"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "*/*",
+        "X-IG-App-ID": "936619743392459",
+        "X-ASBD-ID": "198387",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://www.instagram.com/",
+        "Sec-Fetch-Site": "same-origin"
     }
 
     async with aiohttp.ClientSession() as session:
-        # Способ 1: через парсинг прямого видео-потока ddinstagram
+        # Способ 1: Прямой Instagram GraphQL API (самый быстрый и оригинальное качество)
+        if shortcode:
+            try:
+                graphql_url = "https://www.instagram.com/graphql/query"
+                params = {
+                    "doc_id": "8845758582119845",
+                    "variables": json.dumps({
+                        "shortcode": shortcode,
+                        "fetch_tagged_user_count": None,
+                        "hoisted_comment_id": None,
+                        "hoisted_reply_id": None
+                    })
+                }
+                async with session.post(graphql_url, data=params, headers=headers, timeout=5) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        media_data = data.get("data", {}).get("xdt_shortcode_media") or data.get("data", {}).get("shortcode_media")
+                        if media_data:
+                            video_url = media_data.get("video_url")
+                            if not video_url and "edge_sidecar_to_children" in media_data:
+                                edges = media_data["edge_sidecar_to_children"].get("edges", [])
+                                if edges:
+                                    video_url = edges[0].get("node", {}).get("video_url")
+                                    
+                            if video_url:
+                                async with session.get(video_url, headers=headers, timeout=25) as v_resp:
+                                    if v_resp.status == 200:
+                                        with open(output_path, "wb") as f:
+                                            while True:
+                                                chunk = await v_resp.content.read(65536)
+                                                if not chunk:
+                                                    break
+                                                f.write(chunk)
+                                        if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
+                                            return True
+            except Exception:
+                pass
+
+        # Способ 2: DDInstagram Gateway
         try:
-            dd_url = clean_url.replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
-            async with session.get(dd_url, headers=headers, timeout=6) as resp:
+            dd_url = url.split("?")[0].replace("instagram.com", "ddinstagram.com").replace("instagr.am", "ddinstagram.com")
+            async with session.get(dd_url, headers={"User-Agent": headers["User-Agent"]}, timeout=5) as resp:
                 if resp.status == 200:
                     html = await resp.text()
                     match = re.search(r'<meta property="og:video" content="([^"]+)"', html) or \
-                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html)
+                            re.search(r'<meta property="twitter:player:stream" content="([^"]+)"', html) or \
+                            re.search(r'src="([^"]+\.mp4[^"]*)"', html)
                     if match:
                         direct_url = match.group(1).replace("&amp;", "&")
-                        async with session.get(direct_url, headers=headers, timeout=20) as v_resp:
-                            if v_resp.status == 200:
-                                with open(output_path, "wb") as f:
-                                    while True:
-                                        chunk = await v_resp.content.read(65536)
-                                        if not chunk:
-                                            break
-                                        f.write(chunk)
-                                if os.path.exists(output_path) and os.path.getsize(output_path) > 5000:
-                                    return True
-        except Exception:
-            pass
-
-        # Способ 2: через альтернативный Cobalt API
-        try:
-            payload = {"url": url, "videoQuality": "max"}
-            async with session.post("https://api.cobalt.tools/api/json", json=payload, headers={"Accept": "application/json", "Content-Type": "application/json"}, timeout=6) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    direct_url = data.get("url")
-                    if not direct_url and isinstance(data.get("picker"), list) and len(data["picker"]) > 0:
-                        direct_url = data["picker"][0].get("url")
-                    if direct_url:
-                        async with session.get(direct_url, headers=headers, timeout=20) as v_resp:
+                        async with session.get(direct_url, timeout=25) as v_resp:
                             if v_resp.status == 200:
                                 with open(output_path, "wb") as f:
                                     while True:
@@ -3310,27 +3340,27 @@ async def download_instagram_direct(url: str, output_path: str) -> bool:
 
 async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
     """
-    Применяет faststart через ffmpeg, считывает точные width и height
-    для предотвращения сплющивания/растягивания пропорций в плеере Telegram.
+    Применяет faststart через ffmpeg, считывает реальные width и height
+    для предотвращения искажений пропорций в плеере Telegram.
     """
     meta = {"width": None, "height": None, "duration": None}
     faststart_path = input_path.replace(".mp4", "_fast.mp4")
     target_file = input_path
 
-    # 1. Применяем faststart через ffmpeg (-c copy без пережимания)
+    # Faststart для моментального запуска видео
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL
         )
-        await asyncio.wait_for(proc.communicate(), timeout=6.0)
+        await asyncio.wait_for(proc.communicate(), timeout=5.0)
         if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
             target_file = faststart_path
     except Exception:
         pass
 
-    # 2. Получение точных размеров через ffprobe
+    # Считывание параметров через ffprobe
     try:
         cmd = [
             "ffprobe", "-v", "error",
@@ -3354,7 +3384,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                 w = int(v.get("width") or 0)
                 h = int(v.get("height") or 0)
 
-                # Проверка угла поворота матрицы (мобильная съемка)
                 rot = 0
                 tags = v.get("tags", {})
                 if "rotate" in tags:
@@ -3365,7 +3394,6 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
                         try: rot = int(side["rotation"])
                         except Exception: pass
 
-                # Если угол 90 или 270 градусов, меняем местами для Telegram
                 if abs(rot) in [90, 270]:
                     w, h = h, w
 
@@ -3383,7 +3411,7 @@ async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
 
 
 def download_video_sync_fallback(url: str, output_template: str) -> Optional[str]:
-    """Резервная загрузка через yt-dlp с маскировкой под Android Instagram Client"""
+    """Резервный yt-dlp с подменой официального App-ID Instagram"""
     ydl_opts = {
         'outtmpl': output_template,
         'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
@@ -3394,8 +3422,8 @@ def download_video_sync_fallback(url: str, output_template: str) -> Optional[str
         'nocheckcertificate': True,
         'concurrent_fragment_downloads': 8,
         'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 Instagram 324.0.0.18.113',
-            'Accept-Language': 'en-US,en;q=0.9',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+            'X-IG-App-ID': '936619743392459'
         }
     }
 
@@ -3430,12 +3458,10 @@ def download_video_sync_fallback(url: str, output_template: str) -> Optional[str
 
 @dp.message(F.text)
 async def handle_video_download_links(message: types.Message):
-    # 1. Извлечение ссылки на Instagram
     video_url = extract_supported_video_url(message.text)
     if not video_url:
         return
 
-    # 2. Безопасная проверка доступа (если есть такая функция в твоем проекте)
     try:
         if 'check_access' in globals():
             if not await check_access(message):
@@ -3443,7 +3469,6 @@ async def handle_video_download_links(message: types.Message):
     except Exception:
         pass
 
-    # 3. Запуск фонового статуса "отправляет видео"
     action_task = asyncio.create_task(keep_upload_action(message.chat.id))
 
     timestamp = int(datetime.now().timestamp())
@@ -3454,20 +3479,20 @@ async def handle_video_download_links(message: types.Message):
     final_file = None
 
     try:
-        # Способ 1: Прямое скачивание за 2-3 секунды
+        # 1. Прямая выгрузка по Instagram API (2-3 секунды)
         ok = await download_instagram_direct(video_url, temp_file)
         if ok and os.path.exists(temp_file):
             downloaded_file = temp_file
 
-        # Способ 2: Резервный yt-dlp
+        # 2. Резервный yt-dlp
         if not downloaded_file:
             downloaded_file = await asyncio.to_thread(download_video_sync_fallback, video_url, output_template)
 
-        # Отправка видео
+        # 3. Отправка пользователю
         if downloaded_file and os.path.exists(downloaded_file):
             final_file, meta = await get_video_meta_and_prepare(downloaded_file)
 
-            video_input = BufferedInputFile.from_file(final_file)
+            video_input = FSInputFile(final_file)
             try:
                 await message.answer_video(
                     video=video_input,
@@ -3481,10 +3506,8 @@ async def handle_video_download_links(message: types.Message):
     except Exception:
         pass
     finally:
-        # Отключаем индикатор статуса
         action_task.cancel()
         
-        # Удаление временных файлов
         for path in [downloaded_file, final_file, temp_file]:
             if path and os.path.exists(path):
                 try: 
