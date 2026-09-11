@@ -3271,8 +3271,7 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
 
 # --- СВЕРХБЫСТРОЕ СЖАТИЕ ВЕСА И ФИКС ПРОПОРЦИЙ ---
 async def optimize_and_compress_video(input_path: str) -> str:
-    # Защита: файлы больше 200МБ не жмем, чтобы бот не зависал на часовых видео
-    if os.path.getsize(input_path) > 200 * 1024 * 1024:
+    if os.path.getsize(input_path) > 45 * 1024 * 1024:
         return input_path
         
     compressed_path = input_path.replace(".mp4", "_opt.mp4")
@@ -3296,8 +3295,8 @@ async def optimize_and_compress_video(input_path: str) -> str:
         await asyncio.wait_for(proc.communicate(), timeout=35.0)
         if os.path.exists(compressed_path) and os.path.getsize(compressed_path) > 1000:
             return compressed_path
-    except Exception as e:
-        print(f"[FFmpeg Warning]: {e}")
+    except Exception:
+        pass
     return input_path
 
 
@@ -3382,8 +3381,8 @@ async def download_telegram_story(user_id: int, url: str, output_path: str) -> t
                     if downloaded and os.path.exists(downloaded):
                         media_type = "photo" if downloaded.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')) else "video"
                         return downloaded, media_type
-    except Exception as e:
-        print(f"[Telegram Story Error]: {e}")
+    except Exception:
+        pass
     finally:
         if should_disconnect:
             try: await client.disconnect()
@@ -3405,7 +3404,6 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
     real_url = await asyncio.to_thread(resolve_reddit_url, url)
     clean_real_url = real_url.split("?")[0].rstrip("/")
 
-    # RedLib JSON
     redlib_instances = ["https://redlib.tux.pizza", "https://redlib.catsarch.com"]
     async with aiohttp.ClientSession(headers=headers) as session:
         for r_base in redlib_instances:
@@ -3445,7 +3443,6 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
             except Exception:
                 continue
 
-    # Резервный yt-dlp для Reddit (куки подхватываются автоматически)
     try:
         ydl_opts = {'outtmpl': output_path, 'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', 'quiet': True, 'no_warnings': True}
         if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
@@ -3520,7 +3517,7 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
     return False
 
 
-# --- VK: ОПТИМИЗИРОВАННАЯ ЗАГРУЗКА БЕЗ СБОЕВ ДЛЯ ДЛИННЫХ ВИДЕО (2-3 ЧАСА) ---
+# --- VK: СКАЧИВАНИЕ ДЛЯ 2-3 ЧАСОВЫХ ВИДЕО ---
 async def download_vk_video_instant(url: str, output_path: str) -> bool:
     ydl_opts = {
         'outtmpl': output_path,
@@ -3548,7 +3545,7 @@ async def download_vk_video_instant(url: str, output_path: str) -> bool:
         return False
 
 
-# --- YOUTUBE: ЗАГРУЗКА ЧЕРЕЗ YT-DLP + КУКИ (С ВЫБОРОМ КАЧЕСТВА) ---
+# --- YOUTUBE: ЗАГРУЗКА ЧЕРЕЗ YT-DLP + КУКИ ---
 def download_youtube_with_quality(url: str, output_template: str, quality: str) -> tuple[Optional[str], bool]:
     is_audio = (quality == "audio")
     
@@ -3591,12 +3588,11 @@ def download_youtube_with_quality(url: str, output_template: str, quality: str) 
             for ext in ['.mp4', '.mkv', '.webm', '.mp3']:
                 if os.path.exists(base + ext): return base + ext, is_audio
             return None, is_audio
-        except Exception as e:
-            print(f"[YouTube yt-dlp Error]: {e}")
+        except Exception:
             return None, is_audio
 
 
-# --- УНИВЕРСАЛЬНЫЙ YT-DLP ЗАГРУЗЧИК (PINTEREST, BILIBILI) ---
+# --- УНИВЕРСАЛЬНЫЙ YT-DLP ЗАГРУЗЧИК ---
 def download_video_sync(url: str, output_template: str) -> Optional[str]:
     is_bilibili = any(x in url.lower() for x in ["bilibili.com", "b23.tv"])
     clean_url = url.split("?")[0] if is_bilibili else url
@@ -3615,8 +3611,7 @@ def download_video_sync(url: str, output_template: str) -> Optional[str]:
         ydl_opts['cookiefile'] = "cookies.txt"
 
     proxy_str = get_ytdlp_proxy_str()
-    if proxy_str:
-        ydl_opts['proxy'] = proxy_str
+    if proxy_str: ydl_opts['proxy'] = proxy_str
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         try:
@@ -3682,19 +3677,37 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
         downloaded_file, is_audio = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
 
         if downloaded_file and os.path.exists(downloaded_file):
-            if is_audio:
-                audio_file = types.FSInputFile(downloaded_file)
-                await callback.message.answer_audio(audio=audio_file)
-                await status_msg.delete()
+            file_size_mb = os.path.getsize(downloaded_file) / (1024 * 1024)
+
+            # Если файл больше 48 МБ — отправляем через Telethon
+            if file_size_mb > 48:
+                client, should_disc = await get_parser_client(callback.from_user.id)
+                if client:
+                    try:
+                        await client.send_file(
+                            callback.message.chat.id,
+                            downloaded_file,
+                            supports_streaming=True
+                        )
+                        await status_msg.delete()
+                    finally:
+                        if should_disc: await client.disconnect()
+                else:
+                    await status_msg.edit_text("Файл больше 50 МБ. Добавьте аккаунт в боте для отправки тяжелых видео.")
             else:
-                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
-                video_file = types.FSInputFile(final_file)
-                try:
-                    await callback.message.answer_video(video=video_file, duration=meta.get('duration'), width=meta.get('width'), height=meta.get('height'), supports_streaming=True)
+                if is_audio:
+                    audio_file = types.FSInputFile(downloaded_file)
+                    await callback.message.answer_audio(audio=audio_file)
                     await status_msg.delete()
-                except TelegramBadRequest:
-                    await callback.message.answer_document(document=video_file)
-                    await status_msg.delete()
+                else:
+                    final_file, meta = await get_video_meta_and_prepare(downloaded_file)
+                    video_file = types.FSInputFile(final_file)
+                    try:
+                        await callback.message.answer_video(video=video_file, duration=meta.get('duration'), width=meta.get('width'), height=meta.get('height'), supports_streaming=True)
+                        await status_msg.delete()
+                    except TelegramBadRequest:
+                        await callback.message.answer_document(document=video_file)
+                        await status_msg.delete()
         else:
             await status_msg.edit_text("Не удалось скачать видео. Проверьте правильность куки (cookies.txt).")
     except Exception as e:
@@ -3707,7 +3720,7 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                 except Exception: pass
 
 
-# --- ОБРАБОТЧИК ДЛЯ ОСТАЛЬНЫХ ССЫЛОК (IG, TIKTOK, VK, REDDIT, TG) ---
+# --- ОБРАБОТЧИК ДЛЯ ОСТАЛЬНЫХ ССЫЛОК ---
 @dp.message(F.text & ~F.state)
 async def handle_video_download_links(message: types.Message):
     video_url = extract_supported_video_url(message.text)
@@ -3754,7 +3767,7 @@ async def handle_video_download_links(message: types.Message):
             if await download_tiktok_direct(video_url, temp_file): 
                 downloaded_file = temp_file
                 
-        # 5. VK (МОМЕНТАЛЬНО для 2-3 часовых видео, без сжатия)
+        # 5. VK (БЕЗ СЖАТИЯ ДЛЯ 2-3 ЧАСОВЫХ ВИДЕО)
         elif is_vk:
             if await download_vk_video_instant(video_url, temp_file):
                 downloaded_file = temp_file
@@ -3765,27 +3778,45 @@ async def handle_video_download_links(message: types.Message):
             if downloaded_file and downloaded_file.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')): 
                 media_type = "photo"
 
-        # Отправка контента
+        # ОТПРАВКА КОНТЕНТА
         if downloaded_file and os.path.exists(downloaded_file):
             if media_type == "photo":
                 photo_file = types.FSInputFile(downloaded_file)
                 await message.answer_photo(photo=photo_file)
             else:
-                # ДЛЯ ВК: не пережимаем, сразу шлем оригинал через FSInputFile без забивания памяти
-                if is_vk:
-                    video_file = types.FSInputFile(downloaded_file)
-                    try:
-                        await message.answer_video(video=video_file, supports_streaming=True)
-                    except TelegramBadRequest:
-                        await message.answer_document(document=video_file)
+                file_size_mb = os.path.getsize(downloaded_file) / (1024 * 1024)
+
+                # ЕСЛИ ФАЙЛ БОЛЬШЕ 48 МБ (ТВОЙ ФИЛЬМ ИЗ ВК НА 2 ЧАСА)
+                # Отправляем через Telethon (MTProto), лимит до 2 ГБ
+                if file_size_mb > 48:
+                    client, should_disc = await get_parser_client(message.from_user.id)
+                    if client:
+                        try:
+                            await client.send_file(
+                                message.chat.id,
+                                downloaded_file,
+                                supports_streaming=True
+                            )
+                        finally:
+                            if should_disc: await client.disconnect()
+                    else:
+                        await message.answer("Файл больше 50 МБ. Добавьте аккаунт в боте (Мои аккаунты), чтобы бот мог отправлять длинные фильмы до 2 ГБ.")
+                
+                # ЕСЛИ ОБЫЧНЫЙ ЛЕГКИЙ РОЛИК ДО 50 МБ
                 else:
-                    # Для коротких видео сжимаем вес и фиксируем пропорции
-                    final_file = await optimize_and_compress_video(downloaded_file)
-                    video_file = types.FSInputFile(final_file)
-                    try:
-                        await message.answer_video(video=video_file, supports_streaming=True)
-                    except TelegramBadRequest:
-                        await message.answer_document(document=video_file)
+                    if is_vk:
+                        video_file = types.FSInputFile(downloaded_file)
+                        try:
+                            await message.answer_video(video=video_file, supports_streaming=True)
+                        except TelegramBadRequest:
+                            await message.answer_document(document=video_file)
+                    else:
+                        final_file = await optimize_and_compress_video(downloaded_file)
+                        video_file = types.FSInputFile(final_file)
+                        try:
+                            await message.answer_video(video=video_file, supports_streaming=True)
+                        except TelegramBadRequest:
+                            await message.answer_document(document=video_file)
     except Exception as e:
         print(f"[LOG Handler Error]: {e}")
     finally:
