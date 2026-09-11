@@ -5,6 +5,7 @@ import os
 import re
 import random
 import sqlite3
+import urllib.parse
 import aiohttp
 import yt_dlp
 from aiohttp_socks import ProxyConnector
@@ -2414,8 +2415,7 @@ async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
                 "<b>Для инвайтинга нужен хотя бы 1 аккаунт.</b>\n\n"
                 "• Добавьте аккаунт через «Добавить аккаунт»\n"
                 "• Или укажите SYSTEM_SESSION в переменных Railway.",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-                parse_mode="HTML"
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
             )
             return
 
@@ -2517,8 +2517,7 @@ async def process_start_inviting(callback: types.CallbackQuery, state: FSMContex
     await state.clear()
     await callback.message.edit_text(
         "<b>Инвайтинг запущен в фоновом режиме!</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        parse_mode="HTML"
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     )
 
 
