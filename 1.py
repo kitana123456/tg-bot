@@ -83,15 +83,24 @@ LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
 
 MAX_ACCOUNTS_PER_USER = 50
 
+# 30-минутный таймаут для отправки тяжелых видеофайлов (устраняет Request timeout error)
+CUSTOM_CLIENT_TIMEOUT = aiohttp.ClientTimeout(total=1800, connect=60, sock_read=1800, sock_connect=60)
+
 if LOCAL_SERVER_URL:
     if not LOCAL_SERVER_URL.startswith("http"):
         LOCAL_SERVER_URL = f"https://{LOCAL_SERVER_URL}"
     bot = Bot(
         token=BOT_TOKEN,
-        session=AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_SERVER_URL))
+        session=AiohttpSession(
+            api=TelegramAPIServer.from_base(LOCAL_SERVER_URL),
+            timeout=CUSTOM_CLIENT_TIMEOUT
+        )
     )
 else:
-    bot = Bot(token=BOT_TOKEN)
+    bot = Bot(
+        token=BOT_TOKEN,
+        session=AiohttpSession(timeout=CUSTOM_CLIENT_TIMEOUT)
+    )
 
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
     raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в Variables!")
@@ -117,44 +126,35 @@ media_lock = asyncio.Lock()
 # =========================================================
 
 async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str], destination: str) -> bool:
-    """
-    Универсальная функция скачивания файлов Telegram.
-    Корректно обрабатывает локальный Bot API Server (устраняет ошибку 404 из-за внутренних путей /var/lib/...).
-    """
     try:
         file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
         file_info = await bot.get_file(file_id)
         remote_path = file_info.file_path or ""
 
-        # 1. Если файл физически существует на этом же сервере / volume
         if remote_path and os.path.exists(remote_path):
             shutil.copyfile(remote_path, destination)
             return True
 
-        # 2. Если используется LOCAL_SERVER_URL
         if LOCAL_SERVER_URL:
             base_url = LOCAL_SERVER_URL.rstrip('/')
             urls_to_try = []
 
-            # а) Прямой путь без двойных слэшей
             clean_p = remote_path.lstrip('/')
             urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{clean_p}")
 
-            # б) Очищенный относительный путь после токена
             if BOT_TOKEN in remote_path:
                 rel_path = remote_path.split(BOT_TOKEN)[-1].lstrip('/')
                 urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{rel_path}")
 
-            # в) Вырезка из стандартного пути контейнера telegram-bot-api
             if "/var/lib/telegram-bot-api/" in remote_path:
                 parts = remote_path.split("/var/lib/telegram-bot-api/")[-1].split("/", 1)
                 if len(parts) > 1:
                     urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{parts[1].lstrip('/')}")
 
-            async with aiohttp.ClientSession() as sess:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as sess:
                 for u in urls_to_try:
                     try:
-                        async with sess.get(u, timeout=35) as resp:
+                        async with sess.get(u) as resp:
                             if resp.status == 200:
                                 with open(destination, "wb") as f:
                                     f.write(await resp.read())
@@ -163,7 +163,6 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
                     except Exception:
                         pass
 
-        # 3. Стандартная попытка скачивания через aiogram
         try:
             await bot.download_file(remote_path, destination)
             if os.path.exists(destination) and os.path.getsize(destination) > 0:
@@ -171,11 +170,10 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
         except Exception:
             pass
 
-        # 4. Fallback через официальный Telegram Bot API
         try:
             official_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{remote_path.lstrip('/')}"
-            async with aiohttp.ClientSession() as sess:
-                async with sess.get(official_url, timeout=35) as resp:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=300)) as sess:
+                async with sess.get(official_url) as resp:
                     if resp.status == 200:
                         with open(destination, "wb") as f:
                             f.write(await resp.read())
@@ -251,7 +249,7 @@ def get_vk_proxy_url(rotate: bool = False) -> Optional[str]:
     if DEFAULT_PROXY_ENV:
         lines.append(DEFAULT_PROXY_ENV)
     if PROXIES_RAW_ENV:
-        lines.extend([l.strip() for l in PROXIES_RAW_ENV.splitlines() if l.strip() and not l.startswith("#")])
+        lines.extend([l.strip() for l in PROXIES_RAW_ENV.splitlines() if l.strip() and not line.startswith("#")])
     lines = list(dict.fromkeys(lines))
 
     if not lines:
@@ -670,7 +668,7 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ (БЫСТРЫЙ EXECUTE + ПОЛНЫЕ СЧЕТЧИКИ)
+# ВКОНТАКТЕ ПАРСЕР ДРУЗЕЙ
 # =========================================================
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
@@ -3308,7 +3306,7 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО И ФОТО (VK TURBO + СТРИМИНГ)
+# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО (64 ПОТОКА, БЕЗ ВОДЯНОГО ЗНАКА)
 # =========================================================
 
 SUPPORTED_VIDEO_DOMAINS = [
@@ -3354,7 +3352,7 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
 async def get_video_meta(file_path: str) -> tuple[int, int, int]:
     """
     Получает точные display width, height и duration через ffprobe
-    с учетом реального соотношения сторон (SAR/DAR), устраняя проблему 'стянутого' видео в Telegram.
+    с учетом реального соотношения сторон (SAR/DAR), исключая растянутые пропорции.
     """
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -3386,8 +3384,7 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
 
 async def apply_faststart(input_path: str) -> str:
     """
-    Мгновенный (без перекодирования!) перенос moov atom в начало MP4 файла.
-    Позволяет видео воспроизводиться в Telegram на лету (потоковый стриминг без ожидания 100% скачивания).
+    Мгновенный перенос moov atom в начало файла (стриминг без задержек и ожидания 100% скачивания).
     """
     output_path = input_path.replace(".mp4", "_fast.mp4")
     cmd = [
@@ -3568,7 +3565,10 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'nocheckcertificate': True
+        'nocheckcertificate': True,
+        'concurrent_fragment_downloads': 64,
+        'http_chunk_size': 10485760,
+        'buffersize': 4194304
     }
 
     if is_audio:
@@ -3610,7 +3610,7 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
 download_youtube_with_quality = download_video_sync
 
 
-# --- VK: МОЛНИЕНОСНЫЙ ПАРСЕР И ТУРБО-СКАЧИВАНИЕ (В 16 ПОТОКОВ) ---
+# --- VK: МОЛНИЕНОСНЫЙ ПАРСЕР, СКАЧИВАНИЕ В 64 ПОТОКА, БЕЗ ВОДЯНОГО ЗНАКА ---
 def get_vk_video_info(url: str) -> Optional[dict]:
     clean_url = url.replace("vkvideo.ru", "vk.com")
     ydl_opts = {
@@ -3618,7 +3618,7 @@ def get_vk_video_info(url: str) -> Optional[dict]:
         'no_warnings': True,
         'skip_download': True,
         'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+            'User-Agent': 'VKAndroidApp/8.55 (Android 13; SDK 33; arm64-v8a; samsung SM-G998B; ru; 3200x1440)'
         }
     }
     if os.path.exists("cookies.txt"):
@@ -3663,21 +3663,22 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
                 progress_dict['percent'] = (downloaded / total) * 100
                 progress_dict['speed'] = d.get('_speed_str', '').strip()
 
+    # Приоритет прямого CDN MP4 без водяного знака + 64 одновременных потока скачивания
     ydl_opts = {
         'outtmpl': output_path,
-        'format': f'best[height<={quality}][ext=mp4]/best[ext=mp4]/best',
+        'format': f'best[protocol^=http][height<={quality}][ext=mp4]/best[protocol^=http][ext=mp4]/best[height<={quality}][ext=mp4]/best[ext=mp4]/best',
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 16,
-        'http_chunk_size': 10485760,
-        'buffersize': 1048576,
-        'retries': 10,
-        'fragment_retries': 10,
+        'concurrent_fragment_downloads': 64,  # СКАЧИВАНИЕ В 64 ПОТОКА
+        'http_chunk_size': 10485760,           # 10 МБ чанк
+        'buffersize': 4194304,                 # 4 МБ буфер
+        'retries': 15,
+        'fragment_retries': 15,
         'progress_hooks': [hook],
         'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+            'User-Agent': 'VKAndroidApp/8.55 (Android 13; SDK 33; arm64-v8a; samsung SM-G998B; ru; 3200x1440)'
         }
     }
     if os.path.exists("cookies.txt"): 
@@ -3747,7 +3748,7 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
         if downloaded_file and os.path.exists(downloaded_file):
             if m_type == "audio":
                 audio_file = types.FSInputFile(downloaded_file)
-                await callback.message.answer_audio(audio=audio_file)
+                await callback.message.answer_audio(audio=audio_file, request_timeout=1800)
                 await status_msg.delete()
             else:
                 final_file = await optimize_and_compress_video(downloaded_file)
@@ -3761,10 +3762,10 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
 
                 video_file = types.FSInputFile(final_file)
                 try:
-                    await callback.message.answer_video(video=video_file, **kwargs)
+                    await callback.message.answer_video(video=video_file, request_timeout=1800, **kwargs)
                     await status_msg.delete()
                 except TelegramBadRequest:
-                    await callback.message.answer_document(document=video_file)
+                    await callback.message.answer_document(document=video_file, request_timeout=1800)
                     await status_msg.delete()
         else:
             await status_msg.edit_text("Не удалось скачать видео. Проверьте правильность куки (cookies.txt).")
@@ -3778,7 +3779,7 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                 except Exception: pass
 
 
-# --- ХЭНДЛЕР VK С ЖИВЫМ ПРОГРЕСС-БАРОМ, FASTSTART И ОРИГИНАЛЬНЫМИ ПРОПОРЦИЯМИ ---
+# --- ХЭНДЛЕР VK С ЖИВЫМ ПРОГРЕСС-БАРОМ, 64 ПОТОКАМИ И БЕЗ ВОДЯНОГО ЗНАКА ---
 @dp.callback_query(F.data.startswith("vk_dl:"))
 async def process_vk_quality_download(callback: types.CallbackQuery):
     await callback.answer()
@@ -3833,10 +3834,17 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
                 kwargs['duration'] = dur
 
             try:
-                await callback.message.answer_video(video=types.FSInputFile(final_file), **kwargs)
+                await callback.message.answer_video(
+                    video=types.FSInputFile(final_file),
+                    request_timeout=1800,
+                    **kwargs
+                )
                 await status_msg.delete()
             except TelegramBadRequest:
-                await callback.message.answer_document(document=types.FSInputFile(final_file))
+                await callback.message.answer_document(
+                    document=types.FSInputFile(final_file),
+                    request_timeout=1800
+                )
                 await status_msg.delete()
         else:
             await status_msg.edit_text("Не удалось скачать видео из VK.")
@@ -3863,7 +3871,7 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-    # 1. ОБРАБОТКА VK
+    # 1. ОБРАБОТКА VK С МЕНЮ ВЫБОРА КАЧЕСТВА
     if is_vk:
         vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
         if vk_info and vk_info.get('qualities'):
@@ -3922,10 +3930,9 @@ async def handle_video_download_links(message: types.Message):
 
         if downloaded_file and os.path.exists(downloaded_file):
             if media_type == "photo":
-                await message.answer_photo(photo=types.FSInputFile(downloaded_file))
+                await message.answer_photo(photo=types.FSInputFile(downloaded_file), request_timeout=600)
             else:
                 if is_vk:
-                    # Применяем faststart для мгновенного онлайн-воспроизведения
                     final_file = await apply_faststart(downloaded_file)
                 else:
                     final_file = await optimize_and_compress_video(downloaded_file)
@@ -3940,9 +3947,16 @@ async def handle_video_download_links(message: types.Message):
 
                 video_file = types.FSInputFile(final_file)
                 try:
-                    await message.answer_video(video=video_file, **kwargs)
+                    await message.answer_video(
+                        video=video_file,
+                        request_timeout=1800,
+                        **kwargs
+                    )
                 except TelegramBadRequest:
-                    await message.answer_document(document=video_file)
+                    await message.answer_document(
+                        document=video_file,
+                        request_timeout=1800
+                    )
     except Exception as e:
         print(f"[LOG Handler Error]: {e}")
     finally:
