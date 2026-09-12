@@ -4,6 +4,7 @@ import json
 import os
 import re
 import random
+import shutil
 import sqlite3
 import urllib.parse
 import urllib.request
@@ -109,6 +110,85 @@ os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 active_mailing_tasks: Dict[int, bool] = {}
 active_inviting_tasks: Dict[int, bool] = {}
 media_lock = asyncio.Lock()
+
+
+# =========================================================
+# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM (ФИКС ОШИБКИ 404)
+# =========================================================
+
+async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str], destination: str) -> bool:
+    """
+    Универсальная функция скачивания файлов Telegram.
+    Корректно обрабатывает локальный Bot API Server (устраняет ошибку 404 из-за внутренних путей /var/lib/...).
+    """
+    try:
+        file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
+        file_info = await bot.get_file(file_id)
+        remote_path = file_info.file_path or ""
+
+        # 1. Если файл физически существует на этом же сервере / volume
+        if remote_path and os.path.exists(remote_path):
+            shutil.copyfile(remote_path, destination)
+            return True
+
+        # 2. Если используется LOCAL_SERVER_URL
+        if LOCAL_SERVER_URL:
+            base_url = LOCAL_SERVER_URL.rstrip('/')
+            urls_to_try = []
+
+            # а) Прямой путь без двойных слэшей
+            clean_p = remote_path.lstrip('/')
+            urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{clean_p}")
+
+            # б) Очищенный относительный путь после токена
+            if BOT_TOKEN in remote_path:
+                rel_path = remote_path.split(BOT_TOKEN)[-1].lstrip('/')
+                urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{rel_path}")
+
+            # в) Вырезка из стандартного пути контейнера telegram-bot-api
+            if "/var/lib/telegram-bot-api/" in remote_path:
+                parts = remote_path.split("/var/lib/telegram-bot-api/")[-1].split("/", 1)
+                if len(parts) > 1:
+                    urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{parts[1].lstrip('/')}")
+
+            async with aiohttp.ClientSession() as sess:
+                for u in urls_to_try:
+                    try:
+                        async with sess.get(u, timeout=35) as resp:
+                            if resp.status == 200:
+                                with open(destination, "wb") as f:
+                                    f.write(await resp.read())
+                                if os.path.exists(destination) and os.path.getsize(destination) > 0:
+                                    return True
+                    except Exception:
+                        pass
+
+        # 3. Стандартная попытка скачивания через aiogram
+        try:
+            await bot.download_file(remote_path, destination)
+            if os.path.exists(destination) and os.path.getsize(destination) > 0:
+                return True
+        except Exception:
+            pass
+
+        # 4. Fallback через официальный Telegram Bot API
+        try:
+            official_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{remote_path.lstrip('/')}"
+            async with aiohttp.ClientSession() as sess:
+                async with sess.get(official_url, timeout=35) as resp:
+                    if resp.status == 200:
+                        with open(destination, "wb") as f:
+                            f.write(await resp.read())
+                        if os.path.exists(destination) and os.path.getsize(destination) > 0:
+                            return True
+        except Exception:
+            pass
+
+    except Exception as e:
+        print(f"[download_tg_file Error]: {e}")
+        return False
+
+    return os.path.exists(destination) and os.path.getsize(destination) > 0
 
 
 # =========================================================
@@ -1437,7 +1517,11 @@ async def process_vk_target(message: types.Message, state: FSMContext):
         file_name = message.document.file_name or "vk_import"
         file_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_import_{message.from_user.id}.txt")
         try:
-            await bot.download(message.document, destination=file_path)
+            download_ok = await download_tg_file(message.document, destination=file_path)
+            if not download_ok:
+                await status_msg.edit_text("Не удалось загрузить файл из Telegram. Попробуйте еще раз.")
+                return
+
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 raw_text = f.read()
         except Exception as e:
@@ -2303,7 +2387,7 @@ async def collect_mass_avatars(message: types.Message, state: FSMContext):
     if len(photo_paths) >= 20: return
     photo = message.photo[-1]
     file_path = os.path.join(TEMP_PHOTOS_DIR, f"av_{message.from_user.id}_{len(photo_paths)}.jpg")
-    await bot.download(photo, destination=file_path)
+    await download_tg_file(photo, destination=file_path)
     photo_paths.append(file_path)
     await state.update_data(photo_paths=photo_paths)
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -2467,7 +2551,11 @@ async def process_inviting_users_input(message: types.Message, state: FSMContext
             return
 
         file_path = os.path.join(TEMP_PHOTOS_DIR, f"invite_users_{message.from_user.id}.txt")
-        await bot.download(message.document, destination=file_path)
+        download_ok = await download_tg_file(message.document, destination=file_path)
+        if not download_ok:
+            await message.answer("Не удалось загрузить файл из Telegram.")
+            return
+
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 users_raw = f.readlines()
@@ -2830,7 +2918,6 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
 
                 found_user_objects = []
 
-                # Сопоставление через client_id — работает даже при скрытом в профиле номере телефона
                 for cid, uid in imported_user_ids.items():
                     if cid in client_id_to_phone:
                         ph = client_id_to_phone[cid]
@@ -2923,7 +3010,11 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
             await message.answer("Отправьте текстовый файл формата .txt")
             return
         file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_in_{message.from_user.id}.txt")
-        await bot.download(message.document, destination=file_path)
+        download_ok = await download_tg_file(message.document, destination=file_path)
+        if not download_ok:
+            await message.answer("Не удалось загрузить файл из Telegram.")
+            return
+
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
                 raw_text = f.read()
@@ -3217,7 +3308,7 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 
 
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО И ФОТО
+# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО И ФОТО (VK TURBO + СТРИМИНГ)
 # =========================================================
 
 SUPPORTED_VIDEO_DOMAINS = [
@@ -3258,6 +3349,60 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
             await asyncio.sleep(4)
     except asyncio.CancelledError:
         pass
+
+
+async def get_video_meta(file_path: str) -> tuple[int, int, int]:
+    """
+    Получает точные display width, height и duration через ffprobe
+    с учетом реального соотношения сторон (SAR/DAR), устраняя проблему 'стянутого' видео в Telegram.
+    """
+    cmd = [
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height,duration,sample_aspect_ratio,display_aspect_ratio:format=duration",
+        "-of", "json", file_path
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        stdout, _ = await proc.communicate()
+        data = json.loads(stdout.decode('utf-8'))
+        streams = data.get('streams', [])
+        w, h, dur = 0, 0, 0
+        if streams:
+            s = streams[0]
+            w = int(s.get('width', 0))
+            h = int(s.get('height', 0))
+            dur = int(float(s.get('duration') or data.get('format', {}).get('duration', 0)))
+            sar = s.get('sample_aspect_ratio')
+            if sar and ':' in sar:
+                num, den = map(float, sar.split(':'))
+                if den > 0 and num > 0 and num != den:
+                    w = int(round(w * (num / den)))
+        if dur == 0:
+            dur = int(float(data.get('format', {}).get('duration', 0)))
+        return w, h, dur
+    except Exception:
+        return 0, 0, 0
+
+
+async def apply_faststart(input_path: str) -> str:
+    """
+    Мгновенный (без перекодирования!) перенос moov atom в начало MP4 файла.
+    Позволяет видео воспроизводиться в Telegram на лету (потоковый стриминг без ожидания 100% скачивания).
+    """
+    output_path = input_path.replace(".mp4", "_fast.mp4")
+    cmd = [
+        "ffmpeg", "-y", "-i", input_path,
+        "-c", "copy", "-movflags", "+faststart",
+        output_path
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await asyncio.wait_for(proc.communicate(), timeout=35.0)
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
+            return output_path
+    except Exception:
+        pass
+    return input_path
 
 
 async def optimize_and_compress_video(input_path: str) -> str:
@@ -3462,6 +3607,9 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
             return None, ""
 
 
+download_youtube_with_quality = download_video_sync
+
+
 # --- VK: МОЛНИЕНОСНЫЙ ПАРСЕР И ТУРБО-СКАЧИВАНИЕ (В 16 ПОТОКОВ) ---
 def get_vk_video_info(url: str) -> Optional[dict]:
     clean_url = url.replace("vkvideo.ru", "vk.com")
@@ -3588,7 +3736,6 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
     action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
 
     timestamp = int(datetime.now().timestamp())
-    ext = "mp3" if quality == "audio" else "mp4"
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
     downloaded_file = None
@@ -3604,9 +3751,17 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                 await status_msg.delete()
             else:
                 final_file = await optimize_and_compress_video(downloaded_file)
+                w, h, dur = await get_video_meta(final_file)
+                kwargs = {'supports_streaming': True}
+                if w and h:
+                    kwargs['width'] = w
+                    kwargs['height'] = h
+                if dur:
+                    kwargs['duration'] = dur
+
                 video_file = types.FSInputFile(final_file)
                 try:
-                    await callback.message.answer_video(video=video_file, supports_streaming=True)
+                    await callback.message.answer_video(video=video_file, **kwargs)
                     await status_msg.delete()
                 except TelegramBadRequest:
                     await callback.message.answer_document(document=video_file)
@@ -3617,13 +3772,13 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
         await status_msg.edit_text(f"Системная ошибка: {e}")
     finally:
         action_task.cancel()
-        for path in [output_template.replace("%(id)s.%(ext)s", ""), downloaded_file]:
+        for path in [output_template.replace("%(id)s.%(ext)s", ""), downloaded_file, final_file]:
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
 
 
-# --- ХЭНДЛЕР VK С ЖИВЫМ ПРОГРЕСС-БАРОМ ---
+# --- ХЭНДЛЕР VK С ЖИВЫМ ПРОГРЕСС-БАРОМ, FASTSTART И ОРИГИНАЛЬНЫМИ ПРОПОРЦИЯМИ ---
 @dp.callback_query(F.data.startswith("vk_dl:"))
 async def process_vk_quality_download(callback: types.CallbackQuery):
     await callback.answer()
@@ -3657,20 +3812,31 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
                     pass
 
     updater = asyncio.create_task(progress_loop())
+    final_file = None
 
     try:
         ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
         updater.cancel()
         
         if ok and os.path.exists(output_path):
-            file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
-            await status_msg.edit_text(f"Скачивание завершено. Отправляю в Telegram...")
+            await status_msg.edit_text("Обработка потока и отправка в Telegram...")
+
+            # Подготавливаем стриминг (faststart) и читаем точные пропорции
+            final_file = await apply_faststart(output_path)
+            w, h, dur = await get_video_meta(final_file)
+
+            kwargs = {'supports_streaming': True}
+            if w > 0 and h > 0:
+                kwargs['width'] = w
+                kwargs['height'] = h
+            if dur > 0:
+                kwargs['duration'] = dur
 
             try:
-                await callback.message.answer_video(video=types.FSInputFile(output_path), supports_streaming=True)
+                await callback.message.answer_video(video=types.FSInputFile(final_file), **kwargs)
                 await status_msg.delete()
             except TelegramBadRequest:
-                await callback.message.answer_document(document=types.FSInputFile(output_path))
+                await callback.message.answer_document(document=types.FSInputFile(final_file))
                 await status_msg.delete()
         else:
             await status_msg.edit_text("Не удалось скачать видео из VK.")
@@ -3678,9 +3844,10 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
         await status_msg.edit_text(f"Ошибка: {e}")
     finally:
         updater.cancel()
-        if os.path.exists(output_path):
-            try: os.remove(output_path)
-            except Exception: pass
+        for p in [output_path, final_file]:
+            if p and os.path.exists(p):
+                try: os.remove(p)
+                except Exception: pass
 
 
 # --- ГЛАВНЫЙ ОБРАБОТЧИК ДЛЯ ВСЕХ ССЫЛОК ---
@@ -3758,13 +3925,22 @@ async def handle_video_download_links(message: types.Message):
                 await message.answer_photo(photo=types.FSInputFile(downloaded_file))
             else:
                 if is_vk:
-                    video_file = types.FSInputFile(downloaded_file)
+                    # Применяем faststart для мгновенного онлайн-воспроизведения
+                    final_file = await apply_faststart(downloaded_file)
                 else:
                     final_file = await optimize_and_compress_video(downloaded_file)
-                    video_file = types.FSInputFile(final_file)
-                    
+
+                w, h, dur = await get_video_meta(final_file)
+                kwargs = {'supports_streaming': True}
+                if w > 0 and h > 0:
+                    kwargs['width'] = w
+                    kwargs['height'] = h
+                if dur > 0:
+                    kwargs['duration'] = dur
+
+                video_file = types.FSInputFile(final_file)
                 try:
-                    await message.answer_video(video=video_file, supports_streaming=True)
+                    await message.answer_video(video=video_file, **kwargs)
                 except TelegramBadRequest:
                     await message.answer_document(document=video_file)
     except Exception as e:
