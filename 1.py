@@ -84,7 +84,7 @@ LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
 MAX_ACCOUNTS_PER_USER = 50
 
 # 30-минутный таймаут для отправки тяжелых видеофайлов (устраняет Request timeout error)
-CUSTOM_CLIENT_TIMEOUT = aiohttp.ClientTimeout(total=1800, connect=60, sock_read=1800, sock_connect=60)
+BOT_REQUEST_TIMEOUT = 1800.0
 
 if LOCAL_SERVER_URL:
     if not LOCAL_SERVER_URL.startswith("http"):
@@ -93,13 +93,13 @@ if LOCAL_SERVER_URL:
         token=BOT_TOKEN,
         session=AiohttpSession(
             api=TelegramAPIServer.from_base(LOCAL_SERVER_URL),
-            timeout=CUSTOM_CLIENT_TIMEOUT
+            timeout=BOT_REQUEST_TIMEOUT
         )
     )
 else:
     bot = Bot(
         token=BOT_TOKEN,
-        session=AiohttpSession(timeout=CUSTOM_CLIENT_TIMEOUT)
+        session=AiohttpSession(timeout=BOT_REQUEST_TIMEOUT)
     )
 
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
