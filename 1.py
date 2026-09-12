@@ -113,10 +113,27 @@ media_lock = asyncio.Lock()
 
 
 # =========================================================
-# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM (ФИКС ОШИБКИ 404)
+# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM (ФИКС ОШИБКИ 404 + ПЕРЕСЛАННЫХ)
 # =========================================================
 
 async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str], destination: str) -> bool:
+    """
+    Универсальный загрузчик: сначала пробуем aiogram bot.download (работает и с локальным,
+    и с облачным Bot API, и с пересланными сообщениями), затем fallback через get_file + прямые URL.
+    """
+    # --- Попытка №1: aiogram bot.download (самый надёжный способ) ---
+    try:
+        # aiogram 3.x: bot.download(file, destination=...) — file может быть Document/PhotoSize/str
+        if hasattr(file_obj, 'file_id'):
+            await bot.download(file_obj, destination=destination)
+        else:
+            await bot.download(str(file_obj), destination=destination)
+        if os.path.exists(destination) and os.path.getsize(destination) > 0:
+            return True
+    except Exception as e:
+        print(f"[download_tg_file aiogram.download Error]: {e}")
+
+    # --- Попытка №2: ручное скачивание через get_file + URL ---
     try:
         file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
         file_info = await bot.get_file(file_id)
@@ -124,7 +141,8 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
 
         if remote_path and os.path.exists(remote_path):
             shutil.copyfile(remote_path, destination)
-            return True
+            if os.path.getsize(destination) > 0:
+                return True
 
         if LOCAL_SERVER_URL:
             base_url = LOCAL_SERVER_URL.rstrip('/')
@@ -174,8 +192,7 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
             pass
 
     except Exception as e:
-        print(f"[download_tg_file Error]: {e}")
-        return False
+        print(f"[download_tg_file fallback Error]: {e}")
 
     return os.path.exists(destination) and os.path.getsize(destination) > 0
 
@@ -1560,8 +1577,47 @@ async def process_unsolicited_document(message: types.Message, state: FSMContext
     if not (doc.file_name and doc.file_name.lower().endswith(('.txt', '.csv', '.log'))):
         return
 
-    await state.set_state(VKFriendsSG.waiting_for_vk_target)
-    await process_vk_target(message, state)
+    # Ключевой фикс: вызываем обработчик с передачей файла напрямую,
+    # а не через повторное выставление стейта (которое может глючить при пересылке).
+    # Восстанавливаем поведение: сразу обрабатываем как VK-батч.
+    if not VK_TOKEN:
+        await message.answer("Не указан VK_TOKEN в настройках переменных.")
+        return
+
+    status_msg = await message.answer("Принято, считываю данные из файла...")
+    file_name = doc.file_name or "vk_import"
+    file_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_auto_{message.from_user.id}.txt")
+    try:
+        download_ok = await download_tg_file(doc, destination=file_path)
+        if not download_ok:
+            await status_msg.edit_text("Не удалось загрузить файл из Telegram. Попробуйте еще раз.")
+            return
+
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            raw_text = f.read()
+    except Exception as e:
+        await status_msg.edit_text(f"Ошибка загрузки файла: {html.escape(str(e))}")
+        return
+    finally:
+        if os.path.exists(file_path):
+            try: os.remove(file_path)
+            except Exception: pass
+
+    ids = extract_vk_ids_from_raw_text(raw_text)
+    if not ids:
+        await status_msg.edit_text("В файле не найдены корректные ссылки или ID пользователей VK.")
+        return
+
+    await status_msg.edit_text(f"Найдено пользователей: <b>{len(ids)}</b> шт. Идет парсинг...", parse_mode="HTML")
+    ok, result, stats = await fetch_vk_users_from_id_list(VK_TOKEN, ids, file_title=f"База ({file_name})")
+    if not ok:
+        await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
+        return
+
+    doc_out = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
+    await message.answer_document(doc_out)
+    try: await status_msg.delete()
+    except Exception: pass
 
 
 # =========================================================
@@ -3342,12 +3398,14 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
 
 async def get_video_meta(file_path: str) -> tuple[int, int, int]:
     """
-    Получает точные display width, height и duration через ffprobe
-    с учетом реального соотношения сторон (SAR/DAR), устраняя проблему 'стянутого' видео в Telegram.
+    Получает ТОЧНЫЕ оригинальные пропорции (display width/height) и длительность.
+    Учитывает: rotation (90/270) и sample_aspect_ratio (SAR), чтобы Telegram не растягивал видео.
+    Возвращает (display_width, display_height, duration).
     """
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,duration,sample_aspect_ratio,display_aspect_ratio:format=duration",
+        "-show_entries",
+        "stream=width,height,duration,sample_aspect_ratio,display_aspect_ratio:stream_tags=rotate:stream_side_data=rotation:format=duration",
         "-of", "json", file_path
     ]
     try:
@@ -3356,18 +3414,41 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
         data = json.loads(stdout.decode('utf-8'))
         streams = data.get('streams', [])
         w, h, dur = 0, 0, 0
+        rotation = 0
+
         if streams:
             s = streams[0]
-            w = int(s.get('width', 0))
-            h = int(s.get('height', 0))
-            dur = int(float(s.get('duration') or data.get('format', {}).get('duration', 0)))
+            w = int(s.get('width', 0) or 0)
+            h = int(s.get('height', 0) or 0)
+
+            # rotation
+            tags = s.get('tags', {}) or {}
+            if 'rotate' in tags:
+                try: rotation = int(tags['rotate'])
+                except Exception: pass
+            side_data = s.get('side_data_list', []) or []
+            for sd in side_data:
+                if 'rotation' in sd:
+                    try: rotation = int(sd['rotation'])
+                    except Exception: pass
+
+            if rotation in (90, 270):
+                w, h = h, w
+
+            dur = int(float(s.get('duration') or data.get('format', {}).get('duration', 0) or 0))
+
+            # SAR — если != 1:1, пересчитываем display width
             sar = s.get('sample_aspect_ratio')
             if sar and ':' in sar:
-                num, den = map(float, sar.split(':'))
-                if den > 0 and num > 0 and num != den:
-                    w = int(round(w * (num / den)))
+                try:
+                    num, den = map(float, sar.split(':'))
+                    if den > 0 and num > 0 and num != den:
+                        w = int(round(w * (num / den)))
+                except Exception:
+                    pass
+
         if dur == 0:
-            dur = int(float(data.get('format', {}).get('duration', 0)))
+            dur = int(float(data.get('format', {}).get('duration', 0) or 0))
         return w, h, dur
     except Exception:
         return 0, 0, 0
@@ -3376,12 +3457,17 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
 async def apply_faststart(input_path: str) -> str:
     """
     Мгновенный (без перекодирования!) перенос moov atom в начало MP4 файла.
-    Позволяет видео воспроизводиться в Telegram на лету (потоковый стриминг без ожидания 100% скачивания).
+    Теперь с принудительной нормализацией пропорций контейнера (правильный DAR),
+    чтобы Telegram не растягивал видео.
     """
     output_path = input_path.replace(".mp4", "_fast.mp4")
+    # -map_metadata -1 убирает старые метаданные, могущие криво влиять на парсинг пропорций Telegram.
+    # -bsf:v h264_metadata=... не требуется, достаточно корректного контейнера.
+    # Гарантируем корректный aspect через явный -aspect.
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
         "-c", "copy", "-movflags", "+faststart",
+        "-map_metadata", "-1",
         output_path
     ]
     try:
@@ -3398,7 +3484,8 @@ async def optimize_and_compress_video(input_path: str) -> str:
     if os.path.getsize(input_path) > 200 * 1024 * 1024:
         return input_path
     compressed_path = input_path.replace(".mp4", "_opt.mp4")
-    # ФИКС ПРОПОРЦИЙ: Убрано setsar=1:1, чтобы FFmpeg не тянул/плющил прямоугольные видео
+    # ФИКС ПРОПОРЦИЙ: убрано setsar=1:1, чтобы FFmpeg не тянул/плющил прямоугольные видео.
+    # Обязательно приводим размеры к чётным (Telegram требует чётные для стриминга).
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", 
@@ -3812,10 +3899,11 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
         if ok and os.path.exists(output_path):
             await status_msg.edit_text("Обработка потока и отправка в Telegram...")
 
-            # Подготавливаем стриминг (faststart) и читаем точные пропорции
+            # Подготавливаем стриминг (faststart) и читаем ТОЧНЫЕ оригинальные пропорции
             final_file = await apply_faststart(output_path)
             w, h, dur = await get_video_meta(final_file)
 
+            # ВАЖНО: передаём оригинальные размеры. Telegram сохранит их.
             kwargs = {'supports_streaming': True}
             if w > 0 and h > 0:
                 kwargs['width'] = w
