@@ -3871,32 +3871,50 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-    # 1. ОБРАБОТКА VK С МЕНЮ ВЫБОРА КАЧЕСТВА
+  
+Они пропали из-за одной строчки с проверкой if is_heavy: в функции handle_video_download_links.
+В чём была причина:
+Меню выбора качества: В коде стояло условие:
+code
+Python
+is_heavy = any(q_data['size_mb'] > 48 for q_data in qualities.values()) or vk_info['duration'] > 600
+if is_heavy:
+    # показать кнопки с качеством
+Если видео шло меньше 10 минут, весило меньше 48 МБ или VK в ответе не прислал точный размер (size_mb == 0), скрипт просто пропускал показ кнопок и сразу переходил к обычной загрузке.
+Проценты скачивания (прогресс-бар): Сам прогресс-бар (Скачивание: 15.4%) прописан в хендлере process_vk_quality_download, который вызывается только при нажатии на кнопку выбора качества. Раз меню не появлялось — скачивание шло через общую функцию без отображения процентов.
+Как исправить:
+Замените в вашем коде блок проверки VK в функции handle_video_download_links (строки ~1350-1375) на этот вариант:
+code
+Python
+# 1. ОБРАБОТКА VK С МЕНЮ ВЫБОРА КАЧЕСТВА И ПРОГРЕСС-БАРОМ
     if is_vk:
+        status_check = await message.answer("🔍 Получаю доступные качества видео VK...")
         vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
+        
         if vk_info and vk_info.get('qualities'):
             qualities = vk_info['qualities']
-            is_heavy = any(q_data['size_mb'] > 48 for q_data in qualities.values()) or vk_info['duration'] > 600
+            req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
+            vk_pending_requests[req_key] = vk_info
 
-            if is_heavy:
-                req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
-                vk_pending_requests[req_key] = vk_info
-
-                buttons = []
-                for h in sorted(qualities.keys(), reverse=True):
-                    size_str = f"~{int(qualities[h]['size_mb'])} МБ" if qualities[h]['size_mb'] > 0 else "HD"
-                    buttons.append([InlineKeyboardButton(text=f"{h}p ({size_str})", callback_data=f"vk_dl:{req_key}:{h}")])
-                buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
-                
-                dur_min = int(vk_info['duration'] // 60)
-                await message.answer(
-                    f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\n"
-                    f"Длительность: <b>{dur_min} мин.</b>\n\n"
-                    f"Выберите качество для скачивания:",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-                    parse_mode="HTML"
-                )
-                return
+            buttons = []
+            for h in sorted(qualities.keys(), reverse=True):
+                size_str = f" (~{int(qualities[h]['size_mb'])} МБ)" if qualities[h]['size_mb'] > 0 else ""
+                buttons.append([InlineKeyboardButton(text=f"{h}p{size_str}", callback_data=f"vk_dl:{req_key}:{h}")])
+            buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
+            
+            dur = vk_info.get('duration', 0)
+            dur_str = f"{int(dur // 60)} мин." if dur > 0 else "неизвестно"
+            
+            await status_check.edit_text(
+                f"📹 Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\n"
+                f"⏱ Длительность: <b>{dur_str}</b>\n\n"
+                f"Выберите качество для скачивания:",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+                parse_mode="HTML"
+            )
+            return
+        else:
+            await status_check.delete()
 
     action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
 
