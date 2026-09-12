@@ -6,6 +6,7 @@ import re
 import random
 import sqlite3
 import urllib.parse
+import urllib.request
 import aiohttp
 import yt_dlp
 from aiohttp_socks import ProxyConnector
@@ -21,6 +22,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.exceptions import TelegramBadRequest
 
+from aiogram.client.telegram import TelegramAPIServer
+from aiogram.client.session.aiohttp import AiohttpSession
+
 from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest, InviteToChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, AddChatUserRequest
@@ -32,11 +36,12 @@ from telethon.tl.functions.photos import UploadProfilePhotoRequest
 from telethon.tl.types import InputPhoneContact, InputFolderPeer, User, PeerUser, InputUser, Channel
 
 try:
-    from telethon.tl.functions.stories import GetPeerStoriesRequest, ReadStoriesRequest, SendReactionRequest
+    from telethon.tl.functions.stories import GetPeerStoriesRequest, ReadStoriesRequest, SendReactionRequest, GetStoriesByIDRequest
     from telethon.tl.types import ReactionEmoji
 except ImportError:
     GetPeerStoriesRequest = None
     ReadStoriesRequest = None
+    GetStoriesByIDRequest = None
 
 try:
     from telethon.tl.functions.payments import GetSavedStarGiftsRequest
@@ -58,8 +63,6 @@ from telethon.errors import (
     UserChannelsTooMuchError,
 )
 from telethon.sessions import StringSession
-from aiogram.client.telegram import TelegramAPIServer
-from aiogram.client.session.aiohttp import AiohttpSession
 
 # =========================================================
 # ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
@@ -80,6 +83,8 @@ LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
 MAX_ACCOUNTS_PER_USER = 50
 
 if LOCAL_SERVER_URL:
+    if not LOCAL_SERVER_URL.startswith("http"):
+        LOCAL_SERVER_URL = f"https://{LOCAL_SERVER_URL}"
     bot = Bot(
         token=BOT_TOKEN,
         session=AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_SERVER_URL))
@@ -2523,7 +2528,9 @@ async def process_start_inviting(callback: types.CallbackQuery, state: FSMContex
     await state.clear()
     await callback.message.edit_text(
         "<b>Инвайтинг запущен в фоновом режиме!</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        parse_mode="HTML"
+    )
 
 
 async def run_background_inviting(user_id: int, target_chat_raw: str, users_list: List[str]):
@@ -3583,6 +3590,9 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
     timestamp = int(datetime.now().timestamp())
     ext = "mp3" if quality == "audio" else "mp4"
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}_%(id)s.%(ext)s")
+
+    downloaded_file = None
+    final_file = None
 
     try:
         downloaded_file, m_type = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
