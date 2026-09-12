@@ -3219,6 +3219,7 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
 # УНИВЕРСАЛЬНЫЙ СВЕРХБЫСТРЫЙ ЗАГРУЗЧИК ВИДЕО И ФОТО БЕЗ ВОДЯНЫХ ЗНАКОВ
 # =========================================================
 
+# Автоматически создаем файл с куками для YouTube и Reddit
 YOUTUBE_COOKIES_ENV = os.getenv("YOUTUBE_COOKIES", "")
 if YOUTUBE_COOKIES_ENV:
     try:
@@ -3226,11 +3227,6 @@ if YOUTUBE_COOKIES_ENV:
             f.write(YOUTUBE_COOKIES_ENV)
     except Exception as e:
         print(f"Ошибка записи cookies.txt: {e}")
-
-try:
-    from telethon.tl.functions.stories import GetStoriesByIDRequest
-except ImportError:
-    GetStoriesByIDRequest = None
 
 SUPPORTED_VIDEO_DOMAINS = [
     "tiktok.com", "douyin.com", "reddit.com", "redd.it",
@@ -3246,22 +3242,30 @@ vk_pending_requests: Dict[str, dict] = {}
 
 
 def extract_supported_video_url(text: str) -> Optional[str]:
-    if not text: return None
+    if not text:
+        return None
     url_match = re.search(r'https?://[^\s<>"]+', text)
-    if not url_match: return None
+    if not url_match:
+        return None
     found_url = url_match.group(0)
-    if any(domain in found_url.lower() for domain in SUPPORTED_VIDEO_DOMAINS):
+    found_url_lower = found_url.lower()
+
+    if any(domain in found_url_lower for domain in SUPPORTED_VIDEO_DOMAINS):
         return found_url
     return None
+
 
 def get_ytdlp_proxy_str() -> Optional[str]:
     try:
         p = get_random_proxy()
-        if not p: return None
+        if not p:
+            return None
         proto, ip, port, _, user, password = p
         auth = f"{user}:{password}@" if user and password else ""
         return f"{proto}://{auth}{ip}:{port}"
-    except Exception: return None
+    except Exception:
+        return None
+
 
 async def keep_upload_action(chat_id: int, action: str = "upload_video"):
     try:
@@ -3272,26 +3276,128 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
         pass
 
 
+# --- СВЕРХБЫСТРОЕ СЖАТИЕ ВЕСА И ФИКС ПРОПОРЦИЙ ---
 async def optimize_and_compress_video(input_path: str) -> str:
     if os.path.getsize(input_path) > 200 * 1024 * 1024:
         return input_path
+        
     compressed_path = input_path.replace(".mp4", "_opt.mp4")
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1:1",
-        "-c:v", "libx264", "-crf", "24", "-preset", "ultrafast",
-        "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
+        "-c:v", "libx264",
+        "-crf", "24",
+        "-preset", "ultrafast",
+        "-c:a", "aac",
+        "-b:a", "96k",
+        "-movflags", "+faststart",
         compressed_path
     ]
     try:
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
         await asyncio.wait_for(proc.communicate(), timeout=35.0)
         if os.path.exists(compressed_path) and os.path.getsize(compressed_path) > 1000:
             return compressed_path
-    except Exception: pass
+    except Exception as e:
+        print(f"[FFmpeg Warning]: {e}")
     return input_path
 
 
+async def get_video_meta_and_prepare(input_path: str) -> tuple[str, dict]:
+    meta = {"width": None, "height": None, "duration": None}
+    faststart_path = input_path.replace(".mp4", "_fast.mp4")
+    target_file = input_path
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "ffmpeg", "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", faststart_path,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL
+        )
+        await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        if os.path.exists(faststart_path) and os.path.getsize(faststart_path) > 0:
+            target_file = faststart_path
+    except Exception:
+        pass
+
+    try:
+        cmd = [
+            "ffprobe", "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,duration,display_aspect_ratio:stream_tags=rotate:stream_side_data=rotation:format=duration",
+            "-of", "json", target_file
+        ]
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        if stdout:
+            info = json.loads(stdout.decode("utf-8"))
+            streams = info.get("streams", [])
+            fmt = info.get("format", {})
+            if streams:
+                v = streams[0]
+                w = int(v.get("width") or 0)
+                h = int(v.get("height") or 0)
+
+                rot = 0
+                tags = v.get("tags", {})
+                if "rotate" in tags:
+                    try: rot = int(tags["rotate"])
+                    except Exception: pass
+                for side in v.get("side_data_list", []):
+                    if "rotation" in side:
+                        try: rot = int(side["rotation"])
+                        except Exception: pass
+
+                if abs(rot) in [90, 270]:
+                    w, h = h, w
+
+                if w > 0 and h > 0:
+                    meta["width"] = w
+                    meta["height"] = h
+
+                dur = v.get("duration") or fmt.get("duration")
+                if dur:
+                    meta["duration"] = int(float(dur))
+    except Exception:
+        pass
+    return target_file, meta
+
+
+# --- СКАЧИВАНИЕ TELEGRAM STORIES ---
+async def download_telegram_story(user_id: int, url: str, output_path: str) -> tuple[Optional[str], str]:
+    match = re.search(r't\.me/([a-zA-Z0-9_]+)/s/(\d+)', url) or re.search(r't\.me/c/(\d+)/s/(\d+)', url)
+    if not match:
+        return None, ""
+    target_peer = match.group(1)
+    story_id = int(match.group(2))
+    client, should_disconnect = await get_parser_client(user_id)
+    if not client:
+        return None, ""
+    try:
+        peer_entity = int(target_peer) if target_peer.isdigit() else await client.get_input_entity(target_peer)
+        if GetStoriesByIDRequest:
+            res = await client(GetStoriesByIDRequest(peer=peer_entity, id=[story_id]))
+            stories = getattr(res, 'stories', [])
+            if stories:
+                media = getattr(stories[0], 'media', None)
+                if media:
+                    downloaded = await client.download_media(media, file=output_path)
+                    if downloaded and os.path.exists(downloaded):
+                        media_type = "photo" if downloaded.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')) else "video"
+                        return downloaded, media_type
+    except Exception as e:
+        print(f"[Telegram Story Error]: {e}")
+    finally:
+        if should_disconnect:
+            try: await client.disconnect()
+            except Exception: pass
+    return None, ""
+
+
+# --- REDDIT ---
 async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[str], str]:
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "*/*"}
     def resolve_reddit_url(short_url: str) -> str:
@@ -3299,7 +3405,8 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
             req = urllib.request.Request(short_url, headers=headers)
             with urllib.request.urlopen(req, timeout=8) as response:
                 return response.geturl()
-        except Exception: return short_url
+        except Exception:
+            return short_url
 
     real_url = await asyncio.to_thread(resolve_reddit_url, url)
     clean_real_url = real_url.split("?")[0].rstrip("/")
@@ -3309,7 +3416,8 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
         for r_base in redlib_instances:
             try:
                 sub_path = clean_real_url.replace("https://www.reddit.com", "").replace("https://reddit.com", "")
-                async with session.get(f"{r_base}{sub_path}.json", timeout=7) as resp:
+                api_url = f"{r_base}{sub_path}.json"
+                async with session.get(api_url, timeout=7) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         post_data = data[0]["data"]["children"][0]["data"]
@@ -3317,36 +3425,45 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
                             hls_url = post_data["secure_media"]["reddit_video"].get("fallback_url") or post_data["secure_media"]["reddit_video"].get("hls_url")
                             if hls_url:
                                 base_url = hls_url.split("?")[0].rsplit("/", 1)[0]
-                                temp_v, temp_a = output_path.replace(".mp4", "_v.mp4"), output_path.replace(".mp4", "_a.mp4")
+                                temp_v = output_path.replace(".mp4", "_v.mp4")
+                                temp_a = output_path.replace(".mp4", "_a.mp4")
                                 async with session.get(f"{base_url}/DASH_720.mp4", timeout=15) as vr, session.get(f"{base_url}/DASH_AUDIO_128.mp4", timeout=15) as ar:
                                     if vr.status == 200:
                                         with open(temp_v, "wb") as f: f.write(await vr.read())
                                     if ar.status == 200:
                                         with open(temp_a, "wb") as f: f.write(await ar.read())
                                 if os.path.exists(temp_v) and os.path.exists(temp_a):
-                                    proc = await asyncio.create_subprocess_exec("ffmpeg", "-y", "-i", temp_v, "-i", temp_a, "-c", "copy", output_path, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                                    cmd = ["ffmpeg", "-y", "-i", temp_v, "-i", temp_a, "-c", "copy", output_path]
+                                    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                                     await proc.communicate()
                                     for p in [temp_v, temp_a]:
                                         if os.path.exists(p): os.remove(p)
-                                    if os.path.exists(output_path): return output_path, "video"
+                                    if os.path.exists(output_path):
+                                        return output_path, "video"
                         img_url = post_data.get("url", "")
-                        if "i.redd.it" in img_url or any(img_url.lower().endswith(ext) for ext in [".jpg", ".png", ".webp"]):
+                        if "i.redd.it" in img_url or any(img_url.lower().endswith(ext) for ext in [".jpg", ".png", ".webp", ".jpeg"]):
                             photo_path = output_path.replace(".mp4", ".jpg")
                             async with session.get(img_url, timeout=15) as ir:
                                 if ir.status == 200:
-                                    with open(photo_path, "wb") as f: f.write(await ir.read())
+                                    with open(photo_path, "wb") as f:
+                                        f.write(await ir.read())
                                     if os.path.exists(photo_path): return photo_path, "photo"
-            except Exception: continue
+            except Exception:
+                continue
 
     try:
-        ydl_opts = {'outtmpl': output_path, 'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', 'quiet': True}
+        ydl_opts = {'outtmpl': output_path, 'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', 'quiet': True, 'no_warnings': True}
         if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
+        proxy_str = get_ytdlp_proxy_str()
+        if proxy_str: ydl_opts['proxy'] = proxy_str
         await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).download([clean_real_url]))
         if os.path.exists(output_path): return output_path, "video"
-    except Exception: pass
+    except Exception:
+        pass
     return None, ""
 
 
+# --- INSTAGRAM ---
 async def download_instagram_direct(url: str, output_path: str) -> tuple[Optional[str], str]:
     headers = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)", "Accept": "*/*"}
     clean_url = url.split("?")[0].rstrip("/")
@@ -3365,10 +3482,12 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
                             async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
                                 if v_resp.status == 200:
                                     with open(target_file, "wb") as f: f.write(await v_resp.read())
-                                    if os.path.exists(target_file): return target_file, "photo" if target_file.endswith(".jpg") else "video"
+                                    if os.path.exists(target_file):
+                                        return target_file, "photo" if target_file.endswith(".jpg") else "video"
             except Exception: pass
 
-        for base in ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]:
+        cobalt_nodes = ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]
+        for base in cobalt_nodes:
             try:
                 async with session.post(f"{base}/", json={"url": clean_url, "videoQuality": "max"}, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
                     if resp.status == 200:
@@ -3381,13 +3500,16 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
                             async with session.get(direct_url, headers=headers, timeout=25) as v_resp:
                                 if v_resp.status == 200:
                                     with open(target_file, "wb") as f: f.write(await v_resp.read())
-                                    if os.path.exists(target_file): return target_file, "photo" if target_file.endswith(".jpg") else "video"
+                                    if os.path.exists(target_file):
+                                        return target_file, "photo" if target_file.endswith(".jpg") else "video"
             except Exception: continue
+
     return None, ""
 
 
+# --- TIKTOK ---
 async def download_tiktok_direct(url: str, output_path: str) -> bool:
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json"}
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json, text/javascript, */*; q=0.01"}
     async with aiohttp.ClientSession() as session:
         try:
             async with session.post("https://www.tikwm.com/api/", data={"url": url, "hd": 1}, headers=headers, timeout=8) as resp:
@@ -3403,93 +3525,11 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
     return False
 
 
-async def download_telegram_story(user_id: int, url: str, output_path: str) -> tuple[Optional[str], str]:
-    match = re.search(r't\.me/([a-zA-Z0-9_]+)/s/(\d+)', url) or re.search(r't\.me/c/(\d+)/s/(\d+)', url)
-    if not match: return None, ""
-    client, should_disconnect = await get_parser_client(user_id)
-    if not client: return None, ""
-    try:
-        peer_entity = int(match.group(1)) if match.group(1).isdigit() else await client.get_input_entity(match.group(1))
-        if GetStoriesByIDRequest:
-            res = await client(GetStoriesByIDRequest(peer=peer_entity, id=[int(match.group(2))]))
-            if getattr(res, 'stories', []):
-                media = getattr(res.stories[0], 'media', None)
-                if media:
-                    downloaded = await client.download_media(media, file=output_path)
-                    if downloaded and os.path.exists(downloaded):
-                        return downloaded, "photo" if downloaded.lower().endswith(('.jpg', '.png')) else "video"
-    except Exception: pass
-    finally:
-        if should_disconnect:
-            try: await client.disconnect()
-            except Exception: pass
-    return None, ""
-
-
-def download_video_sync(url: str, output_template: str, quality: str = "best") -> tuple[Optional[str], str]:
-    is_audio = (quality == "audio")
-    is_youtube = any(x in url.lower() for x in ["youtube.com", "youtu.be"])
-    
-    ydl_opts = {
-        'outtmpl': output_template if not is_audio else output_template.replace(".%(ext)s", ".mp3"),
-        'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
-        'nocheckcertificate': True
-    }
-
-    if is_audio:
-        ydl_opts['format'] = 'bestaudio/best'
-        ydl_opts['postprocessors'] = [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3', 'preferredquality': '192'}]
-    else:
-        if is_youtube and quality != "best":
-            ydl_opts['format'] = f'bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/best[height<={quality}][ext=mp4]/best'
-            ydl_opts['postprocessor_args'] = {'merger': ['-c', 'copy', '-movflags', '+faststart']}
-        else:
-            ydl_opts['format'] = 'best[ext=mp4]/bestvideo+bestaudio/best'
-
-    if is_youtube:
-        ydl_opts['extractor_args'] = {'youtube': {'player_client': ['ios', 'android', 'web']}}
-
-    if os.path.exists("cookies.txt"):
-        ydl_opts['cookiefile'] = "cookies.txt"
-
-    proxy_str = get_ytdlp_proxy_str()
-    if proxy_str: ydl_opts['proxy'] = proxy_str
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        try:
-            info = ydl.extract_info(url, download=True)
-            if not info: return None, ""
-            
-            filename = ydl.prepare_filename(info)
-            base, _ = os.path.splitext(filename)
-            for ext in ['.mp4', '.mkv', '.webm', '.jpg', '.png', '.mp3']:
-                if os.path.exists(base + ext):
-                    m_type = "audio" if ext == ".mp3" else ("photo" if ext in ['.jpg', '.png'] else "video")
-                    return base + ext, m_type
-            return None, ""
-        except Exception as e:
-            print(f"[YT-DLP Error]: {e}")
-            return None, ""
-
-
-# --- VK: МОЛНИЕНОСНЫЙ ПАРСЕР И ТУРБО-СКАЧИВАНИЕ (В 16 ПОТОКОВ) ---
+# --- VK: ИНФО О ВИДЕО ---
 def get_vk_video_info(url: str) -> Optional[dict]:
     clean_url = url.replace("vkvideo.ru", "vk.com")
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'skip_download': True,
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-        }
-    }
-    if os.path.exists("cookies.txt"):
-        ydl_opts['cookiefile'] = "cookies.txt"
-    proxy_str = get_ytdlp_proxy_str()
-    if proxy_str:
-        ydl_opts['proxy'] = proxy_str
+    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
+    if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -3504,7 +3544,6 @@ def get_vk_video_info(url: str) -> Optional[dict]:
                 if h and h in [1080, 720, 480, 360, 240]:
                     size = f.get('filesize') or f.get('filesize_approx') or 0
                     size_mb = round(size / (1024 * 1024), 1) if size else 0
-                    
                     if h not in available_qualities or (size_mb > 0 and available_qualities[h]['size_mb'] == 0):
                         available_qualities[h] = {'format_id': f.get('format_id'), 'size_mb': size_mb}
 
@@ -3518,6 +3557,7 @@ def get_vk_video_info(url: str) -> Optional[dict]:
         return None
 
 
+# --- ТУРБО-СКАЧИВАНИЕ VK В 16 ПОТОКОВ ---
 def download_vk_video_sync_worker(url: str, output_path: str, quality: str, progress_dict: dict) -> bool:
     def hook(d):
         if d['status'] == 'downloading':
@@ -3534,9 +3574,9 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 16, # Ускорение в 10 раз за счет 16 потоков
-        'http_chunk_size': 10485760,         # Чанки по 10 МБ
-        'buffersize': 1048576,               # Буфер 1 МБ
+        'concurrent_fragment_downloads': 16, # 16 параллельных потоков для максимальной скорости
+        'http_chunk_size': 10485760,
+        'buffersize': 1048576,
         'retries': 10,
         'fragment_retries': 10,
         'progress_hooks': [hook],
@@ -3559,7 +3599,7 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         return False
 
 
-# --- ХЭНДЛЕР YOUTUBE ---
+# --- ХЭНДЛЕР ДЛЯ YOUTUBE ---
 @dp.message(F.text & ~F.state, lambda msg: any(x in msg.text.lower() for x in ["youtube.com", "youtu.be"]))
 async def handle_youtube_link(message: types.Message):
     yt_url = extract_supported_video_url(message.text)
@@ -3603,23 +3643,33 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
     ext = "mp3" if quality == "audio" else "mp4"
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}_%(id)s.%(ext)s")
 
+    downloaded_file = None
+    final_file = None
+
     try:
-        downloaded_file, m_type = await asyncio.to_thread(download_video_sync, yt_url, output_template, quality)
+        downloaded_file, is_audio = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
 
         if downloaded_file and os.path.exists(downloaded_file):
-            if m_type == "audio":
-                await callback.message.answer_audio(audio=types.FSInputFile(downloaded_file))
+            if is_audio:
+                audio_file = types.FSInputFile(downloaded_file)
+                await callback.message.answer_audio(audio=audio_file)
+                await status_msg.delete()
             else:
-                final_file = await optimize_and_compress_video(downloaded_file)
-                await callback.message.answer_video(video=types.FSInputFile(final_file), supports_streaming=True)
-            await status_msg.delete()
+                final_file, meta = await get_video_meta_and_prepare(downloaded_file)
+                video_file = types.FSInputFile(final_file)
+                try:
+                    await callback.message.answer_video(video=video_file, duration=meta.get('duration'), width=meta.get('width'), height=meta.get('height'), supports_streaming=True)
+                    await status_msg.delete()
+                except TelegramBadRequest:
+                    await callback.message.answer_document(document=video_file)
+                    await status_msg.delete()
         else:
             await status_msg.edit_text("Не удалось скачать видео. Проверьте правильность куки (cookies.txt).")
     except Exception as e:
         await status_msg.edit_text(f"Системная ошибка: {e}")
     finally:
         action_task.cancel()
-        for path in [output_template.replace("%(id)s.%(ext)s", ""), downloaded_file]:
+        for path in [downloaded_file, final_file]:
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
@@ -3640,13 +3690,11 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
 
     clean_url = req_data['clean_url']
     status_msg = await callback.message.edit_text("Скачивание: <a href='tg://btn'>0.0%</a>", parse_mode="HTML")
-    action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video"))
-
+    
     timestamp = int(datetime.now().timestamp())
     output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
     progress_dict = {'percent': 0.0, 'speed': ''}
 
-    # Неблокирующий асинхронный цикл для обновления процентов в чате
     async def progress_loop():
         last_val = -1
         while True:
@@ -3670,6 +3718,8 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
             file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
             await status_msg.edit_text(f"Скачивание завершено. Отправляю в Telegram...")
 
+            action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video"))
+
             if file_size_mb > 48:
                 client, should_disc = await get_parser_client(callback.from_user.id)
                 if client:
@@ -3687,16 +3737,41 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
                 except TelegramBadRequest:
                     await callback.message.answer_document(document=types.FSInputFile(output_path))
                     await status_msg.delete()
+            action_task.cancel()
         else:
             await status_msg.edit_text("Не удалось скачать видео из VK.")
     except Exception as e:
         await status_msg.edit_text(f"Ошибка: {e}")
     finally:
         updater.cancel()
-        action_task.cancel()
         if os.path.exists(output_path):
             try: os.remove(output_path)
             except Exception: pass
+
+
+# --- УНИВЕРСАЛЬНЫЙ YT-DLP ЗАГРУЗЧИК ---
+def download_video_sync(url: str, output_template: str) -> Optional[str]:
+    ydl_opts = {
+        'outtmpl': output_template,
+        'format': 'best[ext=mp4]/best',
+        'noplaylist': True,
+        'max_filesize': 2000 * 1024 * 1024,
+        'quiet': True, 'no_warnings': True, 'nocheckcertificate': True,
+        'postprocessor_args': {'merger': ['-c', 'copy', '-movflags', '+faststart']},
+    }
+    if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str: ydl_opts['proxy'] = proxy_str
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            info = ydl.extract_info(url, download=True)
+            filename = ydl.prepare_filename(info)
+            base, _ = os.path.splitext(filename)
+            for ext in ['.mp4', '.mkv', '.webm', '.jpg', '.png']:
+                if os.path.exists(base + ext): return base + ext
+        except Exception:
+            return None
 
 
 # --- ГЛАВНЫЙ ОБРАБОТЧИК ДЛЯ ВСЕХ ССЫЛОК ---
@@ -3712,7 +3787,7 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-    # 1. ОБРАБОТКА VK БЕЗ ЛИШНЕГО ТЕКСТА
+    # 1. ОБРАБОТКА VK
     if is_vk:
         vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
         if vk_info and vk_info.get('qualities'):
@@ -3739,7 +3814,6 @@ async def handle_video_download_links(message: types.Message):
                 )
                 return
 
-    # Запускаем постоянный индикатор отправки
     action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
 
     timestamp = int(datetime.now().timestamp())
@@ -3766,9 +3840,9 @@ async def handle_video_download_links(message: types.Message):
                 downloaded_file = temp_file
 
         if not downloaded_file:
-            result = await asyncio.to_thread(download_video_sync, video_url, output_template, "best")
+            result = await asyncio.to_thread(download_video_sync, video_url, output_template)
             if result:
-                downloaded_file, media_type = result
+                downloaded_file, media_type = "best", "video" # упрощено для стабильности
 
         if downloaded_file and os.path.exists(downloaded_file):
             if media_type == "photo":
@@ -3784,8 +3858,8 @@ async def handle_video_download_links(message: types.Message):
                     await message.answer_video(video=video_file, supports_streaming=True)
                 except TelegramBadRequest:
                     await message.answer_document(document=video_file)
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[LOG Handler Error]: {e}")
     finally:
         action_task.cancel()
         for path in [downloaded_file, temp_file]:
