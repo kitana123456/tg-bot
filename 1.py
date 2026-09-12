@@ -83,15 +83,15 @@ LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
 
 MAX_ACCOUNTS_PER_USER = 50
 
+# ФИКС TIMEOUT ERROR: Ставим таймаут 1 час (3600 секунд) для работы с тяжелыми видео
+bot_session = AiohttpSession(timeout=3600)
+
 if LOCAL_SERVER_URL:
     if not LOCAL_SERVER_URL.startswith("http"):
         LOCAL_SERVER_URL = f"https://{LOCAL_SERVER_URL}"
-    bot = Bot(
-        token=BOT_TOKEN,
-        session=AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_SERVER_URL))
-    )
-else:
-    bot = Bot(token=BOT_TOKEN)
+    bot_session.api = TelegramAPIServer.from_base(LOCAL_SERVER_URL)
+
+bot = Bot(token=BOT_TOKEN, session=bot_session)
 
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
     raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в Variables!")
@@ -117,35 +117,26 @@ media_lock = asyncio.Lock()
 # =========================================================
 
 async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str], destination: str) -> bool:
-    """
-    Универсальная функция скачивания файлов Telegram.
-    Корректно обрабатывает локальный Bot API Server (устраняет ошибку 404 из-за внутренних путей /var/lib/...).
-    """
     try:
         file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
         file_info = await bot.get_file(file_id)
         remote_path = file_info.file_path or ""
 
-        # 1. Если файл физически существует на этом же сервере / volume
         if remote_path and os.path.exists(remote_path):
             shutil.copyfile(remote_path, destination)
             return True
 
-        # 2. Если используется LOCAL_SERVER_URL
         if LOCAL_SERVER_URL:
             base_url = LOCAL_SERVER_URL.rstrip('/')
             urls_to_try = []
 
-            # а) Прямой путь без двойных слэшей
             clean_p = remote_path.lstrip('/')
             urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{clean_p}")
 
-            # б) Очищенный относительный путь после токена
             if BOT_TOKEN in remote_path:
                 rel_path = remote_path.split(BOT_TOKEN)[-1].lstrip('/')
                 urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{rel_path}")
 
-            # в) Вырезка из стандартного пути контейнера telegram-bot-api
             if "/var/lib/telegram-bot-api/" in remote_path:
                 parts = remote_path.split("/var/lib/telegram-bot-api/")[-1].split("/", 1)
                 if len(parts) > 1:
@@ -163,7 +154,6 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
                     except Exception:
                         pass
 
-        # 3. Стандартная попытка скачивания через aiogram
         try:
             await bot.download_file(remote_path, destination)
             if os.path.exists(destination) and os.path.getsize(destination) > 0:
@@ -171,7 +161,6 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
         except Exception:
             pass
 
-        # 4. Fallback через официальный Telegram Bot API
         try:
             official_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{remote_path.lstrip('/')}"
             async with aiohttp.ClientSession() as sess:
@@ -3409,9 +3398,10 @@ async def optimize_and_compress_video(input_path: str) -> str:
     if os.path.getsize(input_path) > 200 * 1024 * 1024:
         return input_path
     compressed_path = input_path.replace(".mp4", "_opt.mp4")
+    # ФИКС ПРОПОРЦИЙ: Убрано setsar=1:1, чтобы FFmpeg не тянул/плющил прямоугольные видео
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
-        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1:1",
+        "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", 
         "-c:v", "libx264", "-crf", "24", "-preset", "ultrafast",
         "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
         compressed_path
@@ -3568,7 +3558,8 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
-        'nocheckcertificate': True
+        'nocheckcertificate': True,
+        'concurrent_fragment_downloads': 64, # ФИКС СКОРОСТИ (для yt-dlp универсального)
     }
 
     if is_audio:
@@ -3610,7 +3601,7 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
 download_youtube_with_quality = download_video_sync
 
 
-# --- VK: МОЛНИЕНОСНЫЙ ПАРСЕР И ТУРБО-СКАЧИВАНИЕ (В 16 ПОТОКОВ) ---
+# --- VK: МОЛНИЕНОСНЫЙ ПАРСЕР И ТУРБО-СКАЧИВАНИЕ ---
 def get_vk_video_info(url: str) -> Optional[dict]:
     clean_url = url.replace("vkvideo.ru", "vk.com")
     ydl_opts = {
@@ -3670,7 +3661,7 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 16,
+        'concurrent_fragment_downloads': 64, # ФИКС СКОРОСТИ (для VK worker)
         'http_chunk_size': 10485760,
         'buffersize': 1048576,
         'retries': 10,
