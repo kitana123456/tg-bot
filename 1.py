@@ -2980,7 +2980,7 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
     result_lines = []
     for line in lines:
         line_str = line.rstrip()
-        line_clean = line.strip()
+        line_clean = line_str.strip()
         if not line_clean:
             result_lines.append("")
             continue
@@ -3868,25 +3868,27 @@ async def handle_video_download_links(message: types.Message):
         vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
         if vk_info and vk_info.get('qualities'):
             qualities = vk_info['qualities']
+            is_heavy = any(q_data['size_mb'] > 48 for q_data in qualities.values()) or vk_info['duration'] > 600
 
-            req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
-            vk_pending_requests[req_key] = vk_info
+            if is_heavy:
+                req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
+                vk_pending_requests[req_key] = vk_info
 
-            buttons = []
-            for h in sorted(qualities.keys(), reverse=True):
-                size_str = f"~{int(qualities[h]['size_mb'])} МБ" if qualities[h]['size_mb'] > 0 else "HD"
-                buttons.append([InlineKeyboardButton(text=f"{h}p ({size_str})", callback_data=f"vk_dl:{req_key}:{h}")])
-            buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
-            
-            dur_min = int(vk_info['duration'] // 60)
-            await message.answer(
-                f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\n"
-                f"Длительность: <b>{dur_min} мин.</b>\n\n"
-                f"Выберите качество для скачивания:",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-                parse_mode="HTML"
-            )
-            return
+                buttons = []
+                for h in sorted(qualities.keys(), reverse=True):
+                    size_str = f"~{int(qualities[h]['size_mb'])} МБ" if qualities[h]['size_mb'] > 0 else "HD"
+                    buttons.append([InlineKeyboardButton(text=f"{h}p ({size_str})", callback_data=f"vk_dl:{req_key}:{h}")])
+                buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
+                
+                dur_min = int(vk_info['duration'] // 60)
+                await message.answer(
+                    f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\n"
+                    f"Длительность: <b>{dur_min} мин.</b>\n\n"
+                    f"Выберите качество для скачивания:",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+                    parse_mode="HTML"
+                )
+                return
 
     action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
 
