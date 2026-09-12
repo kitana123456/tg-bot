@@ -112,27 +112,14 @@ media_lock = asyncio.Lock()
 
 
 # =========================================================
-# РАБОТА С ПРОКСИ (ПОНИМАЕТ ВСЕ ФОРМАТЫ)
+# РАБОТА С ПРОКСИ
 # =========================================================
 
 def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
-    """
-    Понимает форматы:
-      socks5://user:pass@ip:port
-      socks5://ip:port
-      http://user:pass@ip:port
-      http://ip:port
-      ip:port:user:pass
-      user:pass@ip:port
-      ip:port
-    Возвращает (proto, ip, port, rdns, user, password) или None.
-    """
     if not proxy_str or not proxy_str.strip():
         return None
-
     s = proxy_str.strip().replace("\r", "").replace("\n", "")
 
-    # Уже с префиксом протокола
     m = re.match(r'^(socks5|socks4|http|https)://(?:([^:@/\s]+):([^:@/\s]+)@)?([^:@/\s]+):(\d+)/?$', s, re.IGNORECASE)
     if m:
         proto, user, password, ip, port = m.groups()
@@ -141,19 +128,16 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
             proto = "http"
         return (proto, ip, int(port), True, user or None, password or None)
 
-    # user:pass@ip:port (без протокола)
     m = re.match(r'^([^:@/\s]+):([^:@/\s]+)@([^:@/\s]+):(\d+)$', s)
     if m:
         user, password, ip, port = m.groups()
         return ("socks5", ip, int(port), True, user, password)
 
-    # ip:port:user:pass
     m = re.match(r'^([^:@/\s]+):(\d+):([^:@/\s]+):([^:@/\s]+)$', s)
     if m:
         ip, port, user, password = m.groups()
         return ("socks5", ip, int(port), True, user, password)
 
-    # ip:port
     m = re.match(r'^([^:@/\s]+):(\d+)$', s)
     if m:
         ip, port = m.groups()
@@ -196,14 +180,11 @@ def get_random_proxy() -> Optional[tuple]:
 
 
 def get_vk_proxy_url(rotate: bool = False) -> Optional[str]:
-    """Возвращает URL первого рабочего прокси из списка (для VK)."""
     global VK_FIXED_PROXY_URL
     lines = _all_proxy_strings()
     if not lines:
         return None
-
     if rotate or VK_FIXED_PROXY_URL is None:
-        # Пробуем пройти по списку, начиная с текущего, ища валидный
         start_idx = 0
         if VK_FIXED_PROXY_URL:
             for idx, l in enumerate(lines):
@@ -219,17 +200,14 @@ def get_vk_proxy_url(rotate: bool = False) -> Optional[str]:
                 print(f"[VK proxy] using {VK_FIXED_PROXY_URL}")
                 return VK_FIXED_PROXY_URL
         return None
-
     return VK_FIXED_PROXY_URL
 
 
 def get_ytdlp_proxy_str() -> Optional[str]:
-    """Тот же прокси, что и для VK API — чтобы не было рассинхрона."""
     return get_vk_proxy_url()
 
 
 def get_vk_aiohttp_connector():
-    """Коннектор aiohttp с тем же прокси, что и у VK API/yt-dlp."""
     proxy_url = get_vk_proxy_url()
     if proxy_url:
         try:
@@ -248,7 +226,6 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
     file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
     print(f"[download_tg_file] START file_id={file_id[:40]}... dest={destination}")
 
-    # 1. aiogram bot.download
     try:
         await bot.download(file_obj, destination=destination)
         if os.path.exists(destination) and os.path.getsize(destination) > 0:
@@ -257,7 +234,6 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
     except Exception as e:
         print(f"[download_tg_file] bot.download FAILED: {type(e).__name__}: {e}")
 
-    # 2. get_file + fallback
     try:
         file_info = await bot.get_file(file_id)
         remote_path = file_info.file_path or ""
@@ -322,24 +298,22 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
 
 
 # =========================================================
-# ПРОВЕРКА ПРОКСИ И VK ПРИ СТАРТЕ
+# ПРОВЕРКА ПРОКСИ ПРИ СТАРТЕ
 # =========================================================
 
 async def check_vk_proxy_at_startup():
     proxy_url = get_vk_proxy_url()
     msg_lines = ["<b>Проверка VK-прокси при старте:</b>"]
     if not proxy_url:
-        msg_lines.append("Прокси НЕ задан. VK не будет работать на Railway без прокси!")
+        msg_lines.append("Прокси НЕ задан. VK не будет работать без прокси!")
         msg_lines.append("Добавь DEFAULT_PROXY или PROXIES_RAW в Variables.")
         try:
             await bot.send_message(ADMIN_ID, "\n".join(msg_lines), parse_mode="HTML")
         except Exception:
             pass
         return
-
     msg_lines.append(f"Прокси: <code>{html.escape(proxy_url)}</code>")
 
-    # Тест доступа к VK API через прокси
     ok = False
     err_text = ""
     try:
@@ -363,11 +337,7 @@ async def check_vk_proxy_at_startup():
         except Exception as e:
             err_text = f"{type(e).__name__}: {e}"
 
-    if ok:
-        msg_lines.append("<b>VK API: OK</b>")
-    else:
-        msg_lines.append(f"<b>VK API: FAIL</b> — {html.escape(err_text)}")
-
+    msg_lines.append(f"VK API: <b>{'OK' if ok else 'FAIL'}</b>" + (f" — {html.escape(err_text)}" if err_text else ""))
     try:
         await bot.send_message(ADMIN_ID, "\n".join(msg_lines), parse_mode="HTML")
     except Exception:
@@ -949,7 +919,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
     candidates = extract_vk_candidates(target_raw)
     if not candidates or not candidates[0]:
         return False, "Введен пустой запрос VK.", None
-
     proxy_url = get_vk_proxy_url()
     if proxy_url:
         try:
@@ -958,11 +927,9 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             return False, f"Ошибка коннектора прокси: {e}", None
     else:
         connector = aiohttp.TCPConnector(ssl=False)
-
     async with aiohttp.ClientSession(connector=connector) as session:
         target_user = None
         last_api_error = None
-
         async def call_vk_method(method_name: str, method_params: dict, max_retries: int = 3):
             url = f"https://api.vk.com/method/{method_name}"
             method_params['access_token'] = token
@@ -987,7 +954,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                         return None, f"Ошибка сети: {e}"
                     await asyncio.sleep(1.5)
             return None, "Превышено число попыток обращения к VK."
-
         for cand in candidates:
             response_data, err_msg = await call_vk_method('users.get', {'user_ids': cand, 'fields': 'last_name,first_name,deactivated'})
             if err_msg:
@@ -995,7 +961,6 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
             elif response_data and isinstance(response_data, list) and len(response_data) > 0:
                 target_user = response_data[0]
                 break
-
         if not target_user:
             for cand in candidates:
                 response_data, err_msg = await call_vk_method('utils.resolveScreenName', {'screen_name': cand})
@@ -1009,17 +974,14 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                             break
                     elif obj.get('type') in ['group', 'page', 'event']:
                         return False, f"Ссылка ведет на сообщество VK (ID {obj.get('object_id')}), а не на профиль.", None
-
         if not target_user:
             return False, f"Пользователь VK не найден. {last_api_error or ''}".strip(), None
         if 'deactivated' in target_user:
             return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
-
         target_id = target_user['id']
         target_first_name = target_user.get('first_name', '')
         target_last_name = target_user.get('last_name', '')
         target_full_name = f"{target_first_name} {target_last_name}".strip()
-
         friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
         if err_msg:
             if "15" in err_msg or "30" in err_msg:
@@ -1030,22 +992,18 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
         if not friend_ids:
             return False, f"У пользователя ID {target_id} нет друзей или список скрыт.", None
-
         chunk_size = 25
         chunks = [friend_ids[j:j + chunk_size] for j in range(0, len(friend_ids), chunk_size)]
         sem = asyncio.Semaphore(3)
-
         async def fetch_sub(c):
             async with sem:
                 await asyncio.sleep(0.35)
                 return await fetch_vk_user_details_via_execute(session, token, c)
-
         chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
         friends_data = []
         for res_item in chunk_results:
             if isinstance(res_item, list):
                 friends_data.extend(res_item)
-
     report_text, stats = build_vk_sorted_report(
         friends_data,
         header_line=f"{target_full_name} https://vk.com/id{target_id}",
@@ -1062,7 +1020,6 @@ async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], fil
         return False, "Не указан VK_TOKEN в настройках.", None
     if not raw_id_list:
         return False, "Список пользователей пуст.", None
-
     proxy_url = get_vk_proxy_url()
     if proxy_url:
         try:
@@ -1071,26 +1028,21 @@ async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], fil
             return False, f"Ошибка коннектора прокси: {e}", None
     else:
         connector = aiohttp.TCPConnector(ssl=False)
-
     async with aiohttp.ClientSession(connector=connector) as session:
         chunk_size = 25
         chunks = [raw_id_list[j:j + chunk_size] for j in range(0, len(raw_id_list), chunk_size)]
         sem = asyncio.Semaphore(3)
-
         async def fetch_sub(c):
             async with sem:
                 await asyncio.sleep(0.35)
                 return await fetch_vk_user_details_via_execute(session, token, c)
-
         chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
         users_data = []
         for res_item in chunk_results:
             if isinstance(res_item, list):
                 users_data.extend(res_item)
-
     if not users_data:
         return False, "Не удалось получить данные пользователей по списку.", None
-
     report_text, stats = build_vk_sorted_report(
         users_data,
         header_line=f"{file_title} (Загружено: {len(raw_id_list)}, Обработано: {len(users_data)})"
@@ -1152,7 +1104,7 @@ class MasslookingSG(StatesGroup):
 
 
 # =========================================================
-# ИИ-АВТОПИЛОТ ДЛЯ SPAMBOT
+# SPAMBOT АВТОПИЛОТ
 # =========================================================
 
 def extract_captcha_url(resp) -> Optional[str]:
@@ -3010,10 +2962,14 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
 
 
 async def get_video_meta(file_path: str) -> tuple[int, int, int]:
+    """
+    Возвращает РЕАЛЬНЫЕ (encoded) width/height из видео-потока, с учётом rotation.
+    НЕ применяет SAR — иначе Telegram растянет картинку.
+    """
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries",
-        "stream=width,height,duration,sample_aspect_ratio,display_aspect_ratio:stream_tags=rotate:stream_side_data=rotation:format=duration",
+        "stream=width,height,duration:stream_tags=rotate:stream_side_data=rotation:format=duration",
         "-of", "json", file_path
     ]
     try:
@@ -3039,35 +2995,36 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
             if rotation in (90, 270):
                 w, h = h, w
             dur = int(float(s.get('duration') or data.get('format', {}).get('duration', 0) or 0))
-            sar = s.get('sample_aspect_ratio')
-            if sar and ':' in sar:
-                try:
-                    num, den = map(float, sar.split(':'))
-                    if den > 0 and num > 0 and num != den:
-                        w = int(round(w * (num / den)))
-                except Exception: pass
         if dur == 0:
             dur = int(float(data.get('format', {}).get('duration', 0) or 0))
         return w, h, dur
-    except Exception:
+    except Exception as e:
+        print(f"[get_video_meta] {e}")
         return 0, 0, 0
 
 
 async def apply_faststart(input_path: str) -> str:
+    """
+    Мгновенный перенос moov atom в начало MP4 без перекодирования.
+    ВАЖНО: не трогаем метаданные, чтобы сохранить оригинальные пропорции (SAR/DAR).
+    """
     output_path = input_path.replace(".mp4", "_fast.mp4")
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
         "-c", "copy", "-movflags", "+faststart",
-        "-map_metadata", "-1",
         output_path
     ]
     try:
-        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        await asyncio.wait_for(proc.communicate(), timeout=35.0)
+        proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
+        )
+        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             return output_path
-    except Exception:
-        pass
+        else:
+            print(f"[apply_faststart] ffmpeg failed: {stderr.decode('utf-8', errors='ignore')[:300]}")
+    except Exception as e:
+        print(f"[apply_faststart] {e}")
     return input_path
 
 
@@ -3084,7 +3041,7 @@ async def optimize_and_compress_video(input_path: str) -> str:
     ]
     try:
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        await asyncio.wait_for(proc.communicate(), timeout=35.0)
+        await asyncio.wait_for(proc.communicate(), timeout=60.0)
         if os.path.exists(compressed_path) and os.path.getsize(compressed_path) > 1000:
             return compressed_path
     except: pass
@@ -3097,7 +3054,7 @@ def get_vk_video_info(url: str) -> Optional[dict]:
         'quiet': True,
         'no_warnings': True,
         'skip_download': True,
-        'socket_timeout': 20,
+        'socket_timeout': 30,
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
         }
@@ -3109,7 +3066,7 @@ def get_vk_video_info(url: str) -> Optional[dict]:
         ydl_opts['proxy'] = proxy_str
         print(f"[VK info] using proxy {proxy_str}")
     else:
-        print("[VK info] NO PROXY — will likely fail on Railway")
+        print("[VK info] NO PROXY — VK may fail on Railway")
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -3159,6 +3116,8 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
         except Exception as e:
             print(f"[VK parallel] proxy connector failed: {e}")
             connector = None
+    else:
+        print("[VK parallel] NO PROXY")
 
     base_headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -3200,12 +3159,16 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
                         print(f"[VK parallel] single GET HTTP {resp.status}")
                         return False
                     downloaded = 0
+                    last_update = asyncio.get_event_loop().time()
                     with open(output_path, 'wb') as f:
-                        async for chunk in resp.content.iter_chunked(1024 * 1024):
+                        async for chunk in resp.content.iter_chunked(512 * 1024):
                             f.write(chunk)
                             downloaded += len(chunk)
                             if total_size > 0:
                                 progress_dict['percent'] = (downloaded / total_size) * 100
+                            now = asyncio.get_event_loop().time()
+                            if now - last_update >= 0.5:
+                                last_update = now
                 return os.path.exists(output_path) and os.path.getsize(output_path) > 1000
             except Exception as e:
                 print(f"[VK parallel] single GET failed: {type(e).__name__}: {e}")
@@ -3218,6 +3181,7 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
             end = min(pos + chunk_size - 1, total_size - 1)
             ranges.append((pos, end))
             pos = end + 1
+        print(f"[VK parallel] {len(ranges)} chunks, {num_connections} parallel")
 
         try:
             with open(output_path, 'wb') as f:
@@ -3230,6 +3194,7 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
         downloaded_total = 0
         lock = asyncio.Lock()
         progress_dict['percent'] = 0.0
+        failed_ranges = []
 
         async def fetch_range(start: int, end: int, attempt: int = 0):
             nonlocal downloaded_total
@@ -3242,6 +3207,9 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
                         data = await resp.read()
                         if not data:
                             raise Exception("empty response")
+                        expected = end - start + 1
+                        if len(data) < expected:
+                            raise Exception(f"short read {len(data)}/{expected}")
                         with open(output_path, 'r+b') as f:
                             f.seek(start)
                             f.write(data)
@@ -3255,12 +3223,17 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
                         return await fetch_range(start, end, attempt + 1)
                     else:
                         print(f"[VK parallel] range {start}-{end} failed: {e}")
+                        failed_ranges.append((start, end))
                         raise
 
         try:
             await asyncio.gather(*[fetch_range(s, e) for s, e in ranges])
         except Exception:
             return False
+
+        if failed_ranges:
+            return False
+
         final_size = os.path.getsize(output_path) if os.path.exists(output_path) else 0
         print(f"[VK parallel] done, size={final_size}, expected={total_size}")
         return final_size > 1000 and final_size == total_size
@@ -3274,21 +3247,35 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
             if total > 0:
                 progress_dict['percent'] = (downloaded / total) * 100
                 progress_dict['speed'] = d.get('_speed_str', '').strip()
+        elif d['status'] == 'finished':
+            progress_dict['percent'] = 100.0
+
     ydl_opts = {
         'outtmpl': output_path,
-        'format': f'best[height<={quality}][ext=mp4]/best[ext=mp4]/best',
+        'format': (
+            f'bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/'
+            f'bestvideo[height<={quality}]+bestaudio/'
+            f'best[height<={quality}][ext=mp4]/best[height<={quality}]/best'
+        ),
         'noplaylist': True,
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'socket_timeout': 20,
-        'concurrent_fragment_downloads': 32,
+        'socket_timeout': 30,
+        'concurrent_fragment_downloads': 16,
         'http_chunk_size': 1048576,
-        'retries': 10,
-        'fragment_retries': 10,
+        'retries': 20,
+        'fragment_retries': 20,
+        'skip_unavailable_fragments': False,
+        'hls_prefer_native': True,
+        'merge_output_format': 'mp4',
         'progress_hooks': [hook],
         'http_headers': {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+        },
+        'external_downloader': 'ffmpeg',
+        'external_downloader_args': {
+            'ffmpeg_i': ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5']
         }
     }
     if os.path.exists("cookies.txt"):
@@ -3302,104 +3289,18 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
-        return os.path.exists(output_path) and os.path.getsize(output_path) > 1000
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
+            return True
+        base, _ = os.path.splitext(output_path)
+        for ext in ['.mp4', '.mkv', '.webm']:
+            if os.path.exists(base + ext) and os.path.getsize(base + ext) > 1000:
+                if base + ext != output_path:
+                    shutil.move(base + ext, output_path)
+                return True
+        return False
     except Exception as e:
         print(f"[VK Worker Error]: {type(e).__name__}: {e}")
         return False
-
-
-@dp.callback_query(F.data.startswith("vk_dl:"))
-async def process_vk_quality_download(callback: types.CallbackQuery):
-    await callback.answer()
-    parts = callback.data.split(":")
-    if len(parts) != 3: return
-    _, req_key, quality = parts
-    quality_int = int(quality)
-    req_data = vk_pending_requests.pop(req_key, None)
-    if not req_data:
-        await callback.message.edit_text("Ссылка устарела.")
-        return
-    clean_url = req_data['clean_url']
-    qualities = req_data.get('qualities', {})
-    q_info = qualities.get(quality_int, {})
-    direct_url = q_info.get('url')
-    size_mb = q_info.get('size_mb', 0)
-    protocol = q_info.get('protocol', '') or ''
-    extra_headers = q_info.get('http_headers', {})
-    print(f"[VK handler] quality={quality}, protocol={protocol}, url={'yes' if direct_url else 'no'}, size={size_mb}MB")
-
-    status_msg = await callback.message.edit_text("Скачивание: <a href='tg://btn'>0.0%</a>", parse_mode="HTML")
-    timestamp = int(datetime.now().timestamp())
-    output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
-    progress_dict = {'percent': 0.0, 'speed': ''}
-
-    async def progress_loop():
-        last_val = -1
-        while True:
-            await asyncio.sleep(1.2)
-            val = progress_dict['percent']
-            if val > 0 and round(val, 1) != last_val:
-                last_val = round(val, 1)
-                try:
-                    await status_msg.edit_text(f"Скачивание: <a href='tg://btn'>{val:.1f}%</a>", parse_mode="HTML")
-                except Exception: pass
-
-    updater = asyncio.create_task(progress_loop())
-    final_file = None
-    ok = False
-    try:
-        is_hls = 'm3u8' in protocol.lower() or 'dash' in protocol.lower() or (direct_url and '.m3u8' in direct_url.lower())
-        if is_hls:
-            print("[VK handler] HLS -> yt-dlp")
-            updater.cancel()
-            ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
-        else:
-            if direct_url:
-                try:
-                    ok = await download_vk_parallel(direct_url, output_path, size_mb, extra_headers=extra_headers, progress_dict=progress_dict, num_connections=16)
-                except Exception as e:
-                    print(f"[VK handler] parallel failed: {type(e).__name__}: {e}")
-                    ok = False
-            if not ok:
-                print("[VK handler] parallel failed, fallback to yt-dlp")
-                updater.cancel()
-                try:
-                    await status_msg.edit_text("Резервный метод скачивания...", parse_mode="HTML")
-                except Exception: pass
-                updater = asyncio.create_task(progress_loop())
-                ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
-        updater.cancel()
-        if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            try:
-                await status_msg.edit_text("Обработка и отправка в Telegram...", parse_mode="HTML")
-            except Exception: pass
-            final_file = await apply_faststart(output_path)
-            w, h, dur = await get_video_meta(final_file)
-            print(f"[VK handler] meta: {w}x{h}, dur={dur}s")
-            kwargs = {'supports_streaming': True}
-            if w > 0 and h > 0:
-                kwargs['width'] = w
-                kwargs['height'] = h
-            if dur > 0:
-                kwargs['duration'] = dur
-            try:
-                await callback.message.answer_video(video=types.FSInputFile(final_file), **kwargs)
-                await status_msg.delete()
-            except TelegramBadRequest as e:
-                print(f"[VK handler] answer_video failed: {e}, sending as doc")
-                await callback.message.answer_document(document=types.FSInputFile(final_file))
-                await status_msg.delete()
-        else:
-            await status_msg.edit_text("Не удалось скачать видео из VK. Проверь прокси и логи Railway.", parse_mode="HTML")
-    except Exception as e:
-        print(f"[VK handler] Exception: {type(e).__name__}: {e}")
-        await status_msg.edit_text(f"Ошибка: {e}", parse_mode="HTML")
-    finally:
-        updater.cancel()
-        for p in [output_path, final_file]:
-            if p and os.path.exists(p):
-                try: os.remove(p)
-                except Exception: pass
 
 
 @dp.message(F.text & ~F.state, lambda msg: any(x in msg.text.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"]))
@@ -3439,6 +3340,130 @@ async def handle_vk_video_link(message: types.Message):
         print(f"[VK handler] edit_text failed: {e}")
 
 
+@dp.callback_query(F.data.startswith("vk_dl:"))
+async def process_vk_quality_download(callback: types.CallbackQuery):
+    await callback.answer()
+    parts = callback.data.split(":")
+    if len(parts) != 3: return
+    _, req_key, quality = parts
+    quality_int = int(quality)
+    req_data = vk_pending_requests.pop(req_key, None)
+    if not req_data:
+        await callback.message.edit_text("Ссылка устарела.")
+        return
+    clean_url = req_data['clean_url']
+    qualities = req_data.get('qualities', {})
+    q_info = qualities.get(quality_int, {})
+    direct_url = q_info.get('url')
+    size_mb = q_info.get('size_mb', 0)
+    protocol = q_info.get('protocol', '') or ''
+    extra_headers = q_info.get('http_headers', {})
+    print(f"[VK handler] q={quality} protocol={protocol} url={'yes' if direct_url else 'no'} size={size_mb}MB")
+
+    status_msg = await callback.message.edit_text("Скачивание: <a href='tg://btn'>0.0%</a>", parse_mode="HTML")
+    timestamp = int(datetime.now().timestamp())
+    output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
+    progress_dict = {'percent': 0.0, 'speed': ''}
+
+    async def progress_loop():
+        last_val = -1
+        last_change_time = asyncio.get_event_loop().time()
+        while True:
+            await asyncio.sleep(1.0)
+            val = progress_dict['percent']
+            if val > 0 and round(val, 1) != last_val:
+                last_val = round(val, 1)
+                last_change_time = asyncio.get_event_loop().time()
+                try:
+                    await status_msg.edit_text(
+                        f"Скачивание: <a href='tg://btn'>{val:.1f}%</a>",
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+            else:
+                if val == 0 and (asyncio.get_event_loop().time() - last_change_time) > 60:
+                    try:
+                        await status_msg.edit_text(
+                            "Скачивание занимает время, идёт соединение...",
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
+                    last_change_time = asyncio.get_event_loop().time()
+
+    updater = asyncio.create_task(progress_loop())
+    final_file = None
+    ok = False
+    try:
+        is_hls = 'm3u8' in protocol.lower() or 'dash' in protocol.lower() or (direct_url and '.m3u8' in direct_url.lower())
+        if is_hls:
+            print("[VK handler] HLS -> yt-dlp (ffmpeg)")
+            updater.cancel()
+            ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
+        else:
+            if direct_url:
+                try:
+                    ok = await download_vk_parallel(
+                        direct_url, output_path, size_mb,
+                        extra_headers=extra_headers,
+                        progress_dict=progress_dict,
+                        num_connections=16
+                    )
+                except Exception as e:
+                    print(f"[VK handler] parallel exception: {type(e).__name__}: {e}")
+                    ok = False
+            if not ok:
+                print("[VK handler] parallel failed, fallback to yt-dlp")
+                updater.cancel()
+                try:
+                    await status_msg.edit_text("Скачивание через резервный метод...", parse_mode="HTML")
+                except Exception: pass
+                updater = asyncio.create_task(progress_loop())
+                ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
+        updater.cancel()
+        if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
+            try:
+                await status_msg.edit_text("Обработка и отправка...", parse_mode="HTML")
+            except Exception: pass
+            final_file = await apply_faststart(output_path)
+            w, h, dur = await get_video_meta(final_file)
+            print(f"[VK handler] meta: {w}x{h}, dur={dur}s")
+            kwargs = {'supports_streaming': True}
+            if w > 0 and h > 0:
+                kwargs['width'] = w
+                kwargs['height'] = h
+            if dur > 0:
+                kwargs['duration'] = dur
+            try:
+                await callback.message.answer_video(video=types.FSInputFile(final_file), **kwargs)
+                await status_msg.delete()
+            except TelegramBadRequest as e:
+                print(f"[VK handler] answer_video failed: {e}, sending as doc")
+                try:
+                    await callback.message.answer_document(document=types.FSInputFile(final_file))
+                    await status_msg.delete()
+                except Exception as e2:
+                    await status_msg.edit_text(f"Не удалось отправить: {e2}", parse_mode="HTML")
+        else:
+            await status_msg.edit_text(
+                "<b>Не удалось скачать видео VK.</b>\n\nПроверь логи Railway с префиксом <code>[VK</code>.",
+                parse_mode="HTML"
+            )
+    except Exception as e:
+        print(f"[VK handler] Exception: {type(e).__name__}: {e}")
+        await status_msg.edit_text(f"Ошибка: {e}", parse_mode="HTML")
+    finally:
+        updater.cancel()
+        for p in [output_path, final_file]:
+            if p and os.path.exists(p) and p != output_path:
+                try: os.remove(p)
+                except Exception: pass
+        if os.path.exists(output_path):
+            try: os.remove(output_path)
+            except Exception: pass
+
+
 def download_video_sync(url: str, output_template: str, quality: str = "best") -> tuple[Optional[str], str]:
     is_audio = (quality == "audio")
     is_youtube = any(x in url.lower() for x in ["youtube.com", "youtu.be"])
@@ -3448,7 +3473,7 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'socket_timeout': 20,
+        'socket_timeout': 30,
         'concurrent_fragment_downloads': 64,
     }
     if is_audio:
@@ -3530,7 +3555,7 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
                                     if os.path.exists(photo_path): return photo_path, "photo"
             except Exception: continue
     try:
-        ydl_opts = {'outtmpl': output_path, 'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', 'quiet': True, 'socket_timeout': 20}
+        ydl_opts = {'outtmpl': output_path, 'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', 'quiet': True, 'socket_timeout': 30}
         if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
         proxy_str = get_ytdlp_proxy_str()
         if proxy_str: ydl_opts['proxy'] = proxy_str
@@ -3677,7 +3702,6 @@ async def handle_video_download_links(message: types.Message):
         if 'check_access' in globals() and not await check_access(message): return
     except Exception: pass
     url_lower = video_url.lower()
-    is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
     is_youtube = any(x in url_lower for x in ["youtube.com", "youtu.be"])
     if is_youtube:
         req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
@@ -3760,7 +3784,6 @@ async def main():
     except Exception:
         pass
 
-    # Проверка прокси и VK API
     try:
         await check_vk_proxy_at_startup()
     except Exception as e:
