@@ -122,7 +122,7 @@ media_lock = asyncio.Lock()
 
 
 # =========================================================
-# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM (ФИКС ОШИБКИ 404)
+# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM
 # =========================================================
 
 async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str], destination: str) -> bool:
@@ -249,7 +249,7 @@ def get_vk_proxy_url(rotate: bool = False) -> Optional[str]:
     if DEFAULT_PROXY_ENV:
         lines.append(DEFAULT_PROXY_ENV)
     if PROXIES_RAW_ENV:
-        lines.extend([l.strip() for l in PROXIES_RAW_ENV.splitlines() if l.strip() and not line.startswith("#")])
+        lines.extend([l.strip() for l in PROXIES_RAW_ENV.splitlines() if l.strip() and not l.startswith("#")])
     lines = list(dict.fromkeys(lines))
 
     if not lines:
@@ -408,40 +408,6 @@ def update_account_status_in_db(acc_id: int, emoji: str):
         conn.commit()
 
 
-def create_mailing_record(user_id: int, account_phone: str, targets: List[str], mail_text: str, media_ids: List[int], auto_rotate: int = 0) -> int:
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO mailings (
-                user_id, account_phone, status, total_targets, text_preview, 
-                targets_json, media_ids_json, mail_text, auto_rotate
-            ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
-        """, (
-            user_id, account_phone, len(targets), mail_text[:100],
-            json.dumps(targets), json.dumps(media_ids), mail_text, auto_rotate
-        ))
-        conn.commit()
-        return cursor.lastrowid
-
-
-def update_mailing_progress(mailing_id: int, success: int, failed: int, current_index: int, status: str = 'running', account_phone: Optional[str] = None):
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        if account_phone:
-            cursor.execute("""
-                UPDATE mailings
-                SET success_count = ?, failed_count = ?, current_index = ?, status = ?, account_phone = ?
-                WHERE id = ?
-            """, (success, failed, current_index, status, account_phone, mailing_id))
-        else:
-            cursor.execute("""
-                UPDATE mailings
-                SET success_count = ?, failed_count = ?, current_index = ?, status = ?
-                WHERE id = ?
-            """, (success, failed, current_index, status, mailing_id))
-        conn.commit()
-
-
 def finish_mailing_record(mailing_id: int, success: int, failed: int, status: str):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
@@ -553,18 +519,6 @@ def update_account_profile_info(acc_id: int, first_name: str, last_name: str, us
             SET first_name = ?, last_name = ?, username = ?
             WHERE id = ?
         """, (first_name or "", last_name or "", username or "", acc_id))
-        conn.commit()
-
-
-def update_account_last_mailed(acc_id: int):
-    if acc_id == 0:
-        return
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "UPDATE user_accounts SET last_mailed_at = CURRENT_TIMESTAMP WHERE id = ?",
-            (acc_id,)
-        )
         conn.commit()
 
 
@@ -1588,7 +1542,6 @@ async def show_mailings_list_cmd(callback: types.CallbackQuery, state: FSMContex
         await callback.message.answer(
             "Рассылок пока нет.",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="Назад в Рассылки", callback_data="menu:mailing")],
                 [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
             ])
         )
@@ -1606,7 +1559,6 @@ async def show_mailings_list_cmd(callback: types.CallbackQuery, state: FSMContex
         ])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="Очистить историю", callback_data="clear_all_mailings")])
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад в Рассылки", callback_data="menu:mailing")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
 
     await callback.message.answer("<b>Ваши рассылки:</b>", reply_markup=kb, parse_mode="HTML")
@@ -1633,9 +1585,6 @@ async def show_mailing_detail_callback(callback: types.CallbackQuery):
     kb = InlineKeyboardMarkup(inline_keyboard=[])
     if status == 'running':
         kb.inline_keyboard.append([InlineKeyboardButton(text="Остановить", callback_data=f"stop_mail:{m_id}")])
-    elif 'paused' in status or 'block' in status or status == 'stopped':
-        kb.inline_keyboard.append([InlineKeyboardButton(text="Возобновить этим же аккаунтом", callback_data=f"resume_mail:same:{m_id}")])
-        kb.inline_keyboard.append([InlineKeyboardButton(text="Возобновить ДРУГИМ аккаунтом", callback_data=f"resume_mail:pick:{m_id}")])
 
     kb.inline_keyboard.append([InlineKeyboardButton(text="Удалить эту рассылку", callback_data=f"del_mail:{m_id}")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="Назад к списку", callback_data="menu:mailings_list")])
@@ -2262,8 +2211,7 @@ async def profiles_hub_menu(callback: types.CallbackQuery, state: FSMContext):
             InlineKeyboardButton(text="Добавить аккаунт", callback_data="menu:add_acc")
         ],
         [
-            InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker"),
-            InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing")
+            InlineKeyboardButton(text="Чекер аккаунтов", callback_data="menu:checker")
         ],
         [
             InlineKeyboardButton(text="Массовое редактирование", callback_data="menu:mass_edit_start")
@@ -3350,10 +3298,6 @@ async def keep_upload_action(chat_id: int, action: str = "upload_video"):
 
 
 async def get_video_meta(file_path: str) -> tuple[int, int, int]:
-    """
-    Получает точные display width, height и duration через ffprobe
-    с учетом реального соотношения сторон (SAR/DAR), исключая растянутые пропорции.
-    """
     cmd = [
         "ffprobe", "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,duration,sample_aspect_ratio,display_aspect_ratio:format=duration",
@@ -3383,9 +3327,6 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
 
 
 async def apply_faststart(input_path: str) -> str:
-    """
-    Мгновенный перенос moov atom в начало файла (стриминг без задержек и ожидания 100% скачивания).
-    """
     output_path = input_path.replace(".mp4", "_fast.mp4")
     cmd = [
         "ffmpeg", "-y", "-i", input_path,
@@ -3663,7 +3604,6 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
                 progress_dict['percent'] = (downloaded / total) * 100
                 progress_dict['speed'] = d.get('_speed_str', '').strip()
 
-    # Приоритет прямого CDN MP4 без водяного знака + 64 одновременных потока скачивания
     ydl_opts = {
         'outtmpl': output_path,
         'format': f'best[protocol^=http][height<={quality}][ext=mp4]/best[protocol^=http][ext=mp4]/best[height<={quality}][ext=mp4]/best[ext=mp4]/best',
@@ -3671,9 +3611,9 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 64,  # СКАЧИВАНИЕ В 64 ПОТОКА
-        'http_chunk_size': 10485760,           # 10 МБ чанк
-        'buffersize': 4194304,                 # 4 МБ буфер
+        'concurrent_fragment_downloads': 64,
+        'http_chunk_size': 10485760,
+        'buffersize': 4194304,
         'retries': 15,
         'fragment_retries': 15,
         'progress_hooks': [hook],
@@ -3779,7 +3719,7 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                 except Exception: pass
 
 
-# --- ХЭНДЛЕР VK С ЖИВЫМ ПРОГРЕСС-БАРОМ, 64 ПОТОКАМИ И БЕЗ ВОДЯНОГО ЗНАКА ---
+# --- ХЭНДЛЕР ВЫБОРА КАЧЕСТВА VK (> 50 МБ) ---
 @dp.callback_query(F.data.startswith("vk_dl:"))
 async def process_vk_quality_download(callback: types.CallbackQuery):
     await callback.answer()
@@ -3802,7 +3742,7 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
     async def progress_loop():
         last_val = -1
         while True:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(1.2)
             val = progress_dict['percent']
             if val > 0 and round(val, 1) != last_val:
                 last_val = round(val, 1)
@@ -3822,7 +3762,6 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
         if ok and os.path.exists(output_path):
             await status_msg.edit_text("Обработка потока и отправка в Telegram...")
 
-            # Подготавливаем стриминг (faststart) и читаем точные пропорции
             final_file = await apply_faststart(output_path)
             w, h, dur = await get_video_meta(final_file)
 
@@ -3871,51 +3810,104 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-  
-Они пропали из-за одной строчки с проверкой if is_heavy: в функции handle_video_download_links.
-В чём была причина:
-Меню выбора качества: В коде стояло условие:
-code
-Python
-is_heavy = any(q_data['size_mb'] > 48 for q_data in qualities.values()) or vk_info['duration'] > 600
-if is_heavy:
-    # показать кнопки с качеством
-Если видео шло меньше 10 минут, весило меньше 48 МБ или VK в ответе не прислал точный размер (size_mb == 0), скрипт просто пропускал показ кнопок и сразу переходил к обычной загрузке.
-Проценты скачивания (прогресс-бар): Сам прогресс-бар (Скачивание: 15.4%) прописан в хендлере process_vk_quality_download, который вызывается только при нажатии на кнопку выбора качества. Раз меню не появлялось — скачивание шло через общую функцию без отображения процентов.
-Как исправить:
-Замените в вашем коде блок проверки VK в функции handle_video_download_links (строки ~1350-1375) на этот вариант:
-code
-Python
-# 1. ОБРАБОТКА VK С МЕНЮ ВЫБОРА КАЧЕСТВА И ПРОГРЕСС-БАРОМ
+    # ==========================================
+    # 1. ОБРАБОТКА VK
+    # ==========================================
     if is_vk:
-        status_check = await message.answer("🔍 Получаю доступные качества видео VK...")
         vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
-        
-        if vk_info and vk_info.get('qualities'):
-            qualities = vk_info['qualities']
+        clean_url = vk_info['clean_url'] if vk_info else video_url.replace("vkvideo.ru", "vk.com")
+        qualities = vk_info.get('qualities', {}) if vk_info else {}
+        dur = vk_info.get('duration', 0) if vk_info else 0
+
+        # Видео тяжелое: > 50 МБ или длительность > 10 минут
+        is_heavy = any(q_data['size_mb'] > 50 for q_data in qualities.values()) or dur > 600
+
+        # Если видео БОЛЬШЕ 50 МБ -> показываем меню с выбором качества
+        if is_heavy and qualities:
             req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
             vk_pending_requests[req_key] = vk_info
 
             buttons = []
             for h in sorted(qualities.keys(), reverse=True):
-                size_str = f" (~{int(qualities[h]['size_mb'])} МБ)" if qualities[h]['size_mb'] > 0 else ""
-                buttons.append([InlineKeyboardButton(text=f"{h}p{size_str}", callback_data=f"vk_dl:{req_key}:{h}")])
+                size_str = f"~{int(qualities[h]['size_mb'])} МБ" if qualities[h]['size_mb'] > 0 else "HD"
+                buttons.append([InlineKeyboardButton(text=f"{h}p ({size_str})", callback_data=f"vk_dl:{req_key}:{h}")])
             buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
-            
-            dur = vk_info.get('duration', 0)
-            dur_str = f"{int(dur // 60)} мин." if dur > 0 else "неизвестно"
-            
-            await status_check.edit_text(
-                f"📹 Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\n"
-                f"⏱ Длительность: <b>{dur_str}</b>\n\n"
+
+            dur_min = int(dur // 60)
+            await message.answer(
+                f"📹 Видео VK: <b>{html.escape(vk_info.get('title', 'VK Video')[:50])}</b>\n"
+                f"⏱ Длительность: <b>{dur_min} мин.</b> (Файл > 50 МБ)\n\n"
                 f"Выберите качество для скачивания:",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
                 parse_mode="HTML"
             )
             return
-        else:
-            await status_check.delete()
 
+        # Если видео ДО 50 МБ -> скачиваем СРАЗУ с прогресс-баром
+        status_msg = await message.answer("Скачивание: <a href='tg://btn'>0.0%</a>", parse_mode="HTML")
+        timestamp = int(datetime.now().timestamp())
+        output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{message.from_user.id}_{timestamp}.mp4")
+        progress_dict = {'percent': 0.0, 'speed': ''}
+
+        async def progress_loop():
+            last_val = -1
+            while True:
+                await asyncio.sleep(1.2)
+                val = progress_dict['percent']
+                if val > 0 and round(val, 1) != last_val:
+                    last_val = round(val, 1)
+                    try:
+                        await status_msg.edit_text(f"Скачивание: <a href='tg://btn'>{val:.1f}%</a>", parse_mode="HTML")
+                    except Exception:
+                        pass
+
+        updater = asyncio.create_task(progress_loop())
+        final_file = None
+
+        try:
+            ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, "1080", progress_dict)
+            updater.cancel()
+
+            if ok and os.path.exists(output_path):
+                await status_msg.edit_text("Обработка потока и отправка...")
+                final_file = await apply_faststart(output_path)
+                w, h, v_dur = await get_video_meta(final_file)
+
+                kwargs = {'supports_streaming': True}
+                if w > 0 and h > 0:
+                    kwargs['width'] = w
+                    kwargs['height'] = h
+                if v_dur > 0:
+                    kwargs['duration'] = v_dur
+
+                try:
+                    await message.answer_video(
+                        video=types.FSInputFile(final_file),
+                        request_timeout=1800,
+                        **kwargs
+                    )
+                    await status_msg.delete()
+                except TelegramBadRequest:
+                    await message.answer_document(
+                        document=types.FSInputFile(final_file),
+                        request_timeout=1800
+                    )
+                    await status_msg.delete()
+            else:
+                await status_msg.edit_text("Не удалось скачать видео из VK.")
+        except Exception as e:
+            await status_msg.edit_text(f"Ошибка: {e}")
+        finally:
+            updater.cancel()
+            for p in [output_path, final_file]:
+                if p and os.path.exists(p):
+                    try: os.remove(p)
+                    except Exception: pass
+        return
+
+    # ==========================================
+    # 2. ОБРАБОТКА ДРУГИХ СЕРВИСОВ (TikTok, Insta, Reddit и др.)
+    # ==========================================
     action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
 
     timestamp = int(datetime.now().timestamp())
@@ -3950,31 +3942,20 @@ Python
             if media_type == "photo":
                 await message.answer_photo(photo=types.FSInputFile(downloaded_file), request_timeout=600)
             else:
-                if is_vk:
-                    final_file = await apply_faststart(downloaded_file)
-                else:
-                    final_file = await optimize_and_compress_video(downloaded_file)
-
-                w, h, dur = await get_video_meta(final_file)
+                final_file = await optimize_and_compress_video(downloaded_file)
+                w, h, dur_v = await get_video_meta(final_file)
                 kwargs = {'supports_streaming': True}
                 if w > 0 and h > 0:
                     kwargs['width'] = w
                     kwargs['height'] = h
-                if dur > 0:
-                    kwargs['duration'] = dur
+                if dur_v > 0:
+                    kwargs['duration'] = dur_v
 
                 video_file = types.FSInputFile(final_file)
                 try:
-                    await message.answer_video(
-                        video=video_file,
-                        request_timeout=1800,
-                        **kwargs
-                    )
+                    await message.answer_video(video=video_file, request_timeout=1800, **kwargs)
                 except TelegramBadRequest:
-                    await message.answer_document(
-                        document=video_file,
-                        request_timeout=1800
-                    )
+                    await message.answer_document(document=video_file, request_timeout=1800)
     except Exception as e:
         print(f"[LOG Handler Error]: {e}")
     finally:
@@ -3986,7 +3967,7 @@ Python
 
 
 # =========================================================
-# ЗАПУСК
+# ЗАПУСК БОТА
 # =========================================================
 
 async def main():
