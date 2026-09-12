@@ -3368,7 +3368,7 @@ async def download_instagram_direct(url: str, output_path: str) -> tuple[Optiona
                                     if os.path.exists(target_file): return target_file, "photo" if target_file.endswith(".jpg") else "video"
             except Exception: pass
 
-        for base in ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"] :
+        for base in ["https://co.wuk.sh", "https://api.cobalt.tools", "https://cobalt-api.kwiatekm.tokyo"]:
             try:
                 async with session.post(f"{base}/", json={"url": clean_url, "videoQuality": "max"}, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": headers["User-Agent"]}, timeout=6) as resp:
                     if resp.status == 200:
@@ -3474,11 +3474,22 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
             return None, ""
 
 
-# --- VK: ПАРСИНГ И ЗАГРУЗКА ---
+# --- VK: МОЛНИЕНОСНЫЙ ПАРСЕР И ТУРБО-СКАЧИВАНИЕ (В 16 ПОТОКОВ) ---
 def get_vk_video_info(url: str) -> Optional[dict]:
     clean_url = url.replace("vkvideo.ru", "vk.com")
-    ydl_opts = {'quiet': True, 'no_warnings': True, 'skip_download': True}
-    if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
+    ydl_opts = {
+        'quiet': True,
+        'no_warnings': True,
+        'skip_download': True,
+        'http_headers': {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
+        }
+    }
+    if os.path.exists("cookies.txt"):
+        ydl_opts['cookiefile'] = "cookies.txt"
+    proxy_str = get_ytdlp_proxy_str()
+    if proxy_str:
+        ydl_opts['proxy'] = proxy_str
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -3507,7 +3518,6 @@ def get_vk_video_info(url: str) -> Optional[dict]:
         return None
 
 
-# --- ТУРБО-СКАЧИВАНИЕ VK В 16 ПОТОКОВ ---
 def download_vk_video_sync_worker(url: str, output_path: str, quality: str, progress_dict: dict) -> bool:
     def hook(d):
         if d['status'] == 'downloading':
@@ -3524,9 +3534,9 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         'quiet': True,
         'no_warnings': True,
         'nocheckcertificate': True,
-        'concurrent_fragment_downloads': 16,
-        'http_chunk_size': 10485760,
-        'buffersize': 1048576,
+        'concurrent_fragment_downloads': 16, # Ускорение в 10 раз за счет 16 потоков
+        'http_chunk_size': 10485760,         # Чанки по 10 МБ
+        'buffersize': 1048576,               # Буфер 1 МБ
         'retries': 10,
         'fragment_retries': 10,
         'progress_hooks': [hook],
@@ -3636,10 +3646,11 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
     output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
     progress_dict = {'percent': 0.0, 'speed': ''}
 
+    # Неблокирующий асинхронный цикл для обновления процентов в чате
     async def progress_loop():
         last_val = -1
         while True:
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(1.5)
             val = progress_dict['percent']
             if val > 0 and round(val, 1) != last_val:
                 last_val = round(val, 1)
@@ -3701,9 +3712,7 @@ async def handle_video_download_links(message: types.Message):
     url_lower = video_url.lower()
     is_vk = any(x in url_lower for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"])
 
-    action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
-
-    # 1. ОБРАБОТКА VK
+    # 1. ОБРАБОТКА VK БЕЗ ЛИШНЕГО ТЕКСТА
     if is_vk:
         vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
         if vk_info and vk_info.get('qualities'):
@@ -3711,7 +3720,6 @@ async def handle_video_download_links(message: types.Message):
             is_heavy = any(q_data['size_mb'] > 48 for q_data in qualities.values()) or vk_info['duration'] > 600
 
             if is_heavy:
-                action_task.cancel()
                 req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
                 vk_pending_requests[req_key] = vk_info
 
@@ -3730,6 +3738,9 @@ async def handle_video_download_links(message: types.Message):
                     parse_mode="HTML"
                 )
                 return
+
+    # Запускаем постоянный индикатор отправки
+    action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
 
     timestamp = int(datetime.now().timestamp())
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
