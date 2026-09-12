@@ -1115,6 +1115,78 @@ async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], fil
 
 
 # =========================================================
+# НОВОЕ: парсинг с обновлением прогресса в сообщении
+# =========================================================
+
+async def _vk_parse_with_progress(status_msg, token: str, ids: List[str], file_title: str) -> tuple[bool, str, Optional[dict]]:
+    token = token.strip().strip('"').strip("'") if token else ""
+    if not token:
+        return False, "Не указан VK_TOKEN.", None
+    if not ids:
+        return False, "Список пользователей пуст.", None
+
+    proxy_url = get_vk_proxy_url()
+    if proxy_url:
+        try:
+            connector = ProxyConnector.from_url(proxy_url)
+        except Exception as e:
+            return False, f"Ошибка коннектора прокси: {e}", None
+    else:
+        connector = aiohttp.TCPConnector(ssl=False)
+
+    total = len(ids)
+    users_data = []
+    processed_count = 0
+    last_ui_update = [asyncio.get_event_loop().time()]
+
+    async with aiohttp.ClientSession(connector=connector) as session:
+        chunk_size = 25
+        chunks = [ids[j:j + chunk_size] for j in range(0, len(ids), chunk_size)]
+        sem = asyncio.Semaphore(3)
+        lock = asyncio.Lock()
+
+        async def fetch_sub(chunk):
+            nonlocal processed_count
+            async with sem:
+                await asyncio.sleep(0.35)
+                result = await fetch_vk_user_details_via_execute(session, token, chunk)
+                async with lock:
+                    if isinstance(result, list):
+                        users_data.extend(result)
+                    processed_count += len(chunk)
+                    now = asyncio.get_event_loop().time()
+                    if now - last_ui_update[0] >= 1.5:
+                        last_ui_update[0] = now
+                        pct = int((processed_count / total) * 100) if total > 0 else 0
+                        try:
+                            await status_msg.edit_text(
+                                f"Парсинг VK-профилей...\n\n"
+                                f"Обработано: {processed_count} / {total} ({pct}%)\n"
+                                f"Получено данных: {len(users_data)}",
+                                parse_mode="HTML"
+                            )
+                        except Exception:
+                            pass
+                return result
+
+        try:
+            await asyncio.gather(*[fetch_sub(c) for c in chunks])
+        except Exception as e:
+            print(f"[VK parse] exception: {e}")
+
+    if not users_data:
+        return False, "Не удалось получить данные ни по одному профилю.", None
+
+    report_text, stats = build_vk_sorted_report(
+        users_data,
+        header_line=f"{file_title} (Запрошено: {total}, Обработано: {len(users_data)})"
+    )
+    stats['target_name'] = file_title
+    stats['target_id'] = "file"
+    return True, report_text, stats
+
+
+# =========================================================
 # FSM
 # =========================================================
 
@@ -1598,6 +1670,10 @@ async def process_vk_target(message: types.Message, state: FSMContext):
     except Exception: pass
 
 
+# =========================================================
+# НОВОЕ: авто-парсинг любого .txt, распознавание VK-базы с прогрессом
+# =========================================================
+
 @dp.message(F.document)
 async def process_unsolicited_document(message: types.Message, state: FSMContext):
     current_state = await state.get_state()
@@ -1605,42 +1681,97 @@ async def process_unsolicited_document(message: types.Message, state: FSMContext
         return
     if not await check_access(message):
         return
+
     doc = message.document
     if not (doc.file_name and doc.file_name.lower().endswith(('.txt', '.csv', '.log'))):
         return
+
     if not VK_TOKEN:
-        await message.answer("Не указан VK_TOKEN в Variables.")
+        await message.answer("Не указан <code>VK_TOKEN</code> в Variables.", parse_mode="HTML")
         return
-    status_msg = await message.answer("Принято, считываю данные из файла...")
+
+    status_msg = await message.answer("Читаю файл...")
+
     file_name = doc.file_name or "vk_import"
     file_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_auto_{message.from_user.id}.txt")
+
     try:
         download_ok = await download_tg_file(doc, destination=file_path)
         if not download_ok:
-            await status_msg.edit_text("Не удалось загрузить файл из Telegram. Попробуйте еще раз.")
+            await status_msg.edit_text(
+                "Не удалось загрузить файл из Telegram.\n\n"
+                "Проверь логи Railway с префиксом [download_tg_file].",
+                parse_mode="HTML"
+            )
             return
+
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             raw_text = f.read()
     except Exception as e:
-        await status_msg.edit_text(f"Ошибка загрузки: {html.escape(str(e))}")
+        await status_msg.edit_text(f"Ошибка чтения: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         return
     finally:
         if os.path.exists(file_path):
             try: os.remove(file_path)
             except Exception: pass
+
     ids = extract_vk_ids_from_raw_text(raw_text)
+
     if not ids:
-        await status_msg.edit_text("Не найдены корректные ссылки или ID VK.")
+        await status_msg.edit_text(
+            "В файле не найдено ни одной VK-ссылки или ID.\n\n"
+            "Поддерживаемые форматы строк:\n"
+            "https://vk.com/id123456\n"
+            "https://vk.com/username\n"
+            "id123456\n"
+            "123456",
+            parse_mode="HTML"
+        )
         return
-    await status_msg.edit_text(f"Найдено: <b>{len(ids)}</b>. Парсинг...", parse_mode="HTML")
-    ok, result, stats = await fetch_vk_users_from_id_list(VK_TOKEN, ids, file_title=f"База ({file_name})")
+
+    total = len(ids)
+    await status_msg.edit_text(
+        f"Найдено VK-профилей: <b>{total}</b>\n\n"
+        f"Начинаю парсинг данных через VK API...",
+        parse_mode="HTML"
+    )
+
+    ok, result, stats = await _vk_parse_with_progress(
+        status_msg=status_msg,
+        token=VK_TOKEN,
+        ids=ids,
+        file_title=f"База ({file_name})"
+    )
+
     if not ok:
         await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
         return
-    doc_out = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
-    await message.answer_document(doc_out)
-    try: await status_msg.delete()
-    except Exception: pass
+
+    try:
+        await status_msg.edit_text("Формирую отчёт...", parse_mode="HTML")
+    except Exception:
+        pass
+
+    doc_out = BufferedInputFile(
+        result.encode("utf-8"),
+        filename=f"vk_friends_{message.from_user.id}.txt"
+    )
+
+    total_parsed = stats.get('total', 0)
+    summary = (
+        f"Готово. Обработано {total_parsed} профилей.\n\n"
+        f"Онлайн (за 15 мин): {stats.get('recent_open', 0)}\n"
+        f"Открытые ЛС: {stats.get('open_pms', 0)}\n"
+        f"Закрытые ЛС: {stats.get('closed_pms', 0)}\n"
+        f"Однофамильцы: {stats.get('same_surname', 0)}"
+    )
+
+    await message.answer_document(doc_out, caption=summary, parse_mode="HTML")
+
+    try:
+        await status_msg.delete()
+    except Exception:
+        pass
 
 
 # =========================================================
@@ -3067,7 +3198,6 @@ def _parse_mp4_dimensions_sync(file_path: str) -> tuple[int, int]:
 
 
 async def get_video_meta(file_path: str) -> tuple[int, int, int]:
-    """Возвращает encoded-размеры без SAR — чтобы Telegram не растягивал."""
     cmd = [
         _FFPROBE_BIN, "-v", "error", "-select_streams", "v:0",
         "-show_entries",
@@ -3526,7 +3656,7 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
         is_hls = 'm3u8' in protocol.lower() or 'dash' in protocol.lower() or (direct_url and '.m3u8' in direct_url.lower())
         if is_hls:
             print("[VK handler] HLS -> yt-dlp (ffmpeg)")
-            updater.cancel()
+            # НЕ отменяем updater — прогресс должен обновляться во время HLS-загрузки
             ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
         else:
             if direct_url:
@@ -3542,11 +3672,9 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
                     ok = False
             if not ok:
                 print("[VK handler] parallel failed, fallback to yt-dlp")
-                updater.cancel()
                 try:
                     await status_msg.edit_text("Скачивание через резервный метод...", parse_mode="HTML")
                 except Exception: pass
-                updater = asyncio.create_task(progress_loop())
                 ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
         updater.cancel()
         if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
