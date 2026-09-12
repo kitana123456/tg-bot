@@ -3835,8 +3835,8 @@ async def handle_video_download_links(message: types.Message):
 
             dur_min = int(dur // 60)
             await message.answer(
-                f"📹 Видео VK: <b>{html.escape(vk_info.get('title', 'VK Video')[:50])}</b>\n"
-                f"⏱ Длительность: <b>{dur_min} мин.</b> (Файл > 50 МБ)\n\n"
+                f"Видео VK: <b>{html.escape(vk_info.get('title', 'VK Video')[:50])}</b>\n"
+                f"Длительность: <b>{dur_min} мин.</b> (Файл > 50 МБ)\n\n"
                 f"Выберите качество для скачивания:",
                 reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
                 parse_mode="HTML"
