@@ -5,4 +5,4 @@ nixPkgs = ["...", "ffmpeg", "python311"]
 cmds = ["pip install --upgrade pip", "pip install -r requirements.txt"]
 
 [start]
-cmd = "python main.py"
+cmd = "python 1.py"
