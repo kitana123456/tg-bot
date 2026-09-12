@@ -85,12 +85,11 @@ if LOCAL_SERVER_URL:
         session=AiohttpSession(api=TelegramAPIServer.from_base(LOCAL_SERVER_URL))
     )
 else:
-    
     bot = Bot(token=BOT_TOKEN)
+
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
     raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в Variables!")
 
-bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
 
 DB_PATH = os.getenv("DB_PATH", "accounts.db")
@@ -541,10 +540,6 @@ def delete_account_from_db(acc_id: int, owner_id: int):
             cursor.execute("DELETE FROM user_accounts WHERE id = ? AND owner_id = ?", (acc_id, owner_id))
         conn.commit()
 
-
-# =========================================================
-# МТПРОТО КЛИЕНТ (АВТОМАТИЧЕСКИЙ ФОЛЛБЭК НА АДМИНИСТРАТОРА)
-# =========================================================
 
 async def get_parser_client(owner_id: int):
     if SYSTEM_SESSION_ENV:
@@ -2528,8 +2523,7 @@ async def process_start_inviting(callback: types.CallbackQuery, state: FSMContex
     await state.clear()
     await callback.message.edit_text(
         "<b>Инвайтинг запущен в фоновом режиме!</b>",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    )
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
 
 
 async def run_background_inviting(user_id: int, target_chat_raw: str, users_list: List[str]):
@@ -3662,26 +3656,12 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
             file_size_mb = os.path.getsize(output_path) / (1024 * 1024)
             await status_msg.edit_text(f"Скачивание завершено. Отправляю в Telegram...")
 
-            action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, "upload_video"))
-
-            if file_size_mb > 48:
-                client, should_disc = await get_parser_client(callback.from_user.id)
-                if client:
-                    try:
-                        await client.send_file(callback.message.chat.id, output_path, supports_streaming=True)
-                        await status_msg.delete()
-                    finally:
-                        if should_disc: await client.disconnect()
-                else:
-                    await status_msg.edit_text("Файл больше 50 МБ. Добавьте аккаунт в боте для отправки тяжелых видео.")
-            else:
-                try:
-                    await callback.message.answer_video(video=types.FSInputFile(output_path), supports_streaming=True)
-                    await status_msg.delete()
-                except TelegramBadRequest:
-                    await callback.message.answer_document(document=types.FSInputFile(output_path))
-                    await status_msg.delete()
-            action_task.cancel()
+            try:
+                await callback.message.answer_video(video=types.FSInputFile(output_path), supports_streaming=True)
+                await status_msg.delete()
+            except TelegramBadRequest:
+                await callback.message.answer_document(document=types.FSInputFile(output_path))
+                await status_msg.delete()
         else:
             await status_msg.edit_text("Не удалось скачать видео из VK.")
     except Exception as e:
@@ -3761,7 +3741,7 @@ async def handle_video_download_links(message: types.Message):
         if not downloaded_file:
             result = await asyncio.to_thread(download_video_sync, video_url, output_template)
             if result:
-                downloaded_file, media_type = result, "video"
+                downloaded_file, media_type = result
 
         if downloaded_file and os.path.exists(downloaded_file):
             if media_type == "photo":
