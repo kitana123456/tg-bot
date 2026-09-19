@@ -7,3 +7,4 @@ aiohttp_socks
 PySocks>=1.7.1
 static-ffmpeg>=2.5
 yt-dlp>=2025.5.22
+bgutil-ytdlp-pot-provider
