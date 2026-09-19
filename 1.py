@@ -66,7 +66,7 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 
 # =========================================================
-# АВТО-ПОДКЛЮЧЕНИЕ FFMPEG ЧЕРЕЗ static-ffmpeg
+# АВТО-ПОДКЛЮЧЕНИЕ FFMPEG
 # =========================================================
 
 _FFMPEG_BIN = "ffmpeg"
@@ -94,7 +94,6 @@ except ImportError:
 
 print(f"[startup] FFMPEG_BIN={_FFMPEG_BIN}, FFPROBE_BIN={_FFPROBE_BIN}, PySocks={_PYSOCKS_AVAILABLE}")
 
-
 # =========================================================
 # ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
 # =========================================================
@@ -110,6 +109,7 @@ DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 VK_TOKEN = os.getenv("VK_TOKEN", "")
 LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
+POT_PROVIDER_URL = os.getenv("POT_PROVIDER_URL", "")
 
 MAX_ACCOUNTS_PER_USER = 50
 
@@ -136,10 +136,28 @@ if os.path.dirname(DB_PATH):
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
 
+_youtube_cookies_env = os.getenv("YOUTUBE_COOKIES", "")
+if _youtube_cookies_env and not os.path.exists("cookies.txt"):
+    try:
+        with open("cookies.txt", "w", encoding="utf-8") as f:
+            f.write(_youtube_cookies_env)
+        print("[startup] cookies.txt создан из YOUTUBE_COOKIES")
+    except Exception as e:
+        print(f"[startup] не удалось создать cookies.txt: {e}")
+
+if os.path.exists("cookies.txt"):
+    print(f"[startup] cookies.txt найден, размер={os.path.getsize('cookies.txt')} байт")
+else:
+    print("[startup] cookies.txt НЕ найден")
+
+if POT_PROVIDER_URL:
+    print(f"[startup] POT_PROVIDER_URL={POT_PROVIDER_URL}")
+else:
+    print("[startup] POT_PROVIDER_URL НЕ задан — YouTube будет часто падать")
+
 active_mailing_tasks: Dict[int, bool] = {}
 active_inviting_tasks: Dict[int, bool] = {}
 media_lock = asyncio.Lock()
-
 
 # =========================================================
 # РАБОТА С ПРОКСИ
@@ -149,7 +167,6 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
     if not proxy_str or not proxy_str.strip():
         return None
     s = proxy_str.strip().replace("\r", "").replace("\n", "")
-
     m = re.match(r'^(socks5|socks5h|socks4|socks4a|http|https)://(?:([^:@/\s]+):([^:@/\s]+)@)?([^:@/\s]+):(\d+)/?$', s, re.IGNORECASE)
     if m:
         proto, user, password, ip, port = m.groups()
@@ -161,22 +178,18 @@ def parse_proxy(proxy_str: Optional[str]) -> Optional[tuple]:
         elif proto == "https":
             proto = "http"
         return (proto, ip, int(port), True, user or None, password or None)
-
     m = re.match(r'^([^:@/\s]+):([^:@/\s]+)@([^:@/\s]+):(\d+)$', s)
     if m:
         user, password, ip, port = m.groups()
         return ("socks5", ip, int(port), True, user, password)
-
     m = re.match(r'^([^:@/\s]+):(\d+):([^:@/\s]+):([^:@/\s]+)$', s)
     if m:
         ip, port, user, password = m.groups()
         return ("socks5", ip, int(port), True, user, password)
-
     m = re.match(r'^([^:@/\s]+):(\d+)$', s)
     if m:
         ip, port = m.groups()
         return ("socks5", ip, int(port), True, None, None)
-
     return None
 
 
@@ -240,9 +253,8 @@ def get_vk_proxy_url(rotate: bool = False) -> Optional[str]:
 def get_ytdlp_proxy_str() -> Optional[str]:
     return get_vk_proxy_url()
 
-
 # =========================================================
-# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM (ФИКС ЛОКАЛЬНОГО BOT API)
+# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM
 # =========================================================
 
 def _extract_relative_path(remote_path: str) -> str:
@@ -344,61 +356,28 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
     print(f"[download_tg_file] FINAL result={ok}")
     return ok
 
-
 # =========================================================
-# ПРОВЕРКА ПРОКСИ ПРИ СТАРТЕ
+# ПРОВЕРКА ПРИ СТАРТЕ
 # =========================================================
 
 async def check_vk_proxy_at_startup():
     proxy_url = get_vk_proxy_url()
-    msg_lines = ["<b>Проверка VK-прокси при старте:</b>"]
+    msg_lines = ["<b>Проверка при старте:</b>"]
     if not proxy_url:
-        msg_lines.append("Прокси НЕ задан. VK не будет работать без прокси!")
-        msg_lines.append("Добавь DEFAULT_PROXY или PROXIES_RAW в Variables.")
-        try:
-            await bot.send_message(ADMIN_ID, "\n".join(msg_lines), parse_mode="HTML")
-        except Exception:
-            pass
-        return
-
-    msg_lines.append(f"Прокси: <code>{html.escape(proxy_url)}</code>")
+        msg_lines.append("Прокси НЕ задан.")
+    else:
+        msg_lines.append(f"Прокси: <code>{html.escape(proxy_url)}</code>")
     ff_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     fp_ok = bool(_FFPROBE_BIN and (os.path.exists(_FFPROBE_BIN) or shutil.which("ffprobe")))
-    msg_lines.append(f"ffmpeg: <b>{'OK' if ff_ok else 'НЕ УСТАНОВЛЕН'}</b> <code>{html.escape(str(_FFMPEG_BIN))}</code>")
-    msg_lines.append(f"ffprobe: <b>{'OK' if fp_ok else 'НЕ УСТАНОВЛЕН'}</b> <code>{html.escape(str(_FFPROBE_BIN))}</code>")
-    msg_lines.append(f"PySocks: <b>{'OK' if _PYSOCKS_AVAILABLE else 'НЕ УСТАНОВЛЕН'}</b>")
-
-    ok = False
-    err_text = ""
-    try:
-        connector = ProxyConnector.from_url(proxy_url)
-    except Exception as e:
-        err_text = f"ProxyConnector error: {e}"
-        connector = None
-
-    if connector:
-        try:
-            async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=20)) as sess:
-                async with sess.get("https://api.vk.com/method/users.get", params={"user_ids": 1, "v": "5.131"}) as r:
-                    if r.status == 200:
-                        data = await r.json()
-                        if "response" in data or "error" in data:
-                            ok = True
-                        else:
-                            err_text = f"unexpected: {str(data)[:80]}"
-                    else:
-                        err_text = f"HTTP {r.status}"
-        except Exception as e:
-            err_text = f"{type(e).__name__}: {e}"
-
-    msg_lines.append(f"VK API через прокси: <b>{'OK' if ok else 'FAIL'}</b>" + (f" — {html.escape(err_text)}" if err_text else ""))
-
+    msg_lines.append(f"ffmpeg: <b>{'OK' if ff_ok else 'НЕТ'}</b>")
+    msg_lines.append(f"ffprobe: <b>{'OK' if fp_ok else 'НЕТ'}</b>")
+    msg_lines.append(f"PySocks: <b>{'OK' if _PYSOCKS_AVAILABLE else 'НЕТ'}</b>")
+    msg_lines.append(f"cookies.txt: <b>{'OK' if os.path.exists('cookies.txt') else 'НЕТ'}</b>")
+    msg_lines.append(f"POT provider: <b>{'OK' if POT_PROVIDER_URL else 'НЕТ'}</b>")
     try:
         await bot.send_message(ADMIN_ID, "\n".join(msg_lines), parse_mode="HTML")
     except Exception:
         pass
-    print(f"[startup] VK proxy check: {'OK' if ok else f'FAIL ({err_text})'}")
-
 
 # =========================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
@@ -455,7 +434,6 @@ async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
     except Exception as e:
         print(f"Ошибка получения кода 777000: {e}")
         return None
-
 
 # =========================================================
 # БАЗА ДАННЫХ
@@ -1114,10 +1092,6 @@ async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], fil
     return True, report_text, stats
 
 
-# =========================================================
-# НОВОЕ: парсинг с обновлением прогресса в сообщении
-# =========================================================
-
 async def _vk_parse_with_progress(status_msg, token: str, ids: List[str], file_title: str) -> tuple[bool, str, Optional[dict]]:
     token = token.strip().strip('"').strip("'") if token else ""
     if not token:
@@ -1236,7 +1210,6 @@ class MasslookingSG(StatesGroup):
     selecting_account = State()
     waiting_for_targets = State()
 
-
 # =========================================================
 # SPAMBOT АВТОПИЛОТ
 # =========================================================
@@ -1282,7 +1255,7 @@ def parse_spambot_expiration(text: str) -> str:
     ru_match = re.search(r'до\s+([0-9]{1,2}\s+[а-яА-Яa-zA-Z]+(?:\s+[0-9]{4})?(?:[^\.\n,\n]*?)(?:utc|г\.?|года)?)', text, re.IGNORECASE)
     if ru_match:
         return f"Спам-блок (до {ru_match.group(1).strip()})"
-    en_match = re.search(r'until\s+([0-9]{1,2}\s+[a-zA-A]+(?:\s+[0-9]{4})?(?:[^\.\n,\n]*?)(?:utc)?)', text, re.IGNORECASE)
+    en_match = re.search(r'until\s+([0-9]{1,2}\s+[a-zA-Z]+(?:\s+[0-9]{4})?(?:[^\.\n,\n]*?)(?:utc)?)', text, re.IGNORECASE)
     if en_match:
         return f"Спам-блок (до {en_match.group(1).strip()})"
     return "Спам-блок"
@@ -1670,10 +1643,6 @@ async def process_vk_target(message: types.Message, state: FSMContext):
     except Exception: pass
 
 
-# =========================================================
-# НОВОЕ: авто-парсинг любого .txt, распознавание VK-базы с прогрессом
-# =========================================================
-
 @dp.message(F.document)
 async def process_unsolicited_document(message: types.Message, state: FSMContext):
     current_state = await state.get_state()
@@ -1681,97 +1650,42 @@ async def process_unsolicited_document(message: types.Message, state: FSMContext
         return
     if not await check_access(message):
         return
-
     doc = message.document
     if not (doc.file_name and doc.file_name.lower().endswith(('.txt', '.csv', '.log'))):
         return
-
     if not VK_TOKEN:
-        await message.answer("Не указан <code>VK_TOKEN</code> в Variables.", parse_mode="HTML")
+        await message.answer("Не указан VK_TOKEN в Variables.")
         return
-
-    status_msg = await message.answer("Читаю файл...")
-
+    status_msg = await message.answer("Принято, считываю данные из файла...")
     file_name = doc.file_name or "vk_import"
     file_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_auto_{message.from_user.id}.txt")
-
     try:
         download_ok = await download_tg_file(doc, destination=file_path)
         if not download_ok:
-            await status_msg.edit_text(
-                "Не удалось загрузить файл из Telegram.\n\n"
-                "Проверь логи Railway с префиксом [download_tg_file].",
-                parse_mode="HTML"
-            )
+            await status_msg.edit_text("Не удалось загрузить файл из Telegram. Попробуйте еще раз.")
             return
-
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             raw_text = f.read()
     except Exception as e:
-        await status_msg.edit_text(f"Ошибка чтения: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        await status_msg.edit_text(f"Ошибка загрузки: {html.escape(str(e))}")
         return
     finally:
         if os.path.exists(file_path):
             try: os.remove(file_path)
             except Exception: pass
-
     ids = extract_vk_ids_from_raw_text(raw_text)
-
     if not ids:
-        await status_msg.edit_text(
-            "В файле не найдено ни одной VK-ссылки или ID.\n\n"
-            "Поддерживаемые форматы строк:\n"
-            "https://vk.com/id123456\n"
-            "https://vk.com/username\n"
-            "id123456\n"
-            "123456",
-            parse_mode="HTML"
-        )
+        await status_msg.edit_text("Не найдены корректные ссылки или ID VK.")
         return
-
-    total = len(ids)
-    await status_msg.edit_text(
-        f"Найдено VK-профилей: <b>{total}</b>\n\n"
-        f"Начинаю парсинг данных через VK API...",
-        parse_mode="HTML"
-    )
-
-    ok, result, stats = await _vk_parse_with_progress(
-        status_msg=status_msg,
-        token=VK_TOKEN,
-        ids=ids,
-        file_title=f"База ({file_name})"
-    )
-
+    await status_msg.edit_text(f"Найдено: <b>{len(ids)}</b>. Парсинг...", parse_mode="HTML")
+    ok, result, stats = await _vk_parse_with_progress(status_msg, VK_TOKEN, ids, file_title=f"База ({file_name})")
     if not ok:
         await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
         return
-
-    try:
-        await status_msg.edit_text("Формирую отчёт...", parse_mode="HTML")
-    except Exception:
-        pass
-
-    doc_out = BufferedInputFile(
-        result.encode("utf-8"),
-        filename=f"vk_friends_{message.from_user.id}.txt"
-    )
-
-    total_parsed = stats.get('total', 0)
-    summary = (
-        f"Готово. Обработано {total_parsed} профилей.\n\n"
-        f"Онлайн (за 15 мин): {stats.get('recent_open', 0)}\n"
-        f"Открытые ЛС: {stats.get('open_pms', 0)}\n"
-        f"Закрытые ЛС: {stats.get('closed_pms', 0)}\n"
-        f"Однофамильцы: {stats.get('same_surname', 0)}"
-    )
-
-    await message.answer_document(doc_out, caption=summary, parse_mode="HTML")
-
-    try:
-        await status_msg.delete()
-    except Exception:
-        pass
+    doc_out = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
+    await message.answer_document(doc_out)
+    try: await status_msg.delete()
+    except Exception: pass
 
 
 # =========================================================
@@ -2491,7 +2405,6 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
     await status_msg.edit_text("<b>2FA настроен!</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
     await state.clear()
 
-
 # =========================================================
 # ИНВАЙТИНГ
 # =========================================================
@@ -3125,9 +3038,8 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
         if should_disconnect:
             await client.disconnect()
 
-
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО
+# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО (с POT-провайдером для YouTube)
 # =========================================================
 
 SUPPORTED_VIDEO_DOMAINS = [
@@ -3168,11 +3080,9 @@ def _parse_mp4_dimensions_sync(file_path: str) -> tuple[int, int]:
             data = f.read(4 * 1024 * 1024)
     except Exception:
         return 0, 0
-
     idx = data.find(b"tkhd")
     if idx == -1:
         return 0, 0
-
     try:
         p = idx + 4
         if p + 4 > len(data):
@@ -3245,24 +3155,14 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
 async def apply_faststart(input_path: str) -> str:
     ffmpeg_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     if not ffmpeg_ok:
-        print("[apply_faststart] ffmpeg не найден — пропускаю faststart")
         return input_path
-
     output_path = input_path.replace(".mp4", "_fast.mp4")
-    cmd = [
-        _FFMPEG_BIN, "-y", "-i", input_path,
-        "-c", "copy", "-movflags", "+faststart",
-        output_path
-    ]
+    cmd = [_FFMPEG_BIN, "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", output_path]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
-        )
-        _, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        await asyncio.wait_for(proc.communicate(), timeout=60.0)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             return output_path
-        else:
-            print(f"[apply_faststart] ffmpeg failed: {stderr.decode('utf-8', errors='ignore')[:200]}")
     except Exception as e:
         print(f"[apply_faststart] {e}")
     return input_path
@@ -3271,7 +3171,6 @@ async def apply_faststart(input_path: str) -> str:
 async def optimize_and_compress_video(input_path: str) -> str:
     ffmpeg_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     if not ffmpeg_ok:
-        print("[optimize] ffmpeg не найден — пропускаю сжатие")
         return input_path
     if os.path.getsize(input_path) > 200 * 1024 * 1024:
         return input_path
@@ -3284,15 +3183,21 @@ async def optimize_and_compress_video(input_path: str) -> str:
         compressed_path
     ]
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
-        )
+        proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
         await asyncio.wait_for(proc.communicate(), timeout=60.0)
         if os.path.exists(compressed_path) and os.path.getsize(compressed_path) > 1000:
             return compressed_path
     except Exception:
         pass
     return input_path
+
+
+def _build_youtube_extractor_args():
+    """Аргументы для yt-dlp — клиенты, понимающие cookies и POT."""
+    args = {'youtube': {'player_client': ['web', 'tv', 'mweb']}}
+    if POT_PROVIDER_URL:
+        args['youtubepot-bgutilhttp'] = {'base_url': POT_PROVIDER_URL}
+    return args
 
 
 def get_vk_video_info(url: str) -> Optional[dict]:
@@ -3312,8 +3217,6 @@ def get_vk_video_info(url: str) -> Optional[dict]:
     if proxy_str:
         ydl_opts['proxy'] = proxy_str
         print(f"[VK info] using proxy {proxy_str}")
-    else:
-        print("[VK info] NO PROXY")
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -3359,10 +3262,8 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
     if proxy_url:
         try:
             connector = ProxyConnector.from_url(proxy_url)
-            print(f"[VK parallel] proxy={proxy_url}")
         except Exception as e:
             print(f"[VK parallel] proxy connector failed: {e}")
-            connector = None
 
     base_headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -3376,10 +3277,7 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=180)
     session_kwargs = {'headers': base_headers, 'timeout': timeout}
-    if connector:
-        session_kwargs['connector'] = connector
-    else:
-        session_kwargs['connector'] = aiohttp.TCPConnector(ssl=False)
+    session_kwargs['connector'] = connector or aiohttp.TCPConnector(ssl=False)
 
     async with aiohttp.ClientSession(**session_kwargs) as session:
         total_size = 0
@@ -3392,31 +3290,24 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
                     accepts_ranges = True
                 elif r.status == 200:
                     total_size = int(r.headers.get('Content-Length', 0) or 0)
-                    accepts_ranges = False
-                print(f"[VK parallel] probe: status={r.status}, size={total_size}, ranges={accepts_ranges}")
         except Exception as e:
-            print(f"[VK parallel] probe failed: {type(e).__name__}: {e}")
+            print(f"[VK parallel] probe failed: {e}")
 
         if not accepts_ranges or total_size == 0:
             try:
                 async with session.get(url, allow_redirects=True) as resp:
                     if resp.status != 200:
-                        print(f"[VK parallel] single GET HTTP {resp.status}")
                         return False
                     downloaded = 0
-                    last_update = asyncio.get_event_loop().time()
                     with open(output_path, 'wb') as f:
                         async for chunk in resp.content.iter_chunked(512 * 1024):
                             f.write(chunk)
                             downloaded += len(chunk)
                             if total_size > 0:
                                 progress_dict['percent'] = (downloaded / total_size) * 100
-                            now = asyncio.get_event_loop().time()
-                            if now - last_update >= 0.5:
-                                last_update = now
                 return os.path.exists(output_path) and os.path.getsize(output_path) > 1000
             except Exception as e:
-                print(f"[VK parallel] single GET failed: {type(e).__name__}: {e}")
+                print(f"[VK parallel] single GET failed: {e}")
                 return False
 
         chunk_size = 4 * 1024 * 1024
@@ -3426,7 +3317,6 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
             end = min(pos + chunk_size - 1, total_size - 1)
             ranges.append((pos, end))
             pos = end + 1
-        print(f"[VK parallel] {len(ranges)} chunks, {num_connections} parallel")
 
         try:
             with open(output_path, 'wb') as f:
@@ -3450,11 +3340,8 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
                         if resp.status not in (200, 206):
                             raise Exception(f"HTTP {resp.status}")
                         data = await resp.read()
-                        if not data:
-                            raise Exception("empty response")
-                        expected = end - start + 1
-                        if len(data) < expected:
-                            raise Exception(f"short read {len(data)}/{expected}")
+                        if len(data) < end - start + 1:
+                            raise Exception(f"short read")
                         with open(output_path, 'r+b') as f:
                             f.seek(start)
                             f.write(data)
@@ -3466,21 +3353,16 @@ async def download_vk_parallel(url: str, output_path: str, size_mb: float,
                     if attempt < 4:
                         await asyncio.sleep(1.0 * (attempt + 1))
                         return await fetch_range(start, end, attempt + 1)
-                    else:
-                        print(f"[VK parallel] range {start}-{end} failed: {e}")
-                        failed_ranges.append((start, end))
-                        raise
+                    failed_ranges.append((start, end))
+                    raise
 
         try:
             await asyncio.gather(*[fetch_range(s, e) for s, e in ranges])
         except Exception:
             return False
-
         if failed_ranges:
             return False
-
         final_size = os.path.getsize(output_path) if os.path.exists(output_path) else 0
-        print(f"[VK parallel] done, size={final_size}, expected={total_size}")
         return final_size > 1000 and final_size == total_size
 
 
@@ -3491,12 +3373,10 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
             downloaded = d.get('downloaded_bytes', 0)
             if total > 0:
                 progress_dict['percent'] = (downloaded / total) * 100
-                progress_dict['speed'] = d.get('_speed_str', '').strip()
         elif d['status'] == 'finished':
             progress_dict['percent'] = 100.0
 
     ffmpeg_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
-
     if ffmpeg_ok:
         fmt = (
             f'bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/'
@@ -3515,33 +3395,20 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         'nocheckcertificate': True,
         'socket_timeout': 30,
         'concurrent_fragment_downloads': 16,
-        'http_chunk_size': 1048576,
         'retries': 20,
-        'fragment_retries': 20,
-        'skip_unavailable_fragments': False,
-        'hls_prefer_native': True,
         'progress_hooks': [hook],
-        'http_headers': {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
-        },
     }
-
     if ffmpeg_ok:
         ydl_opts['merge_output_format'] = 'mp4'
         ydl_opts['ffmpeg_location'] = _FFMPEG_BIN
         ydl_opts['external_downloader'] = _FFMPEG_BIN
-        ydl_opts['external_downloader_args'] = {
-            'ffmpeg_i': ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5']
-        }
+        ydl_opts['external_downloader_args'] = {'ffmpeg_i': ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5']}
 
     if os.path.exists("cookies.txt"):
         ydl_opts['cookiefile'] = "cookies.txt"
     proxy_str = get_ytdlp_proxy_str()
     if proxy_str:
         ydl_opts['proxy'] = proxy_str
-        print(f"[VK yt-dlp] using proxy {proxy_str}")
-    else:
-        print("[VK yt-dlp] NO PROXY")
 
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -3550,7 +3417,7 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
             return True
         base, _ = os.path.splitext(output_path)
         for ext in ['.mp4', '.mkv', '.webm']:
-            if os.path.exists(base + ext) and os.path.getsize(base + ext) > 1000:
+            if os.path.exists(base + ext):
                 if base + ext != output_path:
                     shutil.move(base + ext, output_path)
                 return True
@@ -3564,17 +3431,24 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
 async def handle_vk_video_link(message: types.Message):
     video_url = extract_supported_video_url(message.text)
     if not video_url: return
+    url_lower = video_url.lower()
+    is_video = bool(re.search(r'(video|clip)-?\d+_\d+', url_lower)) or 'vkvideo.ru/video' in url_lower
+    if not is_video:
+        await message.answer(
+            "Это ссылка на профиль, а не на видео.\n\n"
+            "Чтобы скачать видео — отправь ссылку вида:\n"
+            "<code>https://vk.com/video-123_456</code>",
+            parse_mode="HTML"
+        )
+        return
     try:
         if 'check_access' in globals() and not await check_access(message): return
     except Exception: pass
+
     status_msg = await message.answer("Анализ VK-видео...")
     vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
     if not vk_info or not vk_info.get('qualities'):
-        await status_msg.edit_text(
-            "<b>Не удалось получить информацию о видео VK.</b>\n\n"
-            "Проверь логи Railway с префиксом <code>[VK info]</code>.",
-            parse_mode="HTML"
-        )
+        await status_msg.edit_text("Не удалось получить информацию о видео VK.", parse_mode="HTML")
         return
     qualities = vk_info['qualities']
     req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
@@ -3585,16 +3459,11 @@ async def handle_vk_video_link(message: types.Message):
         buttons.append([InlineKeyboardButton(text=f"{h}p ({size_str})", callback_data=f"vk_dl:{req_key}:{h}")])
     buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
     dur_min = int((vk_info.get('duration') or 0) // 60)
-    try:
-        await status_msg.edit_text(
-            f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\n"
-            f"Длительность: <b>{dur_min} мин.</b>\n\n"
-            f"Выберите качество:",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-            parse_mode="HTML"
-        )
-    except Exception as e:
-        print(f"[VK handler] edit_text failed: {e}")
+    await status_msg.edit_text(
+        f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\nДлительность: <b>{dur_min} мин.</b>\n\nВыберите качество:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML"
+    )
 
 
 @dp.callback_query(F.data.startswith("vk_dl:"))
@@ -3615,66 +3484,39 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
     size_mb = q_info.get('size_mb', 0)
     protocol = q_info.get('protocol', '') or ''
     extra_headers = q_info.get('http_headers', {})
-    print(f"[VK handler] q={quality} protocol={protocol} url={'yes' if direct_url else 'no'} size={size_mb}MB")
 
-    status_msg = await callback.message.edit_text("Скачивание: <a href='tg://btn'>0.0%</a>", parse_mode="HTML")
+    status_msg = await callback.message.edit_text("Скачивание: 0.0%", parse_mode="HTML")
     timestamp = int(datetime.now().timestamp())
     output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
-    progress_dict = {'percent': 0.0, 'speed': ''}
+    progress_dict = {'percent': 0.0}
 
     async def progress_loop():
         last_val = -1
-        last_change_time = asyncio.get_event_loop().time()
         while True:
             await asyncio.sleep(1.0)
             val = progress_dict['percent']
             if val > 0 and round(val, 1) != last_val:
                 last_val = round(val, 1)
-                last_change_time = asyncio.get_event_loop().time()
                 try:
-                    await status_msg.edit_text(
-                        f"Скачивание: <a href='tg://btn'>{val:.1f}%</a>",
-                        parse_mode="HTML"
-                    )
+                    await status_msg.edit_text(f"Скачивание: {val:.1f}%", parse_mode="HTML")
                 except Exception:
                     pass
-            else:
-                if val == 0 and (asyncio.get_event_loop().time() - last_change_time) > 60:
-                    try:
-                        await status_msg.edit_text(
-                            "Скачивание занимает время, идёт соединение...",
-                            parse_mode="HTML"
-                        )
-                    except Exception:
-                        pass
-                    last_change_time = asyncio.get_event_loop().time()
 
     updater = asyncio.create_task(progress_loop())
     final_file = None
     ok = False
     try:
-        is_hls = 'm3u8' in protocol.lower() or 'dash' in protocol.lower() or (direct_url and '.m3u8' in direct_url.lower())
+        is_hls = 'm3u8' in protocol.lower() or 'dash' in protocol.lower()
         if is_hls:
-            print("[VK handler] HLS -> yt-dlp (ffmpeg)")
-            # НЕ отменяем updater — прогресс должен обновляться во время HLS-загрузки
             ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
         else:
             if direct_url:
                 try:
-                    ok = await download_vk_parallel(
-                        direct_url, output_path, size_mb,
-                        extra_headers=extra_headers,
-                        progress_dict=progress_dict,
-                        num_connections=16
-                    )
+                    ok = await download_vk_parallel(direct_url, output_path, size_mb, extra_headers=extra_headers, progress_dict=progress_dict, num_connections=16)
                 except Exception as e:
-                    print(f"[VK handler] parallel exception: {type(e).__name__}: {e}")
+                    print(f"[VK handler] parallel exception: {e}")
                     ok = False
             if not ok:
-                print("[VK handler] parallel failed, fallback to yt-dlp")
-                try:
-                    await status_msg.edit_text("Скачивание через резервный метод...", parse_mode="HTML")
-                except Exception: pass
                 ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
         updater.cancel()
         if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
@@ -3683,7 +3525,6 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
             except Exception: pass
             final_file = await apply_faststart(output_path)
             w, h, dur = await get_video_meta(final_file)
-            print(f"[VK handler] meta: {w}x{h}, dur={dur}s")
             kwargs = {'supports_streaming': True}
             if w > 0 and h > 0:
                 kwargs['width'] = w
@@ -3693,20 +3534,13 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
             try:
                 await callback.message.answer_video(video=types.FSInputFile(final_file), **kwargs)
                 await status_msg.delete()
-            except TelegramBadRequest as e:
-                print(f"[VK handler] answer_video failed: {e}, sending as doc")
-                try:
-                    await callback.message.answer_document(document=types.FSInputFile(final_file))
-                    await status_msg.delete()
-                except Exception as e2:
-                    await status_msg.edit_text(f"Не удалось отправить: {e2}", parse_mode="HTML")
+            except TelegramBadRequest:
+                await callback.message.answer_document(document=types.FSInputFile(final_file))
+                await status_msg.delete()
         else:
-            await status_msg.edit_text(
-                "<b>Не удалось скачать видео VK.</b>\n\nПроверь логи Railway с префиксом <code>[VK</code>.",
-                parse_mode="HTML"
-            )
+            await status_msg.edit_text("Не удалось скачать видео VK.", parse_mode="HTML")
     except Exception as e:
-        print(f"[VK handler] Exception: {type(e).__name__}: {e}")
+        print(f"[VK handler] Exception: {e}")
         await status_msg.edit_text(f"Ошибка: {e}", parse_mode="HTML")
     finally:
         updater.cancel()
@@ -3725,11 +3559,12 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
     ydl_opts = {
         'outtmpl': output_template if not is_audio else output_template.replace(".%(ext)s", ".mp3"),
         'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
+        'quiet': False,
+        'no_warnings': False,
         'nocheckcertificate': True,
-        'socket_timeout': 30,
-        'concurrent_fragment_downloads': 64,
+        'socket_timeout': 60,
+        'retries': 5,
+        'concurrent_fragment_downloads': 4,
     }
     if is_audio:
         ydl_opts['format'] = 'bestaudio/best'
@@ -3737,18 +3572,21 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
     else:
         if is_youtube and quality != "best":
             ydl_opts['format'] = f'bestvideo[height<={quality}][ext=mp4]+bestaudio[ext=m4a]/best[height<={quality}][ext=mp4]/best'
-            ydl_opts['postprocessor_args'] = {'merger': ['-c', 'copy', '-movflags', '+faststart']}
         else:
             ydl_opts['format'] = 'best[ext=mp4]/bestvideo+bestaudio/best'
     if is_youtube:
-        ydl_opts['extractor_args'] = {'youtube': {'player_client': ['ios', 'android', 'web']}}
+        ydl_opts['extractor_args'] = _build_youtube_extractor_args()
     if _FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")):
         ydl_opts['ffmpeg_location'] = _FFMPEG_BIN
     if os.path.exists("cookies.txt"):
         ydl_opts['cookiefile'] = "cookies.txt"
+        print("[YT-DLP] Using cookies.txt")
+    else:
+        print("[YT-DLP] cookies.txt NOT FOUND")
     proxy_str = get_ytdlp_proxy_str()
     if proxy_str:
         ydl_opts['proxy'] = proxy_str
+        print(f"[YT-DLP] Using proxy {proxy_str}")
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         try:
             info = ydl.extract_info(url, download=True)
@@ -3803,24 +3641,7 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
                                     for p in [temp_v, temp_a]:
                                         if os.path.exists(p): os.remove(p)
                                     if os.path.exists(output_path): return output_path, "video"
-                        img_url = post_data.get("url", "")
-                        if "i.redd.it" in img_url or any(img_url.lower().endswith(ext) for ext in [".jpg", ".png", ".webp"]):
-                            photo_path = output_path.replace(".mp4", ".jpg")
-                            async with session.get(img_url, timeout=15) as ir:
-                                if ir.status == 200:
-                                    with open(photo_path, "wb") as f: f.write(await ir.read())
-                                    if os.path.exists(photo_path): return photo_path, "photo"
             except Exception: continue
-    try:
-        ydl_opts = {'outtmpl': output_path, 'format': 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', 'quiet': True, 'socket_timeout': 30}
-        if _FFMPEG_BIN and os.path.exists(_FFMPEG_BIN):
-            ydl_opts['ffmpeg_location'] = _FFMPEG_BIN
-        if os.path.exists("cookies.txt"): ydl_opts['cookiefile'] = "cookies.txt"
-        proxy_str = get_ytdlp_proxy_str()
-        if proxy_str: ydl_opts['proxy'] = proxy_str
-        await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(ydl_opts).download([clean_real_url]))
-        if os.path.exists(output_path): return output_path, "video"
-    except Exception: pass
     return None, ""
 
 
@@ -3911,7 +3732,7 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
     if not yt_url:
         await callback.message.edit_text("Ссылка устарела.")
         return
-    status_msg = await callback.message.edit_text("Выкачиваю с YouTube...")
+    status_msg = await callback.message.edit_text("Скачиваю с YouTube...")
     action_type = "upload_document" if quality == "audio" else "upload_video"
     action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
     timestamp = int(datetime.now().timestamp())
@@ -3922,8 +3743,7 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
         downloaded_file, m_type = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
         if downloaded_file and os.path.exists(downloaded_file):
             if m_type == "audio":
-                audio_file = types.FSInputFile(downloaded_file)
-                await callback.message.answer_audio(audio=audio_file)
+                await callback.message.answer_audio(audio=types.FSInputFile(downloaded_file))
                 await status_msg.delete()
             else:
                 final_file = await optimize_and_compress_video(downloaded_file)
@@ -3934,15 +3754,14 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                     kwargs['height'] = h
                 if dur:
                     kwargs['duration'] = dur
-                video_file = types.FSInputFile(final_file)
                 try:
-                    await callback.message.answer_video(video=video_file, **kwargs)
+                    await callback.message.answer_video(video=types.FSInputFile(final_file), **kwargs)
                     await status_msg.delete()
                 except TelegramBadRequest:
-                    await callback.message.answer_document(document=video_file)
+                    await callback.message.answer_document(document=types.FSInputFile(final_file))
                     await status_msg.delete()
         else:
-            await status_msg.edit_text("Не удалось скачать видео.")
+            await status_msg.edit_text("Не удалось скачать видео с YouTube. Проверь логи Railway.", parse_mode="HTML")
     except Exception as e:
         await status_msg.edit_text(f"Ошибка: {e}")
     finally:
@@ -4009,11 +3828,10 @@ async def handle_video_download_links(message: types.Message):
                     kwargs['height'] = h
                 if dur > 0:
                     kwargs['duration'] = dur
-                video_file = types.FSInputFile(final_file)
                 try:
-                    await message.answer_video(video=video_file, **kwargs)
+                    await message.answer_video(video=types.FSInputFile(final_file), **kwargs)
                 except TelegramBadRequest:
-                    await message.answer_document(document=video_file)
+                    await message.answer_document(document=types.FSInputFile(final_file))
     except Exception as e:
         print(f"[Handler Error]: {type(e).__name__}: {e}")
     finally:
@@ -4046,7 +3864,7 @@ async def main():
     try:
         await check_vk_proxy_at_startup()
     except Exception as e:
-        print(f"[main] VK proxy check error: {e}")
+        print(f"[main] startup check error: {e}")
 
     print(f"Бот @{BOT_USERNAME} успешно запущен.")
     try:
