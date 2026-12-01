@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -8,9 +9,11 @@ import shutil
 import sqlite3
 import urllib.parse
 import urllib.request
+from http.cookies import SimpleCookie
 import aiohttp
 import yt_dlp
 from aiohttp_socks import ProxyConnector
+from yarl import URL
 from datetime import datetime
 from typing import List, Optional, Dict, Union
 from dotenv import load_dotenv
@@ -108,6 +111,7 @@ SYSTEM_SESSION_ENV = os.getenv("SYSTEM_SESSION", "")
 DEFAULT_PROXY_ENV = os.getenv("DEFAULT_PROXY", "")
 PROXIES_RAW_ENV = os.getenv("PROXIES_RAW", "")
 VK_TOKEN = os.getenv("VK_TOKEN", "")
+VK_COOKIES_ENV = os.getenv("VK_COOKIES", "")
 LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
 POT_PROVIDER_URL = os.getenv("POT_PROVIDER_URL", "")
 
@@ -144,6 +148,14 @@ if _youtube_cookies_env and not os.path.exists("cookies.txt"):
         print("[startup] cookies.txt создан из YOUTUBE_COOKIES")
     except Exception as e:
         print(f"[startup] не удалось создать cookies.txt: {e}")
+
+if VK_COOKIES_ENV and not os.path.exists("vk_cookies.txt"):
+    try:
+        with open("vk_cookies.txt", "w", encoding="utf-8") as f:
+            f.write(VK_COOKIES_ENV)
+        print("[startup] vk_cookies.txt создан из VK_COOKIES")
+    except Exception as e:
+        print(f"[startup] не удалось создать vk_cookies.txt: {e}")
 
 if os.path.exists("cookies.txt"):
     print(f"[startup] cookies.txt найден, размер={os.path.getsize('cookies.txt')} байт")
@@ -369,10 +381,12 @@ async def check_vk_proxy_at_startup():
         msg_lines.append(f"Прокси: <code>{html.escape(proxy_url)}</code>")
     ff_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     fp_ok = bool(_FFPROBE_BIN and (os.path.exists(_FFPROBE_BIN) or shutil.which("ffprobe")))
+    vk_c_cnt = len(parse_netscape_cookies(get_vk_cookies_raw()))
     msg_lines.append(f"ffmpeg: <b>{'OK' if ff_ok else 'НЕТ'}</b>")
     msg_lines.append(f"ffprobe: <b>{'OK' if fp_ok else 'НЕТ'}</b>")
     msg_lines.append(f"PySocks: <b>{'OK' if _PYSOCKS_AVAILABLE else 'НЕТ'}</b>")
-    msg_lines.append(f"cookies.txt: <b>{'OK' if os.path.exists('cookies.txt') else 'НЕТ'}</b>")
+    msg_lines.append(f"cookies.txt (YT): <b>{'OK' if os.path.exists('cookies.txt') else 'НЕТ'}</b>")
+    msg_lines.append(f"VK_TOKEN: <b>{'OK' if VK_TOKEN else 'НЕТ'}</b> | VK_COOKIES: <b>{vk_c_cnt} шт.</b>")
     msg_lines.append(f"POT provider: <b>{'OK' if POT_PROVIDER_URL else 'НЕТ'}</b>")
     try:
         await bot.send_message(ADMIN_ID, "\n".join(msg_lines), parse_mode="HTML")
@@ -529,6 +543,8 @@ def init_db():
             cursor.execute("ALTER TABLE allowed_users ADD COLUMN last_active_at TIMESTAMP")
 
         cursor.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('admin_notify', '1')")
+        cursor.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('vk_auth_mode', 'auto')")
+        cursor.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('vk_cookies', '')")
         conn.commit()
 
 
@@ -639,13 +655,11 @@ def upsert_user_profile(user_id: int, full_name: Optional[str] = None, username:
                 WHERE user_id = ?
             """, (new_fn, new_un, user_id))
         else:
-            default_status = "approved" if user_id == ADMIN_ID else "not_requested"
-            default_source = "manual" if user_id == ADMIN_ID else "none"
             if user_id == ADMIN_ID:
                 cursor.execute("""
                     INSERT INTO allowed_users (user_id, status, access_source, full_name, username, last_active_at)
-                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-                """, (user_id, default_status, default_source, fn, un))
+                    VALUES (?, 'approved', 'manual', ?, ?, CURRENT_TIMESTAMP)
+                """, (user_id, fn, un))
         conn.commit()
 
 
@@ -1151,8 +1165,186 @@ async def get_parser_client(owner_id: int):
 
 
 # =========================================================
-# VK: ПАРСЕР ДРУЗЕЙ
+# VK: ПАРСЕР ДРУЗЕЙ (ТОКЕН + NETSCAPE КУКИ)
 # =========================================================
+
+VK_WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+VK_WEB_TOKEN_CACHE: Dict[str, Union[str, int, float, None]] = {
+    "token": None,
+    "expires_at": 0.0,
+    "cookies_hash": "",
+    "user_id": None,
+}
+
+
+def get_vk_auth_mode() -> str:
+    mode = get_bot_setting("vk_auth_mode", "auto")
+    return mode if mode in ("auto", "token", "cookies") else "auto"
+
+
+def get_vk_cookies_raw() -> str:
+    db_cookies = get_bot_setting("vk_cookies", "").strip()
+    if db_cookies:
+        return db_cookies
+    if VK_COOKIES_ENV and VK_COOKIES_ENV.strip():
+        return VK_COOKIES_ENV.strip()
+    if os.path.exists("vk_cookies.txt"):
+        try:
+            with open("vk_cookies.txt", "r", encoding="utf-8", errors="ignore") as f:
+                return f.read().strip()
+        except Exception:
+            pass
+    return ""
+
+
+def parse_netscape_cookies(raw_text: str) -> List[tuple]:
+    if not raw_text:
+        return []
+    parsed = []
+    seen = set()
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif line.startswith("#"):
+            continue
+
+        parts = line.split("\t") if "\t" in line else line.split(None, 6)
+        if len(parts) < 7:
+            continue
+
+        domain = parts[0].strip()
+        path = parts[2].strip() or "/"
+        name = parts[5].strip()
+        value = parts[6].strip()
+        if not domain or not name:
+            continue
+
+        key = (domain.lower(), name)
+        if key not in seen:
+            seen.add(key)
+            parsed.append((domain, path, name, value))
+    return parsed
+
+
+def has_vk_credentials() -> bool:
+    mode = get_vk_auth_mode()
+    has_token = bool(VK_TOKEN and VK_TOKEN.strip().strip('"').strip("'"))
+    has_cookies = len(parse_netscape_cookies(get_vk_cookies_raw())) > 0
+    if mode == "token":
+        return has_token
+    if mode == "cookies":
+        return has_cookies
+    return has_token or has_cookies
+
+
+def build_vk_cookie_jar(raw_text: Optional[str] = None) -> tuple[aiohttp.CookieJar, int]:
+    if raw_text is None:
+        raw_text = get_vk_cookies_raw()
+    entries = parse_netscape_cookies(raw_text)
+    jar = aiohttp.CookieJar(unsafe=True)
+    if not entries:
+        return jar, 0
+
+    existing_keys = {(d.lower(), n) for d, _, n, _ in entries}
+    expanded = list(entries)
+    for domain, path, name, value in entries:
+        d_low = domain.lower()
+        if d_low.endswith("vk.ru"):
+            alt = domain[:-5] + "vk.com"
+            if (alt.lower(), name) not in existing_keys:
+                expanded.append((alt, path, name, value))
+                existing_keys.add((alt.lower(), name))
+        elif d_low.endswith("vk.com"):
+            alt = domain[:-6] + "vk.ru"
+            if (alt.lower(), name) not in existing_keys:
+                expanded.append((alt, path, name, value))
+                existing_keys.add((alt.lower(), name))
+
+    for domain, path, name, value in expanded:
+        host = domain.lstrip(".")
+        if not host:
+            continue
+        try:
+            sc = SimpleCookie()
+            sc[name] = value
+            sc[name]["domain"] = domain
+            sc[name]["path"] = path
+            jar.update_cookies(sc, response_url=URL(f"https://{host}/"))
+        except Exception:
+            pass
+    return jar, len(entries)
+
+
+async def fetch_vk_web_token_from_cookies(session: aiohttp.ClientSession, raw_cookies: str, force_refresh: bool = False) -> tuple[Optional[str], str]:
+    c_hash = hashlib.sha256(raw_cookies.encode("utf-8", errors="ignore")).hexdigest()
+    now_ts = datetime.now().timestamp()
+    if (
+        not force_refresh
+        and VK_WEB_TOKEN_CACHE["token"]
+        and VK_WEB_TOKEN_CACHE["cookies_hash"] == c_hash
+        and float(VK_WEB_TOKEN_CACHE["expires_at"] or 0) > now_ts + 60
+    ):
+        return str(VK_WEB_TOKEN_CACHE["token"]), ""
+
+    attempts = [
+        ("https://login.vk.ru/?act=web_token", "https://vk.ru", "6287487"),
+        ("https://login.vk.com/?act=web_token", "https://vk.com", "6287487"),
+        ("https://login.vk.ru/?act=web_token", "https://vk.ru", "7913379"),
+        ("https://login.vk.com/?act=web_token", "https://vk.com", "7913379"),
+    ]
+    last_err = "Не удалось получить web_token по кукам."
+    for url, origin, app_id in attempts:
+        headers = {
+            "User-Agent": VK_WEB_UA,
+            "Origin": origin,
+            "Referer": f"{origin}/",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json, text/plain, */*",
+        }
+        try:
+            async with session.post(url, data={"version": "1", "app_id": app_id}, headers=headers, timeout=15) as resp:
+                txt = await resp.text()
+                try:
+                    data = json.loads(txt)
+                except Exception:
+                    last_err = f"HTTP {resp.status} (не JSON)"
+                    continue
+                if data.get("type") == "okay" and isinstance(data.get("data"), dict):
+                    token = data["data"].get("access_token")
+                    if token:
+                        expires = float(data["data"].get("expires") or (now_ts + 1800))
+                        VK_WEB_TOKEN_CACHE["token"] = token
+                        VK_WEB_TOKEN_CACHE["expires_at"] = expires
+                        VK_WEB_TOKEN_CACHE["cookies_hash"] = c_hash
+                        VK_WEB_TOKEN_CACHE["user_id"] = data["data"].get("user_id")
+                        return token, ""
+                err_info = data.get("error_info") or data.get("type") or "unauthorized"
+                last_err = f"VK web_token: {err_info}"
+        except Exception as e:
+            last_err = f"Ошибка сети web_token: {e}"
+    return None, last_err
+
+
+def _make_vk_aiohttp_session(use_cookies: bool = False) -> tuple[aiohttp.ClientSession, Optional[str]]:
+    proxy_url = get_vk_proxy_url()
+    if proxy_url:
+        try:
+            connector = ProxyConnector.from_url(proxy_url)
+        except Exception as e:
+            raise RuntimeError(f"Ошибка коннектора прокси: {e}")
+    else:
+        connector = aiohttp.TCPConnector(ssl=False)
+
+    if use_cookies:
+        jar, cnt = build_vk_cookie_jar()
+        if cnt == 0:
+            raise RuntimeError("Куки VK не найдены или пусты.")
+        return aiohttp.ClientSession(connector=connector, cookie_jar=jar, headers={"User-Agent": VK_WEB_UA}), None
+    return aiohttp.ClientSession(connector=connector, headers={"User-Agent": VK_WEB_UA}), None
+
 
 def extract_vk_candidates(target_raw: str) -> List[str]:
     s = target_raw.strip()
@@ -1214,7 +1406,7 @@ def extract_vk_ids_from_raw_text(raw_text: str) -> List[str]:
     return list(dict.fromkeys([x for x in extracted if x]))
 
 
-async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[Union[int, str]]) -> List[dict]:
+async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk: List[Union[int, str]], api_domain: str = "api.vk.com") -> List[dict]:
     code = f"""
     var ids = {json.dumps(user_ids_chunk)};
     var i = 0;
@@ -1231,7 +1423,7 @@ async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk:
     params = {'code': code, 'access_token': token, 'v': '5.131', 'lang': 'ru'}
     for attempt in range(3):
         try:
-            async with session.post('https://api.vk.com/method/execute', data=params, timeout=25) as resp:
+            async with session.post(f'https://{api_domain}/method/execute', data=params, timeout=25) as resp:
                 data = await resp.json()
                 if 'error' in data:
                     err = data['error']
@@ -1242,6 +1434,126 @@ async def fetch_vk_user_details_via_execute(session, token: str, user_ids_chunk:
             print(f"[VK execute attempt {attempt+1}] {type(e).__name__}: {e}")
             await asyncio.sleep(1.0)
     return []
+
+
+def _parse_vk_html_online_recent(page_html: str) -> bool:
+    low = page_html.lower()
+    if re.search(r'>\s*online\s*<|>\s*онлайн\s*<|"online"\s*:\s*1|class="[^"]*online[^"]*"', low):
+        return True
+    m = re.search(r'(?:заходил[аи]?|был[аи]? в сети)\s*(\d+)\s*(?:мин|минут)', low)
+    if m and int(m.group(1)) <= 15:
+        return True
+    if "только что" in low or "минуту назад" in low:
+        return True
+    return False
+
+
+async def _fetch_vk_profile_html_fallback(session: aiohttp.ClientSession, cand: str, base_host: str = "m.vk.ru") -> Optional[dict]:
+    slug = f"id{cand}" if str(cand).isdigit() else str(cand).lstrip("@")
+    url = f"https://{base_host}/{slug}"
+    try:
+        async with session.get(url, timeout=15, allow_redirects=True) as resp:
+            if resp.status != 200:
+                return None
+            page_html = await resp.text()
+    except Exception:
+        return None
+
+    low = page_html.lower()
+    if "login.vk." in str(resp.url).lower() or "act=security_check" in str(resp.url).lower():
+        return None
+
+    uid = None
+    for pat in (
+        r'friends\?id=(\d+)',
+        r'data-owner-id="(\d+)"',
+        r'"user_id"\s*:\s*(\d+)',
+        r'id(\d+)\?act=',
+        r'wall(\d+)_',
+    ):
+        m = re.search(pat, page_html)
+        if m:
+            uid = int(m.group(1))
+            break
+    if not uid and str(cand).isdigit():
+        uid = int(cand)
+    if not uid:
+        return None
+
+    title_m = re.search(r'<title>([^<]+)</title>', page_html, re.IGNORECASE)
+    raw_name = html.unescape(title_m.group(1)).strip() if title_m else f"id{uid}"
+    raw_name = re.sub(r'\s*\|\s*(?:ВКонтакте|VK).*$', '', raw_name, flags=re.IGNORECASE).strip()
+    name_parts = raw_name.split(None, 1)
+    first_name = name_parts[0] if name_parts else raw_name
+    last_name = name_parts[1] if len(name_parts) > 1 else ""
+
+    friends_cnt = 0
+    for fpat in (
+        r'friends\?id=\d+[^>]*>.*?(\d+)\s*(?:друз|друг|friend)',
+        r'Друзья\s*</span>\s*<[^>]+>\s*(\d+)',
+        r'(\d+)\s*(?:друз|друзей|друга)',
+    ):
+        fm = re.search(fpat, page_html, re.IGNORECASE | re.DOTALL)
+        if fm:
+            friends_cnt = int(fm.group(1))
+            break
+
+    pms_open = 1 if ("написать сообщение" in low or "mail?act=show" in low or ("write" in low and "im?sel=" in low)) else 0
+    is_recent = _parse_vk_html_online_recent(page_html)
+    last_seen_ts = int(datetime.now().timestamp()) if is_recent else 0
+
+    return {
+        "id": uid,
+        "first_name": first_name,
+        "last_name": last_name,
+        "can_write_private_message": pms_open,
+        "counters": {"friends": friends_cnt},
+        "last_seen": {"time": last_seen_ts},
+    }
+
+
+async def _fetch_vk_friend_ids_html_fallback(session: aiohttp.ClientSession, target_id: int) -> List[int]:
+    try:
+        headers = {
+            "User-Agent": VK_WEB_UA,
+            "Origin": "https://vk.ru",
+            "Referer": f"https://vk.ru/friends?id={target_id}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        async with session.post(
+            "https://vk.ru/al_friends.php",
+            data={"act": "load_friends_silent", "al": "1", "id": str(target_id)},
+            headers=headers,
+            timeout=20
+        ) as resp:
+            txt = await resp.text()
+            ids = [int(x) for x in re.findall(r'\[(\d{3,12}),"', txt)]
+            if ids:
+                return list(dict.fromkeys(ids))
+    except Exception:
+        pass
+
+    collected = []
+    seen = set()
+    for offset in range(0, 2000, 20):
+        try:
+            async with session.get(f"https://m.vk.ru/friends?id={target_id}&offset={offset}", timeout=15) as resp:
+                if resp.status != 200:
+                    break
+                page = await resp.text()
+                found = re.findall(r'href="/(?:id(\d+))"', page)
+                new_cnt = 0
+                for x in found:
+                    uid = int(x)
+                    if uid != target_id and uid not in seen:
+                        seen.add(uid)
+                        collected.append(uid)
+                        new_cnt += 1
+                if new_cnt == 0:
+                    break
+        except Exception:
+            break
+    return collected
 
 
 def build_vk_sorted_report(all_items: List[dict], header_line: str, target_last_name: str = "") -> tuple[str, dict]:
@@ -1325,226 +1637,343 @@ def build_vk_sorted_report(all_items: List[dict], header_line: str, target_last_
     return "\n".join(lines), stats
 
 
+async def _resolve_vk_session_and_token(force_cookie_mode: bool = False) -> tuple[Optional[aiohttp.ClientSession], Optional[str], str, str, Optional[str]]:
+    mode = "cookies" if force_cookie_mode else get_vk_auth_mode()
+    static_token = VK_TOKEN.strip().strip('"').strip("'") if VK_TOKEN else ""
+    raw_cookies = get_vk_cookies_raw()
+    has_cookies = len(parse_netscape_cookies(raw_cookies)) > 0
+
+    if mode in ("auto", "token") and static_token:
+        try:
+            sess, _ = _make_vk_aiohttp_session(use_cookies=False)
+            return sess, static_token, "api.vk.com", "VK_TOKEN", None
+        except Exception as e:
+            return None, None, "api.vk.com", "", str(e)
+
+    if mode in ("auto", "cookies") and has_cookies:
+        try:
+            sess, _ = _make_vk_aiohttp_session(use_cookies=True)
+        except Exception as e:
+            return None, None, "api.vk.ru", "", str(e)
+        web_token, w_err = await fetch_vk_web_token_from_cookies(sess, raw_cookies)
+        if web_token:
+            return sess, web_token, "api.vk.ru", "VK_COOKIES (Web API)", None
+        return sess, None, "m.vk.ru", "VK_COOKIES (HTML)", w_err
+
+    return None, None, "api.vk.com", "", "Не задан ни VK_TOKEN, ни VK_COOKIES."
+
+
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
-    token = vk_token.strip().strip('"').strip("'") if vk_token else ""
-    if not token:
-        return False, "Не указан VK_TOKEN в настройках.", None
     candidates = extract_vk_candidates(target_raw)
     if not candidates or not candidates[0]:
         return False, "Введен пустой запрос VK.", None
-    proxy_url = get_vk_proxy_url()
-    if proxy_url:
+
+    mode = get_vk_auth_mode()
+    raw_cookies = get_vk_cookies_raw()
+    has_cookies = len(parse_netscape_cookies(raw_cookies)) > 0
+
+    for try_cookies_fallback in ([False, True] if (mode == "auto" and VK_TOKEN and has_cookies) else [False]):
+        session, token, api_domain, auth_label, init_err = await _resolve_vk_session_and_token(force_cookie_mode=try_cookies_fallback)
+        if not session:
+            if not try_cookies_fallback and mode == "auto" and has_cookies:
+                continue
+            return False, init_err or "Не удалось инициализировать VK-сессию.", None
+
         try:
-            connector = ProxyConnector.from_url(proxy_url)
-        except Exception as e:
-            return False, f"Ошибка коннектора прокси: {e}", None
-    else:
-        connector = aiohttp.TCPConnector(ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        target_user = None
-        last_api_error = None
+            if token:
+                target_user = None
+                last_api_error = None
+                token_dead = False
 
-        async def call_vk_method(method_name: str, method_params: dict, max_retries: int = 3):
-            url = f"https://api.vk.com/method/{method_name}"
-            method_params['access_token'] = token
-            method_params['v'] = '5.131'
-            method_params['lang'] = 'ru'
-            for attempt in range(max_retries):
-                try:
-                    async with session.get(url, params=method_params, timeout=20) as resp:
-                        data = await resp.json()
-                        if 'error' in data:
-                            err = data['error']
-                            code = err.get('error_code')
-                            msg = err.get('error_msg')
-                            if code == 9:
-                                await asyncio.sleep((attempt + 1) * 2)
-                                continue
-                            return None, f"VK API Error ({code}): {msg}"
-                        return data.get('response'), None
-                except Exception as e:
-                    print(f"[VK method {method_name} attempt {attempt+1}] {type(e).__name__}: {e}")
-                    if attempt == max_retries - 1:
-                        return None, f"Ошибка сети: {e}"
-                    await asyncio.sleep(1.5)
-            return None, "Превышено число попыток обращения к VK."
+                async def call_vk_method(method_name: str, method_params: dict, max_retries: int = 3):
+                    nonlocal token_dead
+                    url = f"https://{api_domain}/method/{method_name}"
+                    req_params = dict(method_params)
+                    req_params['access_token'] = token
+                    req_params['v'] = '5.131'
+                    req_params['lang'] = 'ru'
+                    for attempt in range(max_retries):
+                        try:
+                            async with session.get(url, params=req_params, timeout=20) as resp:
+                                data = await resp.json()
+                                if 'error' in data:
+                                    err = data['error']
+                                    code = err.get('error_code')
+                                    msg = err.get('error_msg')
+                                    if code in (5, 28, 1114):
+                                        token_dead = True
+                                    if code == 9:
+                                        await asyncio.sleep((attempt + 1) * 2)
+                                        continue
+                                    return None, f"VK API Error ({code}): {msg}"
+                                return data.get('response'), None
+                        except Exception as e:
+                            if attempt == max_retries - 1:
+                                return None, f"Ошибка сети: {e}"
+                            await asyncio.sleep(1.5)
+                    return None, "Превышено число попыток обращения к VK."
 
-        for cand in candidates:
-            response_data, err_msg = await call_vk_method('users.get', {'user_ids': cand, 'fields': 'last_name,first_name,deactivated'})
-            if err_msg:
-                last_api_error = err_msg
-            elif response_data and isinstance(response_data, list) and len(response_data) > 0:
-                target_user = response_data[0]
-                break
+                for cand in candidates:
+                    response_data, err_msg = await call_vk_method('users.get', {'user_ids': cand, 'fields': 'last_name,first_name,deactivated'})
+                    if token_dead:
+                        break
+                    if err_msg:
+                        last_api_error = err_msg
+                    elif response_data and isinstance(response_data, list) and len(response_data) > 0:
+                        target_user = response_data[0]
+                        break
 
-        if not target_user:
-            for cand in candidates:
-                response_data, err_msg = await call_vk_method('utils.resolveScreenName', {'screen_name': cand})
-                if response_data and isinstance(response_data, dict):
-                    obj = response_data
-                    if obj.get('type') == 'user':
-                        obj_id = str(obj.get('object_id'))
-                        response_data_u, _ = await call_vk_method('users.get', {'user_ids': obj_id, 'fields': 'last_name,first_name,deactivated'})
-                        if response_data_u and isinstance(response_data_u, list) and len(response_data_u) > 0:
-                            target_user = response_data_u[0]
-                            break
-                    elif obj.get('type') in ['group', 'page', 'event']:
-                        return False, f"Ссылка ведет на сообщество VK (ID {obj.get('object_id')}), а не на профиль.", None
+                if token_dead and not try_cookies_fallback and mode == "auto" and has_cookies:
+                    continue
 
-        if not target_user:
-            return False, f"Пользователь VK не найден. {last_api_error or ''}".strip(), None
-        if 'deactivated' in target_user:
-            return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
+                if not target_user and not token_dead:
+                    for cand in candidates:
+                        response_data, _ = await call_vk_method('utils.resolveScreenName', {'screen_name': cand})
+                        if response_data and isinstance(response_data, dict):
+                            obj = response_data
+                            if obj.get('type') == 'user':
+                                obj_id = str(obj.get('object_id'))
+                                response_data_u, _ = await call_vk_method('users.get', {'user_ids': obj_id, 'fields': 'last_name,first_name,deactivated'})
+                                if response_data_u and isinstance(response_data_u, list) and len(response_data_u) > 0:
+                                    target_user = response_data_u[0]
+                                    break
+                            elif obj.get('type') in ['group', 'page', 'event']:
+                                return False, f"Ссылка ведет на сообщество VK (ID {obj.get('object_id')}), а не на профиль.", None
 
-        target_id = target_user['id']
-        target_first_name = target_user.get('first_name', '')
-        target_last_name = target_user.get('last_name', '')
-        target_full_name = f"{target_first_name} {target_last_name}".strip()
+                if not target_user:
+                    return False, f"Пользователь VK не найден. {last_api_error or ''}".strip(), None
+                if 'deactivated' in target_user:
+                    return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
 
-        friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
-        if err_msg:
-            if "15" in err_msg or "30" in err_msg:
-                return False, f"Список друзей пользователя ID {target_id} закрыт приватностью VK.", None
-            if "5" in err_msg or "28" in err_msg:
-                return False, "Ошибка VK_TOKEN. Нужен пользовательский токен с правами 'friends'.", None
-            return False, err_msg, None
-        friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
-        if not friend_ids:
-            return False, f"У пользователя ID {target_id} нет друзей или список скрыт.", None
+                target_id = target_user['id']
+                target_first_name = target_user.get('first_name', '')
+                target_last_name = target_user.get('last_name', '')
+                target_full_name = f"{target_first_name} {target_last_name}".strip()
 
-        chunk_size = 25
-        chunks = [friend_ids[j:j + chunk_size] for j in range(0, len(friend_ids), chunk_size)]
-        sem = asyncio.Semaphore(3)
+                friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
+                if err_msg:
+                    if "15" in err_msg or "30" in err_msg:
+                        return False, f"Список друзей пользователя ID {target_id} закрыт приватностью VK.", None
+                    return False, err_msg, None
+                friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
+                if not friend_ids:
+                    return False, f"У пользователя ID {target_id} нет друзей или список скрыт.", None
 
-        async def fetch_sub(c):
-            async with sem:
-                await asyncio.sleep(0.35)
-                return await fetch_vk_user_details_via_execute(session, token, c)
+                chunk_size = 25
+                chunks = [friend_ids[j:j + chunk_size] for j in range(0, len(friend_ids), chunk_size)]
+                sem = asyncio.Semaphore(3)
 
-        chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
-        friends_data = []
-        for res_item in chunk_results:
-            if isinstance(res_item, list):
-                friends_data.extend(res_item)
+                async def fetch_sub(c):
+                    async with sem:
+                        await asyncio.sleep(0.35)
+                        return await fetch_vk_user_details_via_execute(session, token, c, api_domain=api_domain)
 
-    report_text, stats = build_vk_sorted_report(
-        friends_data,
-        header_line=f"{target_full_name} https://vk.com/id{target_id}",
-        target_last_name=target_last_name
-    )
-    stats['target_name'] = target_full_name
-    stats['target_id'] = target_id
-    return True, report_text, stats
+                chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
+                friends_data = []
+                for res_item in chunk_results:
+                    if isinstance(res_item, list):
+                        friends_data.extend(res_item)
+            else:
+                target_user = None
+                for cand in candidates:
+                    target_user = await _fetch_vk_profile_html_fallback(session, cand)
+                    if target_user:
+                        break
+                if not target_user:
+                    return False, f"Куки VK недействительны или профиль не найден ({init_err or 'ошибка входа'}).", None
+
+                target_id = target_user['id']
+                target_first_name = target_user.get('first_name', '')
+                target_last_name = target_user.get('last_name', '')
+                target_full_name = f"{target_first_name} {target_last_name}".strip()
+
+                friend_ids = await _fetch_vk_friend_ids_html_fallback(session, target_id)
+                if not friend_ids:
+                    return False, f"У пользователя ID {target_id} не удалось получить друзей по кукам (список скрыт или куки устарели).", None
+
+                sem = asyncio.Semaphore(4)
+
+                async def fetch_html_one(fid):
+                    async with sem:
+                        await asyncio.sleep(0.2)
+                        return await _fetch_vk_profile_html_fallback(session, str(fid))
+
+                res_list = await asyncio.gather(*[fetch_html_one(fid) for fid in friend_ids])
+                friends_data = [r for r in res_list if isinstance(r, dict)]
+
+            report_text, stats = build_vk_sorted_report(
+                friends_data,
+                header_line=f"{target_full_name} https://vk.com/id{target_id}",
+                target_last_name=target_last_name
+            )
+            stats['target_name'] = target_full_name
+            stats['target_id'] = target_id
+            stats['auth_label'] = auth_label
+            return True, report_text, stats
+        finally:
+            await session.close()
+
+    return False, "Не удалось выполнить запрос VK ни по токену, ни по кукам.", None
 
 
 async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], file_title: str = "База пользователей") -> tuple[bool, str, Optional[dict]]:
-    token = vk_token.strip().strip('"').strip("'") if vk_token else ""
-    if not token:
-        return False, "Не указан VK_TOKEN в настройках.", None
     if not raw_id_list:
         return False, "Список пользователей пуст.", None
-    proxy_url = get_vk_proxy_url()
-    if proxy_url:
+
+    mode = get_vk_auth_mode()
+    raw_cookies = get_vk_cookies_raw()
+    has_cookies = len(parse_netscape_cookies(raw_cookies)) > 0
+
+    for try_cookies_fallback in ([False, True] if (mode == "auto" and VK_TOKEN and has_cookies) else [False]):
+        session, token, api_domain, auth_label, init_err = await _resolve_vk_session_and_token(force_cookie_mode=try_cookies_fallback)
+        if not session:
+            if not try_cookies_fallback and mode == "auto" and has_cookies:
+                continue
+            return False, init_err or "Не удалось инициализировать VK-сессию.", None
+
         try:
-            connector = ProxyConnector.from_url(proxy_url)
-        except Exception as e:
-            return False, f"Ошибка коннектора прокси: {e}", None
-    else:
-        connector = aiohttp.TCPConnector(ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        chunk_size = 25
-        chunks = [raw_id_list[j:j + chunk_size] for j in range(0, len(raw_id_list), chunk_size)]
-        sem = asyncio.Semaphore(3)
+            if token:
+                chunk_size = 25
+                chunks = [raw_id_list[j:j + chunk_size] for j in range(0, len(raw_id_list), chunk_size)]
+                sem = asyncio.Semaphore(3)
 
-        async def fetch_sub(c):
-            async with sem:
-                await asyncio.sleep(0.35)
-                return await fetch_vk_user_details_via_execute(session, token, c)
+                async def fetch_sub(c):
+                    async with sem:
+                        await asyncio.sleep(0.35)
+                        return await fetch_vk_user_details_via_execute(session, token, c, api_domain=api_domain)
 
-        chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
-        users_data = []
-        for res_item in chunk_results:
-            if isinstance(res_item, list):
-                users_data.extend(res_item)
+                chunk_results = await asyncio.gather(*[fetch_sub(c) for c in chunks])
+                users_data = []
+                for res_item in chunk_results:
+                    if isinstance(res_item, list):
+                        users_data.extend(res_item)
+            else:
+                sem = asyncio.Semaphore(4)
 
-    if not users_data:
-        return False, "Не удалось получить данные пользователей по списку.", None
+                async def fetch_html_one(uid):
+                    async with sem:
+                        await asyncio.sleep(0.2)
+                        return await _fetch_vk_profile_html_fallback(session, str(uid))
 
-    report_text, stats = build_vk_sorted_report(
-        users_data,
-        header_line=f"{file_title} (Загружено: {len(raw_id_list)}, Обработано: {len(users_data)})"
-    )
-    stats['target_name'] = file_title
-    stats['target_id'] = "file"
-    return True, report_text, stats
+                res_list = await asyncio.gather(*[fetch_html_one(u) for u in raw_id_list])
+                users_data = [r for r in res_list if isinstance(r, dict)]
+
+            if not users_data:
+                if not try_cookies_fallback and mode == "auto" and has_cookies:
+                    continue
+                return False, "Не удалось получить данные пользователей по списку.", None
+
+            report_text, stats = build_vk_sorted_report(
+                users_data,
+                header_line=f"{file_title} (Загружено: {len(raw_id_list)}, Обработано: {len(users_data)})"
+            )
+            stats['target_name'] = file_title
+            stats['target_id'] = "file"
+            stats['auth_label'] = auth_label
+            return True, report_text, stats
+        finally:
+            await session.close()
+
+    return False, "Не удалось получить данные пользователей.", None
 
 
-async def _vk_parse_with_progress(status_msg, token: str, ids: List[str], file_title: str) -> tuple[bool, str, Optional[dict]]:
-    token = token.strip().strip('"').strip("'") if token else ""
-    if not token:
-        return False, "Не указан VK_TOKEN.", None
+async def _vk_parse_with_progress(status_msg, token_unused: str, ids: List[str], file_title: str) -> tuple[bool, str, Optional[dict]]:
     if not ids:
         return False, "Список пользователей пуст.", None
 
-    proxy_url = get_vk_proxy_url()
-    if proxy_url:
-        try:
-            connector = ProxyConnector.from_url(proxy_url)
-        except Exception as e:
-            return False, f"Ошибка коннектора прокси: {e}", None
-    else:
-        connector = aiohttp.TCPConnector(ssl=False)
+    mode = get_vk_auth_mode()
+    raw_cookies = get_vk_cookies_raw()
+    has_cookies = len(parse_netscape_cookies(raw_cookies)) > 0
 
-    total = len(ids)
-    users_data = []
-    processed_count = 0
-    last_ui_update = [asyncio.get_event_loop().time()]
+    for try_cookies_fallback in ([False, True] if (mode == "auto" and VK_TOKEN and has_cookies) else [False]):
+        session, token, api_domain, auth_label, init_err = await _resolve_vk_session_and_token(force_cookie_mode=try_cookies_fallback)
+        if not session:
+            if not try_cookies_fallback and mode == "auto" and has_cookies:
+                continue
+            return False, init_err or "Не удалось инициализировать VK-сессию.", None
 
-    async with aiohttp.ClientSession(connector=connector) as session:
-        chunk_size = 25
-        chunks = [ids[j:j + chunk_size] for j in range(0, len(ids), chunk_size)]
-        sem = asyncio.Semaphore(3)
+        total = len(ids)
+        users_data = []
+        processed_count = 0
+        last_ui_update = [asyncio.get_event_loop().time()]
         lock = asyncio.Lock()
 
-        async def fetch_sub(chunk):
-            nonlocal processed_count
-            async with sem:
-                await asyncio.sleep(0.35)
-                result = await fetch_vk_user_details_via_execute(session, token, chunk)
-                async with lock:
-                    if isinstance(result, list):
-                        users_data.extend(result)
-                    processed_count += len(chunk)
-                    now = asyncio.get_event_loop().time()
-                    if now - last_ui_update[0] >= 1.5:
-                        last_ui_update[0] = now
-                        pct = int((processed_count / total) * 100) if total > 0 else 0
-                        try:
-                            await status_msg.edit_text(
-                                f"Парсинг VK-профилей...\n\n"
-                                f"Обработано: {processed_count} / {total} ({pct}%)\n"
-                                f"Получено данных: {len(users_data)}",
-                                parse_mode="HTML"
-                            )
-                        except Exception:
-                            pass
-                return result
-
         try:
-            await asyncio.gather(*[fetch_sub(c) for c in chunks])
-        except Exception as e:
-            print(f"[VK parse] exception: {e}")
+            if token:
+                chunk_size = 25
+                chunks = [ids[j:j + chunk_size] for j in range(0, len(ids), chunk_size)]
+                sem = asyncio.Semaphore(3)
 
-    if not users_data:
-        return False, "Не удалось получить данные ни по одному профилю.", None
+                async def fetch_sub(chunk):
+                    nonlocal processed_count
+                    async with sem:
+                        await asyncio.sleep(0.35)
+                        result = await fetch_vk_user_details_via_execute(session, token, chunk, api_domain=api_domain)
+                        async with lock:
+                            if isinstance(result, list):
+                                users_data.extend(result)
+                            processed_count += len(chunk)
+                            now = asyncio.get_event_loop().time()
+                            if now - last_ui_update[0] >= 1.5:
+                                last_ui_update[0] = now
+                                pct = int((processed_count / total) * 100) if total > 0 else 0
+                                try:
+                                    await status_msg.edit_text(
+                                        f"Парсинг VK-профилей ({auth_label})...\n\n"
+                                        f"Обработано: {processed_count} / {total} ({pct}%)\n"
+                                        f"Получено данных: {len(users_data)}",
+                                        parse_mode="HTML"
+                                    )
+                                except Exception:
+                                    pass
+                        return result
 
-    report_text, stats = build_vk_sorted_report(
-        users_data,
-        header_line=f"{file_title} (Запрошено: {total}, Обработано: {len(users_data)})"
-    )
-    stats['target_name'] = file_title
-    stats['target_id'] = "file"
-    return True, report_text, stats
+                await asyncio.gather(*[fetch_sub(c) for c in chunks])
+            else:
+                sem = asyncio.Semaphore(4)
+
+                async def fetch_html_one(uid):
+                    nonlocal processed_count
+                    async with sem:
+                        await asyncio.sleep(0.2)
+                        res = await _fetch_vk_profile_html_fallback(session, str(uid))
+                        async with lock:
+                            if isinstance(res, dict):
+                                users_data.append(res)
+                            processed_count += 1
+                            now = asyncio.get_event_loop().time()
+                            if now - last_ui_update[0] >= 1.5:
+                                last_ui_update[0] = now
+                                pct = int((processed_count / total) * 100) if total > 0 else 0
+                                try:
+                                    await status_msg.edit_text(
+                                        f"Парсинг VK-профилей ({auth_label})...\n\n"
+                                        f"Обработано: {processed_count} / {total} ({pct}%)\n"
+                                        f"Получено данных: {len(users_data)}",
+                                        parse_mode="HTML"
+                                    )
+                                except Exception:
+                                    pass
+
+                await asyncio.gather(*[fetch_html_one(u) for u in ids])
+
+            if not users_data:
+                if not try_cookies_fallback and mode == "auto" and has_cookies:
+                    continue
+                return False, "Не удалось получить данные ни по одному профилю.", None
+
+            report_text, stats = build_vk_sorted_report(
+                users_data,
+                header_line=f"{file_title} (Запрошено: {total}, Обработано: {len(users_data)})"
+            )
+            stats['target_name'] = file_title
+            stats['target_id'] = "file"
+            stats['auth_label'] = auth_label
+            return True, report_text, stats
+        finally:
+            await session.close()
+
+    return False, "Не удалось получить данные ни по одному профилю.", None
 
 
 # =========================================================
@@ -1600,6 +2029,10 @@ class MasslookingSG(StatesGroup):
 
 class AdminSearchSG(StatesGroup):
     waiting_for_query = State()
+
+
+class AdminVKCookiesSG(StatesGroup):
+    waiting_for_cookies = State()
 
 # =========================================================
 # SPAMBOT АВТОПИЛОТ
@@ -1915,6 +2348,8 @@ def _render_admin_hub_data():
 
     notify_on = is_admin_notify_enabled()
     logs_cnt = count_action_logs()
+    vk_mode = get_vk_auth_mode()
+    vk_c_cnt = len(parse_netscape_cookies(get_vk_cookies_raw()))
 
     text = (
         "<b>Панель Главного Администратора</b>\n\n"
@@ -1925,6 +2360,7 @@ def _render_admin_hub_data():
         "<b>Общий пул аккаунтов:</b>\n"
         f"• Всего в базе: <b>{pool_total}</b> (Общих: <b>{shared_cnt}</b>)\n"
         f"• [OK]: <b>{pool_ok}</b> | [WARN]: <b>{pool_warn}</b> | [ERR]: <b>{pool_err}</b>\n\n"
+        f"<b>VK:</b> режим <b>{vk_mode}</b> | Токен: <b>{'OK' if VK_TOKEN else 'Нет'}</b> | Куки: <b>{vk_c_cnt} шт.</b>\n"
         f"<b>Уведомления о действиях:</b> {'ВКЛ' if notify_on else 'ВЫКЛ'}\n"
         f"<b>Записей в логе:</b> {logs_cnt}"
     )
@@ -1943,9 +2379,12 @@ def _render_admin_hub_data():
         ],
         [
             InlineKeyboardButton(text=f"Уведомления: {'ВКЛ' if notify_on else 'ВЫКЛ'}", callback_data="adm_toggle_notify"),
-            InlineKeyboardButton(text="Состояние системы", callback_data="adm_sys")
+            InlineKeyboardButton(text="VK: Токен/Куки", callback_data="adm_vk_menu")
         ],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+        [
+            InlineKeyboardButton(text="Состояние системы", callback_data="adm_sys"),
+            InlineKeyboardButton(text="Закрыть", callback_data="menu:close")
+        ]
     ])
     return text, kb
 
@@ -2277,7 +2716,7 @@ async def admin_pool_list_callback(callback: types.CallbackQuery):
             own_disp = format_tg_user_short(owner_id, own_fn, own_un)
             acc_disp = format_account_display_name(phone, fn, ln, un, emoji=st_em)
             lines.append(f"• [{sh_tag}] <code>{html.escape(acc_disp)}</code>\n  Владелец: {html.escape(own_disp)}")
-            btn_text = f"{st_em} {phone} ({'ОБЩ' if is_sh == 1 else 'ЛИЧ'})"
+            btn_text = f"{st_em} {phone} ({sh_tag})"
             if fn:
                 btn_text = f"{st_em} {phone} | {fn}"
             kb.inline_keyboard.append([InlineKeyboardButton(text=btn_text[:60], callback_data=f"adm_acc:{acc_id}")])
@@ -2513,13 +2952,15 @@ async def admin_system_status_callback(callback: types.CallbackQuery):
                 temp_count += 1
                 temp_size_mb += os.path.getsize(fp) / (1024 * 1024)
     ff_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
+    vk_c_cnt = len(parse_netscape_cookies(get_vk_cookies_raw()))
     text = (
         "<b>Состояние системы:</b>\n\n"
         f"• Бот: @{html.escape(BOT_USERNAME or 'unknown')}\n"
         f"• Прокси в списке: <b>{len(proxies)}</b>\n"
         f"• SYSTEM_SESSION: <b>{'Задана' if SYSTEM_SESSION_ENV else 'Нет'}</b>\n"
         f"• VK_TOKEN: <b>{'Задан' if VK_TOKEN else 'Нет'}</b>\n"
-        f"• cookies.txt: <b>{'OK' if os.path.exists('cookies.txt') else 'Нет'}</b>\n"
+        f"• VK_COOKIES: <b>{vk_c_cnt} шт.</b> (режим: {get_vk_auth_mode()})\n"
+        f"• cookies.txt (YT): <b>{'OK' if os.path.exists('cookies.txt') else 'Нет'}</b>\n"
         f"• POT provider: <b>{'OK' if POT_PROVIDER_URL else 'Нет'}</b>\n"
         f"• ffmpeg: <b>{'OK' if ff_ok else 'Нет'}</b>\n"
         f"• База данных: <b>{db_size_kb} КБ</b>\n"
@@ -2549,6 +2990,149 @@ async def admin_system_clean_temp_callback(callback: types.CallbackQuery):
     await admin_system_status_callback(callback)
 
 
+@dp.callback_query(F.data == "adm_vk_menu")
+async def admin_vk_menu_callback(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID: return
+    await state.clear()
+    await callback.answer()
+    mode = get_vk_auth_mode()
+    mode_ru = {"auto": "Авто (Токен -> Куки)", "token": "Только VK_TOKEN", "cookies": "Только VK_COOKIES"}[mode]
+    raw_c = get_vk_cookies_raw()
+    c_cnt = len(parse_netscape_cookies(raw_c))
+    has_db_c = bool(get_bot_setting("vk_cookies", "").strip())
+    c_src = "Из админки (БД)" if has_db_c else ("Railway (VK_COOKIES)" if VK_COOKIES_ENV else ("Файл vk_cookies.txt" if c_cnt > 0 else "Нет"))
+
+    text = (
+        "<b>Настройки парсинга VK</b>\n\n"
+        f"• Режим работы: <b>{mode_ru}</b>\n"
+        f"• VK_TOKEN: <b>{'Задан' if VK_TOKEN else 'Нет'}</b>\n"
+        f"• VK_COOKIES: <b>{c_cnt} шт.</b> ({c_src})"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Режим: Авто", callback_data="adm_vk_mode:auto"),
+            InlineKeyboardButton(text="Только Токен", callback_data="adm_vk_mode:token"),
+            InlineKeyboardButton(text="Только Куки", callback_data="adm_vk_mode:cookies")
+        ],
+        [
+            InlineKeyboardButton(text="Загрузить VK Cookies (.txt)", callback_data="adm_vk_upload"),
+            InlineKeyboardButton(text="Проверить куки", callback_data="adm_vk_test")
+        ],
+    ])
+    if has_db_c:
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Сбросить куки из БД (к Railway ENV)", callback_data="adm_vk_reset_db")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")])
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_vk_mode:"))
+async def admin_vk_mode_switch(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID: return
+    new_mode = callback.data.split(":")[1]
+    set_bot_setting("vk_auth_mode", new_mode)
+    await callback.answer(f"Режим VK: {new_mode}")
+    await admin_vk_menu_callback(callback, state)
+
+
+@dp.callback_query(F.data == "adm_vk_upload")
+async def admin_vk_upload_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    await state.set_state(AdminVKCookiesSG.waiting_for_cookies)
+    await callback.message.edit_text(
+        "<b>Загрузка VK Netscape Cookies</b>\n\nОтправьте <code>.txt</code> файл с куками VK или вставьте их текстом:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="adm_vk_menu")]]),
+        parse_mode="HTML"
+    )
+
+
+@dp.message(AdminVKCookiesSG.waiting_for_cookies, F.text | F.document)
+async def admin_vk_upload_save(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        await state.clear()
+        return
+    raw_text = ""
+    if message.document:
+        fp = os.path.join(TEMP_PHOTOS_DIR, f"vk_c_up_{message.from_user.id}.txt")
+        ok = await download_tg_file(message.document, fp)
+        if not ok:
+            await message.answer("Не удалось скачать файл.")
+            return
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                raw_text = f.read()
+        finally:
+            if os.path.exists(fp):
+                try: os.remove(fp)
+                except Exception: pass
+    elif message.text:
+        raw_text = message.text.strip()
+
+    parsed = parse_netscape_cookies(raw_text)
+    if not parsed:
+        await message.answer("Не удалось распознать Netscape-куки. Проверьте формат и отправьте снова.")
+        return
+
+    set_bot_setting("vk_cookies", raw_text)
+    try:
+        with open("vk_cookies.txt", "w", encoding="utf-8") as f:
+            f.write(raw_text)
+    except Exception:
+        pass
+    VK_WEB_TOKEN_CACHE["token"] = None
+    await state.clear()
+    await message.answer(
+        f"<b>Сохранено VK Cookies: {len(parsed)} шт.</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Настройки VK", callback_data="adm_vk_menu")]]),
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data == "adm_vk_reset_db")
+async def admin_vk_reset_db_cookies(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID: return
+    set_bot_setting("vk_cookies", "")
+    VK_WEB_TOKEN_CACHE["token"] = None
+    await callback.answer("Куки из БД сброшены", show_alert=True)
+    await admin_vk_menu_callback(callback, state)
+
+
+@dp.callback_query(F.data == "adm_vk_test")
+async def admin_vk_test_cookies(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer("Проверяю куки...")
+    raw_c = get_vk_cookies_raw()
+    if not parse_netscape_cookies(raw_c):
+        await callback.message.answer("Куки VK не заданы.")
+        return
+    try:
+        sess, _ = _make_vk_aiohttp_session(use_cookies=True)
+    except Exception as e:
+        await callback.message.answer(f"Ошибка прокси/сессии: {html.escape(str(e))}", parse_mode="HTML")
+        return
+    try:
+        token, err = await fetch_vk_web_token_from_cookies(sess, raw_c, force_refresh=True)
+        if token:
+            await callback.message.answer(
+                f"<b>VK Cookies валидны!</b>\nWeb-токен успешно получен (<code>{token[:14]}...</code>), будет использоваться быстрый Web API.",
+                parse_mode="HTML"
+            )
+        else:
+            prof = await _fetch_vk_profile_html_fallback(sess, "1")
+            if prof:
+                await callback.message.answer(
+                    f"<b>Web-токен не выдан</b> ({html.escape(err)}), но <b>HTML-парсинг через куки работает!</b>",
+                    parse_mode="HTML"
+                )
+            else:
+                await callback.message.answer(
+                    f"<b>Куки VK не сработали:</b> {html.escape(err)}",
+                    parse_mode="HTML"
+                )
+    finally:
+        await sess.close()
+
+
 # =========================================================
 # VK ХЕНДЛЕРЫ
 # =========================================================
@@ -2558,8 +3142,8 @@ async def ask_vk_target(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
     if not await check_access(callback): return
-    if not VK_TOKEN:
-        await callback.message.answer("Не указан VK_TOKEN в Variables.", parse_mode="HTML")
+    if not has_vk_credentials():
+        await callback.message.answer("Не заданы ни VK_TOKEN, ни VK_COOKIES.", parse_mode="HTML")
         return
     await state.set_state(VKFriendsSG.waiting_for_vk_target)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
@@ -2613,7 +3197,7 @@ async def process_vk_target(message: types.Message, state: FSMContext):
         ok, result, stats = await fetch_vk_users_from_id_list(VK_TOKEN, ids, file_title=f"База ({file_name})")
         target_label = f"Список ({len(ids)} шт., {file_name})"
     else:
-        await status_msg.edit_text("Запрос информации через VK API...")
+        await status_msg.edit_text("Запрос информации через VK...")
         ok, result, stats = await fetch_vk_friends(VK_TOKEN, raw_text)
         target_label = raw_text
     if not ok:
@@ -2623,7 +3207,7 @@ async def process_vk_target(message: types.Message, state: FSMContext):
         message.from_user,
         "Парсинг VK",
         target=target_label,
-        details=f"Обработано: {stats.get('total', 0)} (онлайн: {stats.get('recent_open', 0)}, открытое ЛС: {stats.get('open_pms', 0)})"
+        details=f"[{stats.get('auth_label', 'VK')}] Обработано: {stats.get('total', 0)} (онлайн: {stats.get('recent_open', 0)}, открытое ЛС: {stats.get('open_pms', 0)})"
     )
     doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
     await message.answer_document(doc)
@@ -2641,8 +3225,8 @@ async def process_unsolicited_document(message: types.Message, state: FSMContext
     doc = message.document
     if not (doc.file_name and doc.file_name.lower().endswith(('.txt', '.csv', '.log'))):
         return
-    if not VK_TOKEN:
-        await message.answer("Не указан VK_TOKEN в Variables.")
+    if not has_vk_credentials():
+        await message.answer("Не заданы ни VK_TOKEN, ни VK_COOKIES.")
         return
     status_msg = await message.answer("Принято, считываю данные из файла...")
     file_name = doc.file_name or "vk_import"
@@ -2674,7 +3258,7 @@ async def process_unsolicited_document(message: types.Message, state: FSMContext
         message.from_user,
         "Парсинг VK (файл)",
         target=f"{file_name} ({len(ids)} ID)",
-        details=f"Обработано: {stats.get('total', 0)}"
+        details=f"[{stats.get('auth_label', 'VK')}] Обработано: {stats.get('total', 0)}"
     )
     doc_out = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
     await message.answer_document(doc_out)
@@ -3423,7 +4007,6 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
         await asyncio.sleep(1.5)
     await status_msg.edit_text("<b>2FA настроен!</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
     await state.clear()
-
 # =========================================================
 # ИНВАЙТИНГ
 # =========================================================
@@ -4313,7 +4896,9 @@ def get_vk_video_info(url: str) -> Optional[dict]:
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'
         }
     }
-    if os.path.exists("cookies.txt"):
+    if os.path.exists("vk_cookies.txt"):
+        ydl_opts['cookiefile'] = "vk_cookies.txt"
+    elif os.path.exists("cookies.txt"):
         ydl_opts['cookiefile'] = "cookies.txt"
     proxy_str = get_ytdlp_proxy_str()
     if proxy_str:
@@ -4506,7 +5091,9 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         ydl_opts['external_downloader'] = _FFMPEG_BIN
         ydl_opts['external_downloader_args'] = {'ffmpeg_i': ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5']}
 
-    if os.path.exists("cookies.txt"):
+    if os.path.exists("vk_cookies.txt"):
+        ydl_opts['cookiefile'] = "vk_cookies.txt"
+    elif os.path.exists("cookies.txt"):
         ydl_opts['cookiefile'] = "cookies.txt"
     proxy_str = get_ytdlp_proxy_str()
     if proxy_str:
@@ -4978,3 +5565,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
