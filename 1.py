@@ -16,7 +16,7 @@ from typing import List, Optional, Dict, Union
 from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, Command
+from aiogram.filters import CommandStart, Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -436,7 +436,7 @@ async def fetch_telegram_login_code(client) -> Optional[tuple[str, str]]:
         return None
 
 # =========================================================
-# БАЗА ДАННЫХ
+# БАЗА ДАННЫХ И ОБЩИЙ ПУЛ
 # =========================================================
 
 def init_db():
@@ -453,6 +453,8 @@ def init_db():
                 last_name TEXT,
                 username TEXT,
                 status_emoji TEXT DEFAULT '[OK]',
+                is_shared INTEGER DEFAULT 1,
+                last_used_at TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -460,6 +462,10 @@ def init_db():
             CREATE TABLE IF NOT EXISTS allowed_users (
                 user_id INTEGER PRIMARY KEY,
                 status TEXT DEFAULT 'pending',
+                access_source TEXT DEFAULT 'manual',
+                full_name TEXT DEFAULT '',
+                username TEXT DEFAULT '',
+                last_active_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -482,10 +488,47 @@ def init_db():
                 auto_rotate INTEGER DEFAULT 0
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS action_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_display TEXT,
+                action_type TEXT NOT NULL,
+                account_label TEXT,
+                target TEXT,
+                details TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
         cursor.execute("PRAGMA table_info(user_accounts)")
         acc_cols = [c[1] for c in cursor.fetchall()]
         if 'status_emoji' not in acc_cols:
             cursor.execute("ALTER TABLE user_accounts ADD COLUMN status_emoji TEXT DEFAULT '[OK]'")
+        if 'is_shared' not in acc_cols:
+            cursor.execute("ALTER TABLE user_accounts ADD COLUMN is_shared INTEGER DEFAULT 1")
+            cursor.execute("UPDATE user_accounts SET is_shared = 1 WHERE is_shared IS NULL")
+        if 'last_used_at' not in acc_cols:
+            cursor.execute("ALTER TABLE user_accounts ADD COLUMN last_used_at TIMESTAMP")
+
+        cursor.execute("PRAGMA table_info(allowed_users)")
+        usr_cols = [c[1] for c in cursor.fetchall()]
+        if 'access_source' not in usr_cols:
+            cursor.execute("ALTER TABLE allowed_users ADD COLUMN access_source TEXT DEFAULT 'manual'")
+        if 'full_name' not in usr_cols:
+            cursor.execute("ALTER TABLE allowed_users ADD COLUMN full_name TEXT DEFAULT ''")
+        if 'username' not in usr_cols:
+            cursor.execute("ALTER TABLE allowed_users ADD COLUMN username TEXT DEFAULT ''")
+        if 'last_active_at' not in usr_cols:
+            cursor.execute("ALTER TABLE allowed_users ADD COLUMN last_active_at TIMESTAMP")
+
+        cursor.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('admin_notify', '1')")
         conn.commit()
 
 
@@ -513,12 +556,174 @@ def format_account_display_name(phone: str, first_name: Optional[str] = None, la
     return f"{prefix}{phone} {name_str}".strip()
 
 
+def format_tg_user_short(user_id: int, full_name: Optional[str] = None, username: Optional[str] = None) -> str:
+    fn = (full_name or "").strip()
+    un = (username or "").strip().lstrip("@")
+    if fn and un:
+        return f"{fn} (@{un})"
+    elif fn:
+        return f"{fn} (ID:{user_id})"
+    elif un:
+        return f"@{un} (ID:{user_id})"
+    return f"ID {user_id}"
+
+
+def get_bot_setting(key: str, default: str = "") -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM bot_settings WHERE key = ?", (key,))
+        row = cursor.fetchone()
+        return row[0] if row and row[0] is not None else default
+
+
+def set_bot_setting(key: str, value: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO bot_settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """, (key, value))
+        conn.commit()
+
+
+def is_admin_notify_enabled() -> bool:
+    return get_bot_setting("admin_notify", "1") == "1"
+
+
+def log_action_to_db(user_id: int, user_display: str, action_type: str, account_label: str = "", target: str = "", details: str = ""):
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO action_logs (user_id, user_display, action_type, account_label, target, details)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (user_id, user_display[:120], action_type[:80], account_label[:120], target[:250], details[:300]))
+            conn.commit()
+    except Exception as e:
+        print(f"[log_action_to_db] {e}")
+
+
+def get_recent_action_logs(limit: int = 50, offset: int = 0):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, user_id, user_display, action_type, account_label, target, details, created_at
+            FROM action_logs
+            ORDER BY id DESC LIMIT ? OFFSET ?
+        """, (limit, offset))
+        return cursor.fetchall()
+
+
+def count_action_logs() -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM action_logs")
+        return cursor.fetchone()[0]
+
+
+def upsert_user_profile(user_id: int, full_name: Optional[str] = None, username: Optional[str] = None):
+    if not user_id:
+        return
+    fn = (full_name or "").strip()
+    un = (username or "").strip().lstrip("@")
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT status, full_name, username FROM allowed_users WHERE user_id = ?", (user_id,))
+        row = cursor.fetchone()
+        if row:
+            new_fn = fn if fn else (row[1] or "")
+            new_un = un if un else (row[2] or "")
+            cursor.execute("""
+                UPDATE allowed_users
+                SET full_name = ?, username = ?, last_active_at = CURRENT_TIMESTAMP
+                WHERE user_id = ?
+            """, (new_fn, new_un, user_id))
+        else:
+            default_status = "approved" if user_id == ADMIN_ID else "not_requested"
+            default_source = "manual" if user_id == ADMIN_ID else "none"
+            if user_id == ADMIN_ID:
+                cursor.execute("""
+                    INSERT INTO allowed_users (user_id, status, access_source, full_name, username, last_active_at)
+                    VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """, (user_id, default_status, default_source, fn, un))
+        conn.commit()
+
+
+async def notify_admin(
+    actor: Union[types.User, int],
+    action_title: str,
+    target: str = "",
+    account_label: str = "",
+    details: str = "",
+    acc_id: Optional[int] = None
+):
+    if isinstance(actor, int):
+        uid = actor
+        u_rec = get_user_record_admin(uid)
+        u_name = u_rec[3] if u_rec else ""
+        u_username = u_rec[4] if u_rec else ""
+    else:
+        uid = actor.id
+        u_name = actor.full_name or ""
+        u_username = actor.username or ""
+        upsert_user_profile(uid, u_name, u_username)
+
+    user_disp = format_tg_user_short(uid, u_name, u_username)
+    log_action_to_db(uid, user_disp, action_title, account_label=account_label, target=target, details=details)
+
+    if not is_admin_notify_enabled():
+        return
+
+    role_tag = " (Главный админ)" if uid == ADMIN_ID else ""
+    lines = [
+        f"<b>Уведомление: {html.escape(action_title)}</b>",
+        f"Пользователь: <b>{html.escape(user_disp)}</b>{role_tag}",
+        f"ID: <code>{uid}</code>"
+    ]
+    if account_label:
+        lines.append(f"Аккаунт пула: <code>{html.escape(account_label)}</code>")
+    if target:
+        lines.append(f"Цель / Ссылка: <code>{html.escape(target[:220])}</code>")
+    if details:
+        lines.append(f"Детали: {html.escape(details[:300])}")
+
+    kb_rows = []
+    row_btns = []
+    if uid != ADMIN_ID:
+        row_btns.append(InlineKeyboardButton(text="Профиль юзера", callback_data=f"adm_user:{uid}"))
+    if acc_id and acc_id > 0:
+        row_btns.append(InlineKeyboardButton(text="Аккаунт пула", callback_data=f"adm_acc:{acc_id}"))
+    if row_btns:
+        kb_rows.append(row_btns)
+    kb_rows.append([InlineKeyboardButton(text="Скрыть", callback_data="menu:close")])
+
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows),
+            parse_mode="HTML",
+            disable_web_page_preview=True
+        )
+    except Exception as e:
+        print(f"[notify_admin error] {e}")
+
+
 def update_account_status_in_db(acc_id: int, emoji: str):
     if acc_id == 0:
         return
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("UPDATE user_accounts SET status_emoji = ? WHERE id = ?", (emoji, acc_id))
+        conn.commit()
+
+
+def update_account_last_used(acc_id: int):
+    if not acc_id or acc_id == 0:
+        return
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE user_accounts SET last_used_at = CURRENT_TIMESTAMP WHERE id = ?", (acc_id,))
         conn.commit()
 
 
@@ -630,31 +835,98 @@ def get_user_access_status(user_id: int) -> str:
         return row[0] if row else "not_requested"
 
 
-def set_user_access_status(user_id: int, status: str):
+def set_user_access_status(
+    user_id: int,
+    status: str,
+    access_source: Optional[str] = None,
+    full_name: Optional[str] = None,
+    username: Optional[str] = None,
+    preserve_manual: bool = False
+):
+    fn = (full_name or "").strip()
+    un = (username or "").strip().lstrip("@")
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("""
-            INSERT INTO allowed_users (user_id, status) VALUES (?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET status = excluded.status
-        """, (user_id, status))
+        cursor.execute("SELECT status, access_source, full_name, username FROM allowed_users WHERE user_id = ?", (user_id,))
+        existing = cursor.fetchone()
+        if existing:
+            cur_status, cur_source, cur_fn, cur_un = existing
+            if preserve_manual and cur_status == "approved" and cur_source == "manual":
+                new_source = "manual"
+            else:
+                new_source = access_source if access_source is not None else (cur_source or "manual")
+            new_fn = fn if fn else (cur_fn or "")
+            new_un = un if un else (cur_un or "")
+            cursor.execute("""
+                UPDATE allowed_users
+                SET status = ?, access_source = ?, full_name = ?, username = ?
+                WHERE user_id = ?
+            """, (status, new_source, new_fn, new_un, user_id))
+        else:
+            new_source = access_source if access_source is not None else "manual"
+            cursor.execute("""
+                INSERT INTO allowed_users (user_id, status, access_source, full_name, username, last_active_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """, (user_id, status, new_source, fn, un))
         conn.commit()
 
 
 def get_all_managed_users():
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT user_id, status FROM allowed_users")
-        return [row for row in cursor.fetchall() if row[0] != ADMIN_ID]
+        cursor.execute("""
+            SELECT u.user_id, u.status, COALESCE(u.access_source, 'manual'),
+                   COALESCE(u.full_name, ''), COALESCE(u.username, ''),
+                   u.created_at, u.last_active_at,
+                   (SELECT COUNT(*) FROM user_accounts a WHERE a.owner_id = u.user_id) AS acc_count
+            FROM allowed_users u
+            WHERE u.user_id != ?
+            ORDER BY u.last_active_at DESC, u.created_at DESC
+        """, (ADMIN_ID,))
+        return cursor.fetchall()
 
 
-def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name: str = "", last_name: str = "", username: str = ""):
+def get_user_record_admin(user_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT u.user_id, u.status, COALESCE(u.access_source, 'manual'),
+                   COALESCE(u.full_name, ''), COALESCE(u.username, ''),
+                   u.created_at, u.last_active_at,
+                   (SELECT COUNT(*) FROM user_accounts a WHERE a.owner_id = u.user_id) AS acc_count
+            FROM allowed_users u
+            WHERE u.user_id = ?
+        """, (user_id,))
+        return cursor.fetchone()
+
+
+def search_users_admin(query: str):
+    q = f"%{query.strip().lstrip('@')}%"
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT u.user_id, u.status, COALESCE(u.access_source, 'manual'),
+                   COALESCE(u.full_name, ''), COALESCE(u.username, ''),
+                   u.created_at, u.last_active_at,
+                   (SELECT COUNT(*) FROM user_accounts a WHERE a.owner_id = u.user_id) AS acc_count
+            FROM allowed_users u
+            WHERE u.user_id != ?
+              AND (CAST(u.user_id AS TEXT) LIKE ? OR LOWER(COALESCE(u.full_name, '')) LIKE LOWER(?) OR LOWER(COALESCE(u.username, '')) LIKE LOWER(?))
+            ORDER BY u.last_active_at DESC
+            LIMIT 25
+        """, (ADMIN_ID, q, q, q))
+        return cursor.fetchall()
+
+
+def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name: str = "", last_name: str = "", username: str = "", is_shared: int = 1) -> int:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute(
-            "INSERT INTO user_accounts (owner_id, phone, session_string, first_name, last_name, username) VALUES (?, ?, ?, ?, ?, ?)",
-            (owner_id, phone, session_string, first_name or "", last_name or "", username or "")
+            "INSERT INTO user_accounts (owner_id, phone, session_string, first_name, last_name, username, is_shared) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (owner_id, phone, session_string, first_name or "", last_name or "", username or "", is_shared)
         )
         conn.commit()
+        return cursor.lastrowid
 
 
 def update_account_profile_info(acc_id: int, first_name: str, last_name: str, username: str):
@@ -699,6 +971,85 @@ def get_user_accounts(owner_id: int):
         return cursor.fetchall()
 
 
+def get_accounts_by_owner(owner_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji, COALESCE(is_shared, 1), last_used_at, created_at
+            FROM user_accounts WHERE owner_id = ? ORDER BY id DESC
+        """, (owner_id,))
+        return cursor.fetchall()
+
+
+def delete_user_accounts_by_owner(owner_id: int) -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM user_accounts WHERE owner_id = ?", (owner_id,))
+        cnt = cursor.fetchone()[0]
+        cursor.execute("DELETE FROM user_accounts WHERE owner_id = ?", (owner_id,))
+        conn.commit()
+        return cnt
+
+
+def get_all_pool_accounts():
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT a.id, a.owner_id, a.phone, a.session_string, a.last_mailed_at,
+                   a.first_name, a.last_name, a.username, a.status_emoji,
+                   COALESCE(a.is_shared, 1), a.last_used_at, a.created_at,
+                   COALESCE(u.full_name, ''), COALESCE(u.username, '')
+            FROM user_accounts a
+            LEFT JOIN allowed_users u ON u.user_id = a.owner_id
+            ORDER BY CASE a.status_emoji WHEN '[OK]' THEN 0 WHEN '[WARN]' THEN 1 ELSE 2 END, a.id DESC
+        """)
+        return cursor.fetchall()
+
+
+def get_pool_account_by_id_admin(acc_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT a.id, a.owner_id, a.phone, a.session_string, a.last_mailed_at,
+                   a.first_name, a.last_name, a.username, a.status_emoji,
+                   COALESCE(a.is_shared, 1), a.last_used_at, a.created_at,
+                   COALESCE(u.full_name, ''), COALESCE(u.username, '')
+            FROM user_accounts a
+            LEFT JOIN allowed_users u ON u.user_id = a.owner_id
+            WHERE a.id = ?
+        """, (acc_id,))
+        return cursor.fetchone()
+
+
+def toggle_account_shared_db(acc_id: int) -> int:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COALESCE(is_shared, 1) FROM user_accounts WHERE id = ?", (acc_id,))
+        row = cursor.fetchone()
+        if not row:
+            return 1
+        new_val = 0 if row[0] == 1 else 1
+        cursor.execute("UPDATE user_accounts SET is_shared = ? WHERE id = ?", (new_val, acc_id))
+        conn.commit()
+        return new_val
+
+
+def get_shared_pool_accounts(preferred_owner_id: Optional[int] = None):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji, owner_id, COALESCE(is_shared, 1), last_used_at
+            FROM user_accounts
+            WHERE (owner_id = ? OR COALESCE(is_shared, 1) = 1)
+            ORDER BY
+                CASE WHEN status_emoji = '[ERR]' THEN 2 WHEN status_emoji = '[WARN]' THEN 1 ELSE 0 END ASC,
+                CASE WHEN owner_id = ? THEN 0 ELSE 1 END ASC,
+                COALESCE(last_used_at, '1970-01-01 00:00:00') ASC,
+                id DESC
+        """, (preferred_owner_id or 0, preferred_owner_id or 0))
+        return cursor.fetchall()
+
+
 def get_account_by_id(acc_id: int, owner_id: int):
     if acc_id == 0 and SYSTEM_SESSION_ENV:
         return (0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")
@@ -723,44 +1074,80 @@ def delete_account_from_db(acc_id: int, owner_id: int):
         conn.commit()
 
 
-async def get_parser_client(owner_id: int):
-    if SYSTEM_SESSION_ENV:
-        client = TelegramClient(StringSession(SYSTEM_SESSION_ENV), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
+async def _connect_telethon_with_fallback(session_str: str) -> Optional[TelegramClient]:
+    proxy = get_random_proxy()
+    if proxy:
+        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=proxy, timeout=6, connection_retries=1)
         try:
             await client.connect()
-            if await client.is_user_authorized():
-                return client, True
-            await client.disconnect()
+            return client
         except Exception:
-            pass
-    rows = get_user_accounts(owner_id)
-    for row in rows:
-        session_str = row[2]
-        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
-        try:
-            await client.connect()
-            if await client.is_user_authorized():
-                me = await client.get_me()
-                if me and not getattr(me, 'bot', False):
-                    return client, True
-            await client.disconnect()
-        except Exception:
-            pass
-    if owner_id != ADMIN_ID:
-        admin_rows = get_user_accounts(ADMIN_ID)
-        for row in admin_rows:
-            session_str = row[2]
-            client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=5, connection_retries=1)
             try:
-                await client.connect()
-                if await client.is_user_authorized():
-                    me = await client.get_me()
-                    if me and not getattr(me, 'bot', False):
-                        return client, True
                 await client.disconnect()
             except Exception:
                 pass
-    return None, False
+    client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=None, timeout=10, connection_retries=2)
+    try:
+        await client.connect()
+        return client
+    except Exception:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    return None
+
+
+async def get_parser_client_with_info(owner_id: int):
+    if SYSTEM_SESSION_ENV:
+        client = await _connect_telethon_with_fallback(SYSTEM_SESSION_ENV)
+        if client:
+            try:
+                if await client.is_user_authorized():
+                    me = await client.get_me()
+                    if me and not getattr(me, 'bot', False):
+                        label = format_account_display_name("Системный", getattr(me, 'first_name', ''), getattr(me, 'last_name', ''), getattr(me, 'username', ''))
+                        return client, True, {'id': 0, 'phone': 'Системный аккаунт', 'label': label, 'owner_id': ADMIN_ID}
+                await client.disconnect()
+            except Exception:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+    pool_rows = get_shared_pool_accounts(preferred_owner_id=owner_id)
+    for row in pool_rows:
+        acc_id, phone, session_str, _, first_name, last_name, username, status_emoji, acc_owner_id, is_shared, _ = row
+        client = await _connect_telethon_with_fallback(session_str)
+        if not client:
+            continue
+        try:
+            if await client.is_user_authorized():
+                me = await client.get_me()
+                if me and not getattr(me, 'bot', False):
+                    fn = getattr(me, 'first_name', '') or first_name or ""
+                    ln = getattr(me, 'last_name', '') or last_name or ""
+                    un = getattr(me, 'username', '') or username or ""
+                    update_account_profile_info(acc_id, fn, ln, un)
+                    update_account_last_used(acc_id)
+                    if status_emoji == '[ERR]':
+                        update_account_status_in_db(acc_id, '[OK]')
+                    label = format_account_display_name(phone, fn, ln, un)
+                    return client, True, {'id': acc_id, 'phone': phone, 'label': label, 'owner_id': acc_owner_id}
+            else:
+                update_account_status_in_db(acc_id, '[ERR]')
+            await client.disconnect()
+        except Exception:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+    return None, False, None
+
+
+async def get_parser_client(owner_id: int):
+    client, should_disconnect, _ = await get_parser_client_with_info(owner_id)
+    return client, should_disconnect
 
 
 # =========================================================
@@ -1210,6 +1597,10 @@ class MasslookingSG(StatesGroup):
     selecting_account = State()
     waiting_for_targets = State()
 
+
+class AdminSearchSG(StatesGroup):
+    waiting_for_query = State()
+
 # =========================================================
 # SPAMBOT АВТОПИЛОТ
 # =========================================================
@@ -1452,6 +1843,7 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
 
 async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool:
     user_id = event.from_user.id
+    upsert_user_profile(user_id, event.from_user.full_name, event.from_user.username)
     status = get_user_access_status(user_id)
     if status == "approved":
         return True
@@ -1468,6 +1860,7 @@ async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool
 async def start_cmd(message: types.Message, state: FSMContext):
     await state.clear()
     user_id = message.from_user.id
+    upsert_user_profile(user_id, message.from_user.full_name, message.from_user.username)
     status = get_user_access_status(user_id)
     rm_msg = await message.answer("...", reply_markup=types.ReplyKeyboardRemove())
     await rm_msg.delete()
@@ -1477,7 +1870,13 @@ async def start_cmd(message: types.Message, state: FSMContext):
     if status == "denied":
         await message.answer("<b>Доступ запрещен.</b>", parse_mode="HTML")
         return
-    set_user_access_status(user_id, "pending")
+    set_user_access_status(
+        user_id,
+        "pending",
+        access_source="pending",
+        full_name=message.from_user.full_name,
+        username=message.from_user.username
+    )
     user_info = f"Пользователь: {html.escape(message.from_user.full_name)} (@{message.from_user.username or 'нет'})\nID: <code>{user_id}</code>"
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="Разрешить", callback_data=f"adm_app:{user_id}"),
@@ -1498,15 +1897,95 @@ async def close_secondary_msg_callback(callback: types.CallbackQuery, state: FSM
 
 
 # =========================================================
-# АДМИН-ПАНЕЛЬ
+# АДМИН-ПАНЕЛЬ (РАСШИРЕННАЯ)
 # =========================================================
+
+def _render_admin_hub_data():
+    users = get_all_managed_users()
+    manual_cnt = sum(1 for u in users if u[1] == "approved" and u[2] == "manual")
+    auto_cnt = sum(1 for u in users if u[1] == "approved" and u[2] == "auto")
+    other_cnt = sum(1 for u in users if u[1] != "approved")
+
+    pool = get_all_pool_accounts()
+    pool_total = len(pool)
+    pool_ok = sum(1 for a in pool if a[8] == "[OK]")
+    pool_warn = sum(1 for a in pool if a[8] == "[WARN]")
+    pool_err = sum(1 for a in pool if a[8] == "[ERR]")
+    shared_cnt = sum(1 for a in pool if a[9] == 1)
+
+    notify_on = is_admin_notify_enabled()
+    logs_cnt = count_action_logs()
+
+    text = (
+        "<b>Панель Главного Администратора</b>\n\n"
+        "<b>Пользователи:</b>\n"
+        f"• Ручной доступ (одобрены вами): <b>{manual_cnt}</b>\n"
+        f"• Авто-доступ (добавленные акк.): <b>{auto_cnt}</b>\n"
+        f"• Заявки / Заблокированные: <b>{other_cnt}</b>\n\n"
+        "<b>Общий пул аккаунтов:</b>\n"
+        f"• Всего в базе: <b>{pool_total}</b> (Общих: <b>{shared_cnt}</b>)\n"
+        f"• [OK]: <b>{pool_ok}</b> | [WARN]: <b>{pool_warn}</b> | [ERR]: <b>{pool_err}</b>\n\n"
+        f"<b>Уведомления о действиях:</b> {'ВКЛ' if notify_on else 'ВЫКЛ'}\n"
+        f"<b>Записей в логе:</b> {logs_cnt}"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=f"Ручной доступ ({manual_cnt})", callback_data="adm_list:manual:0"),
+            InlineKeyboardButton(text=f"Авто-доступ ({auto_cnt})", callback_data="adm_list:auto:0")
+        ],
+        [
+            InlineKeyboardButton(text=f"Заявки / Блок ({other_cnt})", callback_data="adm_list:other:0"),
+            InlineKeyboardButton(text=f"Пул аккаунтов ({pool_total})", callback_data="adm_pool:0")
+        ],
+        [
+            InlineKeyboardButton(text=f"Лог действий ({logs_cnt})", callback_data="adm_logs:0"),
+            InlineKeyboardButton(text="Поиск юзера", callback_data="adm_search")
+        ],
+        [
+            InlineKeyboardButton(text=f"Уведомления: {'ВКЛ' if notify_on else 'ВЫКЛ'}", callback_data="adm_toggle_notify"),
+            InlineKeyboardButton(text="Состояние системы", callback_data="adm_sys")
+        ],
+        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]
+    ])
+    return text, kb
+
+
+def _format_user_btn_label(u_row) -> str:
+    uid, status, source, full_name, username, _, _, acc_count = u_row
+    fn = full_name.strip()
+    un = username.strip().lstrip("@")
+    if fn and un:
+        title = f"{fn} (@{un})"
+    elif fn:
+        title = fn
+    elif un:
+        title = f"@{un}"
+    else:
+        title = f"ID {uid}"
+
+    st_tag = ""
+    if status == "pending":
+        st_tag = "[ОЖИД] "
+    elif status == "denied":
+        st_tag = "[БЛОК] "
+
+    acc_tag = f" | Акк:{acc_count}" if acc_count > 0 else ""
+    full_label = f"{st_tag}{title}{acc_tag} | {uid}"
+    return full_label[:60]
+
 
 @dp.callback_query(F.data.startswith("adm_app:"))
 async def approve_user_callback(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID: return
     target_user_id = int(callback.data.split(":")[1])
-    set_user_access_status(target_user_id, "approved")
-    await callback.message.edit_text(f"Доступ разрешен <code>{target_user_id}</code>", parse_mode="HTML")
+    set_user_access_status(target_user_id, "approved", access_source="manual")
+    u_rec = get_user_record_admin(target_user_id)
+    disp = format_tg_user_short(target_user_id, u_rec[3] if u_rec else "", u_rec[4] if u_rec else "")
+    await callback.message.edit_text(
+        f"Доступ разрешен (Ручной): <b>{html.escape(disp)}</b> [<code>{target_user_id}</code>]",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть профиль", callback_data=f"adm_user:{target_user_id}")]]),
+        parse_mode="HTML"
+    )
     try:
         await bot.send_message(target_user_id, "<b>Доступ разрешен!</b>", reply_markup=main_inline_keyboard(target_user_id), parse_mode="HTML")
     except Exception: pass
@@ -1517,7 +1996,13 @@ async def deny_user_callback(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID: return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
-    await callback.message.edit_text(f"Доступ запрещен <code>{target_user_id}</code>", parse_mode="HTML")
+    u_rec = get_user_record_admin(target_user_id)
+    disp = format_tg_user_short(target_user_id, u_rec[3] if u_rec else "", u_rec[4] if u_rec else "")
+    await callback.message.edit_text(
+        f"Доступ запрещен: <b>{html.escape(disp)}</b> [<code>{target_user_id}</code>]",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть профиль", callback_data=f"adm_user:{target_user_id}")]]),
+        parse_mode="HTML"
+    )
 
 
 @dp.callback_query(F.data == "menu:admin")
@@ -1525,30 +2010,181 @@ async def admin_panel_callback(callback: types.CallbackQuery, state: FSMContext)
     await state.clear()
     await callback.answer()
     if callback.from_user.id != ADMIN_ID: return
-    users = get_all_managed_users()
-    if not users:
-        await callback.message.answer("Список пользователей пуст.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
+    text, kb = _render_admin_hub_data()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest:
+        await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "adm_toggle_notify")
+async def admin_toggle_notify_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    new_val = "0" if is_admin_notify_enabled() else "1"
+    set_bot_setting("admin_notify", new_val)
+    await callback.answer(f"Уведомления {'включены' if new_val == '1' else 'отключены'}")
+    text, kb = _render_admin_hub_data()
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        pass
+
+
+@dp.callback_query(F.data.startswith("adm_list:"))
+async def admin_users_list_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    parts = callback.data.split(":")
+    category = parts[1]
+    page = int(parts[2]) if len(parts) > 2 else 0
+
+    all_users = get_all_managed_users()
+    if category == "manual":
+        filtered = [u for u in all_users if u[1] == "approved" and u[2] == "manual"]
+        title = "Пользователи с ручным доступом"
+    elif category == "auto":
+        filtered = [u for u in all_users if u[1] == "approved" and u[2] == "auto"]
+        title = "Авто-доступ (добавленные аккаунты)"
+    else:
+        filtered = [u for u in all_users if u[1] != "approved"]
+        title = "Заявки и заблокированные"
+
+    per_page = 10
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    slice_users = filtered[page * per_page:(page + 1) * per_page]
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    lines = [f"<b>{title} ({total})</b> | Стр. {page + 1}/{total_pages}\n"]
+    if not slice_users:
+        lines.append("Список пуст.")
+    else:
+        for idx, u in enumerate(slice_users, start=page * per_page + 1):
+            uid, status, source, full_name, username, created_at, last_active, acc_count = u
+            disp = format_tg_user_short(uid, full_name, username)
+            st_word = "Активен" if status == "approved" else ("Заблокирован" if status == "denied" else "Ожидает")
+            lines.append(f"{idx}. <b>{html.escape(disp)}</b> | <code>{uid}</code> | {st_word} | Акк: <b>{acc_count}</b>")
+            kb.inline_keyboard.append([InlineKeyboardButton(text=_format_user_btn_label(u), callback_data=f"adm_user:{uid}")])
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="<< Назад", callback_data=f"adm_list:{category}:{page - 1}"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton(text="Вперед >>", callback_data=f"adm_list:{category}:{page + 1}"))
+    if nav_row:
+        kb.inline_keyboard.append(nav_row)
+
+    kb.inline_keyboard.append([InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")])
+    await callback.message.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "adm_search")
+async def admin_search_start(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    await state.set_state(AdminSearchSG.waiting_for_query)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="menu:admin")]])
+    await callback.message.edit_text(
+        "<b>Поиск пользователя</b>\n\nВведите ID, <code>@username</code> или часть имени:",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.message(AdminSearchSG.waiting_for_query, F.text)
+async def admin_search_process(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        await state.clear()
+        return
+    query = message.text.strip()
+    await state.clear()
+    results = search_users_admin(query)
+    if not results:
+        await message.answer(
+            f"По запросу <code>{html.escape(query)}</code> ничего не найдено.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")]]),
+            parse_mode="HTML"
+        )
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[])
-    for uid, status in users:
-        label = "Разрешен" if status == "approved" else ("Заблокирован" if status == "denied" else "Ожидает")
-        kb.inline_keyboard.append([InlineKeyboardButton(text=f"ID {uid} ({label})", callback_data=f"adm_user:{uid}")])
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
-    await callback.message.answer("<b>Панель Администратора:</b>", reply_markup=kb, parse_mode="HTML")
+    lines = [f"<b>Результаты поиска ({len(results)}):</b>\n"]
+    for u in results:
+        uid, status, source, full_name, username, _, _, acc_count = u
+        disp = format_tg_user_short(uid, full_name, username)
+        src_lbl = "Ручной" if source == "manual" else ("Авто" if source == "auto" else source)
+        lines.append(f"• <b>{html.escape(disp)}</b> | <code>{uid}</code> | {status} ({src_lbl}) | Акк: {acc_count}")
+        kb.inline_keyboard.append([InlineKeyboardButton(text=_format_user_btn_label(u), callback_data=f"adm_user:{uid}")])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")])
+    await message.answer("\n".join(lines), reply_markup=kb, parse_mode="HTML")
+
+
+def _build_admin_user_card(target_user_id: int):
+    rec = get_user_record_admin(target_user_id)
+    if not rec:
+        status = get_user_access_status(target_user_id)
+        source = "manual"
+        full_name = ""
+        username = ""
+        created_at = None
+        last_active = None
+    else:
+        _, status, source, full_name, username, created_at, last_active, _ = rec
+
+    user_accs = get_accounts_by_owner(target_user_id)
+    status_ru = "Разрешен" if status == "approved" else ("Заблокирован" if status == "denied" else "Ожидает")
+    source_ru = "Ручной (одобрен админом)" if source == "manual" else ("Авто-доступ (добавление аккаунта)" if source == "auto" else "Заявка")
+
+    lines = [
+        "<b>Карточка пользователя</b>\n",
+        f"Имя: <b>{html.escape(full_name) if full_name else 'Не указано'}</b>",
+        f"Юзернейм: {f'@{html.escape(username)}' if username else 'Нет'}",
+        f"ID: <code>{target_user_id}</code>",
+        f"Статус: <b>{status_ru}</b>",
+        f"Тип доступа: <b>{source_ru}</b>",
+        f"Первый вход: <code>{format_datetime(created_at)}</code>",
+        f"Активность: <code>{format_datetime(last_active)}</code>",
+        f"\n<b>Добавленные аккаунты ({len(user_accs)}):</b>"
+    ]
+    if not user_accs:
+        lines.append("<i>Нет добавленных аккаунтов</i>")
+    else:
+        for a in user_accs[:15]:
+            a_id, phone, _, _, fn, ln, un, st_em, is_sh, _, _ = a
+            sh_tag = "[ОБЩ]" if is_sh == 1 else "[ЛИЧ]"
+            disp_acc = format_account_display_name(phone, fn, ln, un, emoji=st_em)
+            lines.append(f"• {sh_tag} <code>{html.escape(disp_acc)}</code>")
+        if len(user_accs) > 15:
+            lines.append(f"<i>...и ещё {len(user_accs) - 15}</i>")
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    if status == "approved":
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Заблокировать доступ", callback_data=f"adm_revoke:{target_user_id}")])
+        if source == "auto":
+            kb.inline_keyboard.append([InlineKeyboardButton(text="Перевести в Ручной доступ", callback_data=f"adm_src:{target_user_id}:manual")])
+        else:
+            kb.inline_keyboard.append([InlineKeyboardButton(text="Перевести в Авто-доступ", callback_data=f"adm_src:{target_user_id}:auto")])
+    else:
+        kb.inline_keyboard.append([InlineKeyboardButton(text="Выдать Ручной доступ", callback_data=f"adm_grant:{target_user_id}")])
+
+    if user_accs:
+        kb.inline_keyboard.append([InlineKeyboardButton(text=f"Сбросить добавленные аккаунты ({len(user_accs)})", callback_data=f"adm_reset_accs_confirm:{target_user_id}")])
+
+    back_cat = "manual" if (status == "approved" and source == "manual") else ("auto" if (status == "approved" and source == "auto") else "other")
+    kb.inline_keyboard.append([
+        InlineKeyboardButton(text="К списку", callback_data=f"adm_list:{back_cat}:0"),
+        InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")
+    ])
+    return "\n".join(lines), kb
 
 
 @dp.callback_query(F.data.startswith("adm_user:"))
 async def process_adm_user_manage(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
     target_user_id = int(callback.data.split(":")[1])
-    status = get_user_access_status(target_user_id)
-    kb = InlineKeyboardMarkup(inline_keyboard=[])
-    if status == "approved":
-        kb.inline_keyboard.append([InlineKeyboardButton(text="Заблокировать", callback_data=f"adm_revoke:{target_user_id}")])
-    else:
-        kb.inline_keyboard.append([InlineKeyboardButton(text="Выдать доступ", callback_data=f"adm_grant:{target_user_id}")])
-    kb.inline_keyboard.append([InlineKeyboardButton(text="Назад", callback_data="menu:admin")])
-    await callback.message.edit_text(f"Пользователь: <code>{target_user_id}</code>\nСтатус: <b>{status}</b>", reply_markup=kb, parse_mode="HTML")
+    text, kb = _build_admin_user_card(target_user_id)
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_revoke:"))
@@ -1556,17 +2192,361 @@ async def process_adm_revoke(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID: return
     target_user_id = int(callback.data.split(":")[1])
     set_user_access_status(target_user_id, "denied")
-    await callback.answer("Заблокирован", show_alert=True)
-    await process_adm_user_manage(callback)
+    await callback.answer("Пользователь заблокирован", show_alert=True)
+    text, kb = _build_admin_user_card(target_user_id)
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("adm_grant:"))
 async def process_adm_grant(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID: return
     target_user_id = int(callback.data.split(":")[1])
-    set_user_access_status(target_user_id, "approved")
-    await callback.answer("Разрешен", show_alert=True)
-    await process_adm_user_manage(callback)
+    set_user_access_status(target_user_id, "approved", access_source="manual")
+    await callback.answer("Выдан ручной доступ", show_alert=True)
+    try:
+        await bot.send_message(target_user_id, "<b>Доступ разрешен администратором!</b>", reply_markup=main_inline_keyboard(target_user_id), parse_mode="HTML")
+    except Exception:
+        pass
+    text, kb = _build_admin_user_card(target_user_id)
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_src:"))
+async def process_adm_switch_source(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    _, uid_str, new_source = callback.data.split(":")
+    target_user_id = int(uid_str)
+    set_user_access_status(target_user_id, "approved", access_source=new_source)
+    await callback.answer(f"Категория изменена на {'Ручной' if new_source == 'manual' else 'Авто'}")
+    text, kb = _build_admin_user_card(target_user_id)
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_reset_accs_confirm:"))
+async def process_adm_reset_accs_confirm(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    target_user_id = int(callback.data.split(":")[1])
+    accs = get_accounts_by_owner(target_user_id)
+    rec = get_user_record_admin(target_user_id)
+    disp = format_tg_user_short(target_user_id, rec[3] if rec else "", rec[4] if rec else "")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"ДА, удалить все ({len(accs)} шт.)", callback_data=f"adm_reset_accs:{target_user_id}")],
+        [InlineKeyboardButton(text="Отмена", callback_data=f"adm_user:{target_user_id}")]
+    ])
+    await callback.message.edit_text(
+        f"<b>Подтверждение сброса аккаунтов</b>\n\n"
+        f"Пользователь: <b>{html.escape(disp)}</b> (<code>{target_user_id}</code>)\n"
+        f"Будет безвозвратно удалено добавленных аккаунтов: <b>{len(accs)}</b>.\n\nПродолжить?",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data.startswith("adm_reset_accs:"))
+async def process_adm_reset_accs(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    target_user_id = int(callback.data.split(":")[1])
+    deleted = delete_user_accounts_by_owner(target_user_id)
+    log_action_to_db(ADMIN_ID, "Админ", "Сброс аккаунтов пользователя", target=f"ID {target_user_id}", details=f"Удалено: {deleted}")
+    await callback.answer(f"Сброшено аккаунтов: {deleted}", show_alert=True)
+    text, kb = _build_admin_user_card(target_user_id)
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_pool:"))
+async def admin_pool_list_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    page = int(callback.data.split(":")[1])
+    pool = get_all_pool_accounts()
+    per_page = 10
+    total = len(pool)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    slice_pool = pool[page * per_page:(page + 1) * per_page]
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    lines = [f"<b>Общий пул аккаунтов ({total})</b> | Стр. {page + 1}/{total_pages}\n"]
+    if not slice_pool:
+        lines.append("В пуле пока нет аккаунтов.")
+    else:
+        for a in slice_pool:
+            acc_id, owner_id, phone, _, _, fn, ln, un, st_em, is_sh, last_used, _, own_fn, own_un = a
+            sh_tag = "ОБЩ" if is_sh == 1 else "ЛИЧ"
+            own_disp = format_tg_user_short(owner_id, own_fn, own_un)
+            acc_disp = format_account_display_name(phone, fn, ln, un, emoji=st_em)
+            lines.append(f"• [{sh_tag}] <code>{html.escape(acc_disp)}</code>\n  Владелец: {html.escape(own_disp)}")
+            btn_text = f"{st_em} {phone} ({'ОБЩ' if is_sh == 1 else 'ЛИЧ'})"
+            if fn:
+                btn_text = f"{st_em} {phone} | {fn}"
+            kb.inline_keyboard.append([InlineKeyboardButton(text=btn_text[:60], callback_data=f"adm_acc:{acc_id}")])
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="<< Назад", callback_data=f"adm_pool:{page - 1}"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton(text="Вперед >>", callback_data=f"adm_pool:{page + 1}"))
+    if nav_row:
+        kb.inline_keyboard.append(nav_row)
+
+    if total > 0:
+        kb.inline_keyboard.append([
+            InlineKeyboardButton(text="Проверить весь пул", callback_data="adm_pool_check"),
+            InlineKeyboardButton(text="Удалить [ERR]", callback_data="adm_pool_clean")
+        ])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")])
+    await callback.message.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
+
+
+def _build_admin_pool_acc_card(acc_id: int):
+    row = get_pool_account_by_id_admin(acc_id)
+    if not row:
+        return None, None
+    _, owner_id, phone, _, last_mailed, fn, ln, un, st_em, is_sh, last_used, created_at, own_fn, own_un = row
+    own_disp = format_tg_user_short(owner_id, own_fn, own_un)
+    sh_text = "Общий (доступен всем)" if is_sh == 1 else "Личный (только владельцу)"
+    text = (
+        f"<b>Аккаунт пула #{acc_id}</b>\n\n"
+        f"Статус: <b>{st_em}</b>\n"
+        f"Режим: <b>{sh_text}</b>\n"
+        f"Телефон: <code>{html.escape(phone)}</code>\n"
+        f"Имя: {html.escape(fn or '')} {html.escape(ln or '')}\n"
+        f"Юзернейм: @{html.escape(un) if un else 'Нет'}\n"
+        f"Владелец: <b>{html.escape(own_disp)}</b> [<code>{owner_id}</code>]\n"
+        f"Добавлен: <code>{format_datetime(created_at)}</code>\n"
+        f"Последний парсинг: <code>{format_datetime(last_used)}</code>\n"
+        f"Последняя рассылка: <code>{format_datetime(last_mailed)}</code>"
+    )
+    toggle_label = "Сделать Личным" if is_sh == 1 else "Сделать Общим"
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="Проверить статус", callback_data=f"adm_acc_check:{acc_id}"),
+            InlineKeyboardButton(text=toggle_label, callback_data=f"adm_acc_toggle:{acc_id}")
+        ],
+        [
+            InlineKeyboardButton(text="Профиль владельца", callback_data=f"adm_user:{owner_id}"),
+            InlineKeyboardButton(text="Удалить из пула", callback_data=f"adm_acc_del:{acc_id}")
+        ],
+        [InlineKeyboardButton(text="Назад в пул", callback_data="adm_pool:0")]
+    ])
+    return text, kb
+
+
+@dp.callback_query(F.data.startswith("adm_acc:"))
+async def admin_pool_acc_detail(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    acc_id = int(callback.data.split(":")[1])
+    text, kb = _build_admin_pool_acc_card(acc_id)
+    if not text:
+        await callback.message.edit_text("Аккаунт не найден или удален.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад в пул", callback_data="adm_pool:0")]]))
+        return
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_acc_toggle:"))
+async def admin_pool_acc_toggle(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    acc_id = int(callback.data.split(":")[1])
+    new_val = toggle_account_shared_db(acc_id)
+    await callback.answer("Теперь аккаунт ОБЩИЙ" if new_val == 1 else "Теперь аккаунт ЛИЧНЫЙ")
+    text, kb = _build_admin_pool_acc_card(acc_id)
+    if text:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_acc_check:"))
+async def admin_pool_acc_check(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    acc_id = int(callback.data.split(":")[1])
+    row = get_pool_account_by_id_admin(acc_id)
+    if not row:
+        await callback.answer("Аккаунт не найден", show_alert=True)
+        return
+    await callback.answer("Проверяю...")
+    await callback.message.edit_text(f"Проверка аккаунта <code>{html.escape(row[2])}</code>...", parse_mode="HTML")
+    emoji, desc = await check_account_full_status(row[3], acc_id=acc_id)
+    text, kb = _build_admin_pool_acc_card(acc_id)
+    if text:
+        await callback.message.edit_text(f"<i>Результат проверки: {emoji} {html.escape(desc)}</i>\n\n" + text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("adm_acc_del:"))
+async def admin_pool_acc_delete(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    acc_id = int(callback.data.split(":")[1])
+    delete_account_from_db(acc_id, ADMIN_ID)
+    await callback.answer("Аккаунт удален из пула", show_alert=True)
+    callback.data = "adm_pool:0"
+    await admin_pool_list_callback(callback)
+
+
+@dp.callback_query(F.data == "adm_pool_check")
+async def admin_pool_check_all(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    pool = get_all_pool_accounts()
+    if not pool:
+        await callback.message.edit_text("Пул пуст.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="menu:admin")]]))
+        return
+    await callback.message.edit_text(f"Проверка всего пула ({len(pool)} акк.)...")
+    sem = asyncio.Semaphore(5)
+
+    async def check_one(a):
+        acc_id, owner_id, phone, sess, _, fn, ln, un, _, is_sh, _, _, own_fn, own_un = a
+        async with sem:
+            emoji, desc = await check_account_full_status(sess, acc_id=acc_id)
+            return acc_id, phone, emoji, desc, own_fn, own_un, owner_id
+
+    results = await asyncio.gather(*[check_one(a) for a in pool])
+    lines = [f"<b>Проверка пула завершена ({len(results)}):</b>\n"]
+    for acc_id, phone, emoji, desc, own_fn, own_un, owner_id in results[:30]:
+        own_disp = format_tg_user_short(owner_id, own_fn, own_un)
+        lines.append(f"{emoji} <code>{html.escape(phone)}</code> — {html.escape(desc)} ({html.escape(own_disp)})")
+    if len(results) > 30:
+        lines.append(f"<i>...и еще {len(results) - 30}</i>")
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Удалить невалид [ERR]", callback_data="adm_pool_clean")],
+        [InlineKeyboardButton(text="К пулу аккаунтов", callback_data="adm_pool:0")]
+    ])
+    await callback.message.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "adm_pool_clean")
+async def admin_pool_clean_dead(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    pool = get_all_pool_accounts()
+    deleted = 0
+    for a in pool:
+        if a[8] == "[ERR]":
+            delete_account_from_db(a[0], ADMIN_ID)
+            deleted += 1
+    await callback.answer(f"Удалено невалидных аккаунтов: {deleted}", show_alert=True)
+    callback.data = "adm_pool:0"
+    await admin_pool_list_callback(callback)
+
+
+@dp.callback_query(F.data.startswith("adm_logs:"))
+async def admin_logs_view(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    page = int(callback.data.split(":")[1])
+    per_page = 10
+    total = count_action_logs()
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    rows = get_recent_action_logs(limit=per_page, offset=page * per_page)
+
+    lines = [f"<b>Лог действий ({total})</b> | Стр. {page + 1}/{total_pages}\n"]
+    if not rows:
+        lines.append("Логов пока нет.")
+    else:
+        for r in rows:
+            _, uid, u_disp, act, acc_lbl, tgt, det, created_at = r
+            dt_s = format_datetime(created_at)
+            block = f"• <b>{html.escape(act)}</b> [{dt_s}]\n  Кто: {html.escape(u_disp or str(uid))}"
+            if acc_lbl:
+                block += f"\n  Акк: <code>{html.escape(acc_lbl)}</code>"
+            if tgt:
+                block += f"\n  Цель: <code>{html.escape(tgt)}</code>"
+            if det:
+                block += f"\n  Инфо: {html.escape(det)}"
+            lines.append(block)
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[])
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="<< Назад", callback_data=f"adm_logs:{page - 1}"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton(text="Вперед >>", callback_data=f"adm_logs:{page + 1}"))
+    if nav_row:
+        kb.inline_keyboard.append(nav_row)
+    if total > 0:
+        kb.inline_keyboard.append([
+            InlineKeyboardButton(text="Выгрузить .txt", callback_data="adm_logs_export"),
+            InlineKeyboardButton(text="Очистить логи", callback_data="adm_logs_clear")
+        ])
+    kb.inline_keyboard.append([InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")])
+    await callback.message.edit_text("\n".join(lines), reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+
+
+@dp.callback_query(F.data == "adm_logs_export")
+async def admin_logs_export_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    rows = get_recent_action_logs(limit=1000, offset=0)
+    if not rows:
+        await callback.answer("Логов нет", show_alert=True)
+        return
+    out = []
+    for r in rows:
+        _, uid, u_disp, act, acc_lbl, tgt, det, created_at = r
+        out.append(f"[{created_at}] {act} | User: {u_disp} ({uid}) | Acc: {acc_lbl or '-'} | Target: {tgt or '-'} | {det or ''}")
+    doc = BufferedInputFile("\n".join(out).encode("utf-8"), filename="action_logs.txt")
+    await callback.message.answer_document(doc, caption=f"Выгрузка логов ({len(out)} записей)")
+
+
+@dp.callback_query(F.data == "adm_logs_clear")
+async def admin_logs_clear_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM action_logs")
+        conn.commit()
+    await callback.answer("Логи очищены", show_alert=True)
+    callback.data = "adm_logs:0"
+    await admin_logs_view(callback)
+
+
+@dp.callback_query(F.data == "adm_sys")
+async def admin_system_status_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    await callback.answer()
+    proxies = _all_proxy_strings()
+    db_size_kb = round(os.path.getsize(DB_PATH) / 1024, 1) if os.path.exists(DB_PATH) else 0
+    temp_count = 0
+    temp_size_mb = 0.0
+    if os.path.exists(TEMP_PHOTOS_DIR):
+        for fn in os.listdir(TEMP_PHOTOS_DIR):
+            fp = os.path.join(TEMP_PHOTOS_DIR, fn)
+            if os.path.isfile(fp):
+                temp_count += 1
+                temp_size_mb += os.path.getsize(fp) / (1024 * 1024)
+    ff_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
+    text = (
+        "<b>Состояние системы:</b>\n\n"
+        f"• Бот: @{html.escape(BOT_USERNAME or 'unknown')}\n"
+        f"• Прокси в списке: <b>{len(proxies)}</b>\n"
+        f"• SYSTEM_SESSION: <b>{'Задана' if SYSTEM_SESSION_ENV else 'Нет'}</b>\n"
+        f"• VK_TOKEN: <b>{'Задан' if VK_TOKEN else 'Нет'}</b>\n"
+        f"• cookies.txt: <b>{'OK' if os.path.exists('cookies.txt') else 'Нет'}</b>\n"
+        f"• POT provider: <b>{'OK' if POT_PROVIDER_URL else 'Нет'}</b>\n"
+        f"• ffmpeg: <b>{'OK' if ff_ok else 'Нет'}</b>\n"
+        f"• База данных: <b>{db_size_kb} КБ</b>\n"
+        f"• Временная папка: <b>{temp_count} файлов ({temp_size_mb:.2f} МБ)</b>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Очистить temp_photos", callback_data="adm_sys_clean_temp")],
+        [InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")]
+    ])
+    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "adm_sys_clean_temp")
+async def admin_system_clean_temp_callback(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID: return
+    removed = 0
+    if os.path.exists(TEMP_PHOTOS_DIR):
+        for fn in os.listdir(TEMP_PHOTOS_DIR):
+            fp = os.path.join(TEMP_PHOTOS_DIR, fn)
+            if os.path.isfile(fp):
+                try:
+                    os.remove(fp)
+                    removed += 1
+                except Exception:
+                    pass
+    await callback.answer(f"Удалено файлов: {removed}", show_alert=True)
+    await admin_system_status_callback(callback)
 
 
 # =========================================================
@@ -1631,19 +2611,27 @@ async def process_vk_target(message: types.Message, state: FSMContext):
             return
         await status_msg.edit_text(f"Найдено: <b>{len(ids)}</b>. Парсинг...", parse_mode="HTML")
         ok, result, stats = await fetch_vk_users_from_id_list(VK_TOKEN, ids, file_title=f"База ({file_name})")
+        target_label = f"Список ({len(ids)} шт., {file_name})"
     else:
         await status_msg.edit_text("Запрос информации через VK API...")
         ok, result, stats = await fetch_vk_friends(VK_TOKEN, raw_text)
+        target_label = raw_text
     if not ok:
         await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
         return
+    await notify_admin(
+        message.from_user,
+        "Парсинг VK",
+        target=target_label,
+        details=f"Обработано: {stats.get('total', 0)} (онлайн: {stats.get('recent_open', 0)}, открытое ЛС: {stats.get('open_pms', 0)})"
+    )
     doc = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
     await message.answer_document(doc)
     try: await status_msg.delete()
     except Exception: pass
 
 
-@dp.message(F.document)
+@dp.message(StateFilter(None), F.document)
 async def process_unsolicited_document(message: types.Message, state: FSMContext):
     current_state = await state.get_state()
     if current_state is not None:
@@ -1682,6 +2670,12 @@ async def process_unsolicited_document(message: types.Message, state: FSMContext
     if not ok:
         await status_msg.edit_text(f"<b>Ошибка:</b> {html.escape(result)}", parse_mode="HTML")
         return
+    await notify_admin(
+        message.from_user,
+        "Парсинг VK (файл)",
+        target=f"{file_name} ({len(ids)} ID)",
+        details=f"Обработано: {stats.get('total', 0)}"
+    )
     doc_out = BufferedInputFile(result.encode("utf-8"), filename=f"vk_results_{stats['target_id']}.txt")
     await message.answer_document(doc_out)
     try: await status_msg.delete()
@@ -1770,7 +2764,10 @@ async def stop_specific_mailing_callback(callback: types.CallbackQuery):
     if m_id in active_mailing_tasks:
         active_mailing_tasks[m_id] = False
         await callback.answer("Запрос на остановку отправлен", show_alert=True)
-    finish_mailing_record(m_id, 0, 0, 'stopped')
+    m_data = get_mailing_by_id(m_id, callback.from_user.id)
+    cur_success = m_data[4] if m_data else 0
+    cur_failed = m_data[5] if m_data else 0
+    finish_mailing_record(m_id, cur_success, cur_failed, 'stopped')
     await show_mailing_detail_callback(callback)
 
 
@@ -1908,6 +2905,51 @@ async def process_phone(message: types.Message, state: FSMContext):
         await client.disconnect()
 
 
+async def _finalize_added_account(message: types.Message, status_msg: types.Message, phone: str, final_session: str, me, state: FSMContext):
+    fn = getattr(me, 'first_name', '') or ""
+    ln = getattr(me, 'last_name', '') or ""
+    un = getattr(me, 'username', '') or ""
+    new_acc_id = add_account_to_db(message.from_user.id, phone, final_session, first_name=fn, last_name=ln, username=un, is_shared=1)
+
+    set_user_access_status(
+        message.from_user.id,
+        "approved",
+        access_source="auto",
+        full_name=message.from_user.full_name,
+        username=message.from_user.username,
+        preserve_manual=True
+    )
+    if me and getattr(me, 'id', None):
+        me_full = f"{fn} {ln}".strip()
+        set_user_access_status(
+            me.id,
+            "approved",
+            access_source="auto",
+            full_name=me_full,
+            username=un,
+            preserve_manual=True
+        )
+
+    acc_label = format_account_display_name(phone, fn, ln, un)
+    await notify_admin(
+        message.from_user,
+        "Добавлен новый аккаунт в общий пул",
+        account_label=acc_label,
+        details="Аккаунт автоматически отмечен как [ОБЩИЙ]",
+        acc_id=new_acc_id
+    )
+
+    await state.clear()
+    try: await status_msg.delete()
+    except Exception: pass
+    await message.answer(
+        f"<b>Аккаунт {html.escape(phone)} успешно добавлен в общий пул!</b>\n"
+        f"Автоматический диалог с ботом инициализирован.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        parse_mode="HTML"
+    )
+
+
 @dp.message(AddAccountSG.waiting_for_code, F.text)
 async def process_code(message: types.Message, state: FSMContext):
     code = message.text.strip()
@@ -1931,19 +2973,7 @@ async def process_code(message: types.Message, state: FSMContext):
                 await client.send_message(bot_peer, '/start')
             except Exception as e:
                 print(f"Ошибка отправки /start боту: {e}")
-        add_account_to_db(message.from_user.id, phone, final_session, first_name=getattr(me, 'first_name', '') or "", last_name=getattr(me, 'last_name', '') or "", username=getattr(me, 'username', '') or "")
-        set_user_access_status(message.from_user.id, "approved")
-        if me and getattr(me, 'id', None):
-            set_user_access_status(me.id, "approved")
-        await state.clear()
-        try: await status_msg.delete()
-        except Exception: pass
-        await message.answer(
-            f"<b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
-            f"Автоматический диалог с ботом инициализирован.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-            parse_mode="HTML"
-        )
+        await _finalize_added_account(message, status_msg, phone, final_session, me, state)
     except SessionPasswordNeededError:
         await state.set_state(AddAccountSG.waiting_for_2fa)
         await status_msg.edit_text("<b>Введите пароль 2FA:</b>", parse_mode="HTML")
@@ -1977,19 +3007,7 @@ async def process_2fa(message: types.Message, state: FSMContext):
                 await client.send_message(bot_peer, '/start')
             except Exception as e:
                 print(f"Ошибка отправки /start боту: {e}")
-        add_account_to_db(message.from_user.id, phone, final_session, first_name=getattr(me, 'first_name', '') or "", last_name=getattr(me, 'last_name', '') or "", username=getattr(me, 'username', '') or "")
-        set_user_access_status(message.from_user.id, "approved")
-        if me and getattr(me, 'id', None):
-            set_user_access_status(me.id, "approved")
-        await state.clear()
-        try: await status_msg.delete()
-        except Exception: pass
-        await message.answer(
-            f"<b>Аккаунт {html.escape(phone)} успешно добавлен!</b>\n"
-            f"Автоматический диалог с ботом инициализирован.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-            parse_mode="HTML"
-        )
+        await _finalize_added_account(message, status_msg, phone, final_session, me, state)
     except Exception as e:
         await status_msg.edit_text(f"Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         await state.clear()
@@ -2263,7 +3281,8 @@ async def process_mass_action_choice(callback: types.CallbackQuery, state: FSMCo
         await state.set_state(MassEditSG.waiting_for_names_bio)
         await callback.message.edit_text(
             "<b>Введите Имя, Фамилию и Bio через | </b>\n\nПример: <code>{Алексей|Дмитрий} | {Иванов|Петров} | Менеджер связи</code>",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML"
         )
     elif action == "avatars":
         await state.update_data(photo_paths=[])
@@ -2398,7 +3417,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
         try:
             await client.connect()
             if await client.is_user_authorized():
-                await client.edit_2fa_password(new_password=pwd, hint=hint)
+                await client.edit_2fa(new_password=pwd, hint=hint)
         except Exception: pass
         finally: await client.disconnect()
         await asyncio.sleep(1.5)
@@ -2414,13 +3433,11 @@ async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
     if not await check_access(callback): return
-    accounts = get_user_accounts(callback.from_user.id)
+    pool_accounts = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
     has_system_acc = bool(SYSTEM_SESSION_ENV)
-    if not accounts and not has_system_acc:
-        admin_accs = get_user_accounts(ADMIN_ID)
-        if not admin_accs:
-            await callback.message.answer("<b>Для инвайтинга нужен хотя бы 1 аккаунт.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
-            return
+    if not pool_accounts and not has_system_acc:
+        await callback.message.answer("<b>Для инвайтинга нужен хотя бы 1 аккаунт в пуле.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
+        return
     await state.set_state(InvitingSG.waiting_for_target_chat)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
@@ -2497,19 +3514,19 @@ async def process_start_inviting(callback: types.CallbackQuery, state: FSMContex
     data = await state.get_data()
     target_chat = data.get("target_chat")
     cleaned_users = data.get("cleaned_users", [])
-    asyncio.create_task(run_background_inviting(callback.from_user.id, target_chat, cleaned_users))
+    asyncio.create_task(run_background_inviting(callback.from_user, target_chat, cleaned_users))
     await state.clear()
     await callback.message.edit_text("<b>Инвайтинг запущен в фоновом режиме!</b>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
         parse_mode="HTML")
 
 
-async def run_background_inviting(user_id: int, target_chat_raw: str, users_list: List[str]):
-    accounts = get_user_accounts(user_id)
+async def run_background_inviting(actor: Union[types.User, int], target_chat_raw: str, users_list: List[str]):
+    user_id = actor if isinstance(actor, int) else actor.id
+    pool_rows = get_shared_pool_accounts(preferred_owner_id=user_id)
+    accounts = [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in pool_rows]
     if not accounts and SYSTEM_SESSION_ENV:
         accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")]
-    if not accounts and user_id != ADMIN_ID:
-        accounts = get_user_accounts(ADMIN_ID)
     if not accounts:
         return
     status_msg = await bot.send_message(user_id, "<b>Подготовка...</b>", parse_mode="HTML")
@@ -2518,20 +3535,40 @@ async def run_background_inviting(user_id: int, target_chat_raw: str, users_list
 
     async def get_working_client(acc_tuple):
         acc_id, phone, session_str, _, _, _, _, _ = acc_tuple
-        c = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=2)
-        try:
-            await c.connect()
-            if await c.is_user_authorized():
-                return c, phone, acc_id
-            await c.disconnect()
-        except Exception: pass
+        c = await _connect_telethon_with_fallback(session_str)
+        if c:
+            try:
+                if await c.is_user_authorized():
+                    update_account_last_used(acc_id)
+                    return c, phone, acc_id
+                await c.disconnect()
+            except Exception:
+                try: await c.disconnect()
+                except Exception: pass
         return None, phone, acc_id
 
-    current_acc = accounts[account_idx]
-    client, phone, acc_id = await get_working_client(current_acc)
+    client = None
+    phone = ""
+    acc_id = 0
+    for idx_try, acc_try in enumerate(accounts):
+        client, phone, acc_id = await get_working_client(acc_try)
+        if client:
+            account_idx = idx_try
+            break
+
     if not client:
         await status_msg.edit_text("<b>Ошибка подключения аккаунтов.</b>", parse_mode="HTML")
         return
+
+    await notify_admin(
+        actor,
+        "Запуск инвайтинга",
+        target=target_chat_raw,
+        account_label=phone,
+        details=f"База: {len(users_list)} чел.",
+        acc_id=acc_id
+    )
+
     target_entity = None
     try:
         clean_target = target_chat_raw.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").split("/")[0].split("?")[0]
@@ -2657,7 +3694,8 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer("Отправьте номера телефонов в столбик или .txt файл.", reply_markup=kb, parse_mode="HTML")
 
 
-async def execute_phone_search_process(user_id: int, raw_content: str, status_msg: types.Message):
+async def execute_phone_search_process(actor: Union[types.User, int], raw_content: str, status_msg: types.Message):
+    user_id = actor if isinstance(actor, int) else actor.id
     lines = raw_content.splitlines()
     unique_clean_phones = []
     for line in lines:
@@ -2669,31 +3707,42 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
     if not unique_clean_phones:
         await status_msg.edit_text("<b>Номера не обнаружены.</b>", parse_mode="HTML")
         return
-    sessions_to_use = []
+
+    pool_entries = []
+    seen_sessions = set()
     if SYSTEM_SESSION_ENV:
-        sessions_to_use.append(SYSTEM_SESSION_ENV)
-    user_accs = get_user_accounts(user_id)
-    for acc in user_accs:
-        sessions_to_use.append(acc[2])
-    if not sessions_to_use and user_id != ADMIN_ID:
-        admin_accs = get_user_accounts(ADMIN_ID)
-        for acc in admin_accs:
-            sessions_to_use.append(acc[2])
-    sessions_to_use = list(dict.fromkeys(sessions_to_use))
-    if not sessions_to_use:
+        pool_entries.append((0, "Системный аккаунт", SYSTEM_SESSION_ENV))
+        seen_sessions.add(SYSTEM_SESSION_ENV)
+    for row in get_shared_pool_accounts(preferred_owner_id=user_id):
+        if row[2] not in seen_sessions:
+            seen_sessions.add(row[2])
+            pool_entries.append((row[0], format_account_display_name(row[1], row[4], row[5], row[6]), row[2]))
+
+    if not pool_entries:
         await status_msg.edit_text("<b>Нет доступных аккаунтов.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
         return
+
     found_usernames = {}
+    used_accounts_labels = []
+    last_acc_id = None
     unresolved_phones = unique_clean_phones.copy()
-    for session_str in sessions_to_use:
+    for acc_id, acc_label, session_str in pool_entries:
         if not unresolved_phones: break
-        client = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=get_random_proxy(), timeout=10, connection_retries=1)
+        client = await _connect_telethon_with_fallback(session_str)
+        if not client:
+            continue
         try:
-            await client.connect()
             if not await client.is_user_authorized():
+                if acc_id > 0:
+                    update_account_status_in_db(acc_id, "[ERR]")
                 await client.disconnect()
                 continue
-        except Exception: continue
+        except Exception:
+            continue
+        if acc_id > 0:
+            update_account_last_used(acc_id)
+        used_accounts_labels.append(acc_label)
+        last_acc_id = acc_id
         try: await client(ResetSavedRequest())
         except Exception: pass
         try:
@@ -2768,6 +3817,16 @@ async def execute_phone_search_process(user_id: int, raw_content: str, status_ms
         unresolved_phones = still_unresolved
         try: await client.disconnect()
         except Exception: pass
+
+    await notify_admin(
+        actor,
+        "Поиск по номерам",
+        target=f"Номеров: {len(unique_clean_phones)}",
+        account_label=", ".join(used_accounts_labels[:3]) if used_accounts_labels else "Нет",
+        details=f"Найдено профилей: {len(found_usernames)} из {len(unique_clean_phones)}",
+        acc_id=last_acc_id
+    )
+
     result_lines = []
     for line in lines:
         line_str = line.rstrip()
@@ -2811,11 +3870,11 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
         raw_text = message.text
     status_msg = await message.answer("Поиск...")
     await state.clear()
-    await execute_phone_search_process(message.from_user.id, raw_text, status_msg)
+    await execute_phone_search_process(message.from_user, raw_text, status_msg)
 
 
 # =========================================================
-# СБОР КОММЕНТАРИЕВ
+# СБОР КОММЕНТАРИЕВ (С ОБЩИМ ПУЛОМ И УВЕДОМЛЕНИЕМ АДМИНУ)
 # =========================================================
 
 @dp.callback_query(F.data == "menu:comments")
@@ -2836,15 +3895,24 @@ async def process_comments_link_input(message: types.Message, state: FSMContext)
 
 async def process_channel(message: types.Message):
     text = message.text.strip()
-    if not (text.startswith("https://t.me/") or text.startswith("http://t.me/") or text.startswith("@") or text.startswith("+") or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)):
+    if not (
+        text.startswith("https://t.me/")
+        or text.startswith("http://t.me/")
+        or text.startswith("t.me/")
+        or text.startswith("@")
+        or text.startswith("+")
+        or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)
+    ):
         await message.answer("Некорректная ссылка. Попробуйте снова.")
         return
     if not await check_access(message): return
     status_msg = await message.answer("Анализ ссылки...")
-    parser_client, should_disconnect = await get_parser_client(message.from_user.id)
+    parser_client, should_disconnect, acc_info = await get_parser_client_with_info(message.from_user.id)
     if not parser_client:
-        await status_msg.edit_text("<b>Ошибка подключения.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
+        await status_msg.edit_text("<b>Ошибка подключения: нет доступных аккаунтов в общем пуле.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
         return
+    acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
+    acc_id = acc_info.get('id') if acc_info else None
     try:
         channel = None
         if "+" in text or "joinchat/" in text:
@@ -2906,6 +3974,15 @@ async def process_channel(message: types.Message):
                         await asyncio.sleep(0.5)
             except Exception as e:
                 print(f"Ошибка получения подарков: {e}")
+            total = len(usernames) + len(user_ids)
+            await notify_admin(
+                message.from_user,
+                "Сбор дарителей подарков",
+                target=text,
+                account_label=acc_label,
+                details=f"Найдено: {total} (@username: {len(usernames)}, ID: {len(user_ids)})",
+                acc_id=acc_id
+            )
             if not usernames and not user_ids:
                 await status_msg.edit_text("У этого профиля нет открытых подарков.")
                 if should_disconnect: await parser_client.disconnect()
@@ -2913,7 +3990,6 @@ async def process_channel(message: types.Message):
             content = "\n".join(sorted(usernames))
             if usernames and user_ids: content += "\n\n"
             content += "\n".join(sorted(user_ids))
-            total = len(usernames) + len(user_ids)
             doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
             preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
             await message.answer_document(doc, caption=f"<b>Дарители подарков ({total}):</b>\n\n<pre>{html.escape(preview_text)}</pre>", parse_mode="HTML")
@@ -2951,6 +4027,17 @@ async def process_channel(message: types.Message):
                             else: user_ids.add(str(sender.id))
                 except Exception: pass
         except Exception: pass
+        total = len(usernames) + len(user_ids)
+        ch_title = getattr(channel, 'title', '') or ''
+        target_desc = f"{text} ({ch_title})" if ch_title else text
+        await notify_admin(
+            message.from_user,
+            "Сбор комментариев / участников",
+            target=target_desc,
+            account_label=acc_label,
+            details=f"Собрано уникальных: {total} (@username: {len(usernames)}, ID: {len(user_ids)})",
+            acc_id=acc_id
+        )
         if not usernames and not user_ids:
             await status_msg.edit_text("Участники не найдены.")
             if should_disconnect: await parser_client.disconnect()
@@ -2959,10 +4046,17 @@ async def process_channel(message: types.Message):
         if usernames and user_ids: content += "\n\n"
         content += "\n".join(sorted(user_ids))
         doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
-        total = len(usernames) + len(user_ids)
         await message.answer_document(doc, caption=f"<b>Готово! Уникальных участников: {total}</b>", parse_mode="HTML")
         await status_msg.delete()
     except Exception as e:
+        await notify_admin(
+            message.from_user,
+            "Ошибка сбора комментариев",
+            target=text,
+            account_label=acc_label,
+            details=str(e),
+            acc_id=acc_id
+        )
         await status_msg.edit_text(f"Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
         if should_disconnect and parser_client:
@@ -2978,12 +4072,10 @@ async def start_masslooking_flow(callback: types.CallbackQuery, state: FSMContex
     await state.clear()
     await callback.answer()
     if not await check_access(callback): return
-    accounts = get_user_accounts(callback.from_user.id)
-    if not accounts and not SYSTEM_SESSION_ENV:
-        admin_accs = get_user_accounts(ADMIN_ID)
-        if not admin_accs:
-            await callback.message.answer("Нет аккаунтов.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
-            return
+    pool_accounts = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
+    if not pool_accounts and not SYSTEM_SESSION_ENV:
+        await callback.message.answer("Нет доступных аккаунтов в пуле.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
+        return
     await state.set_state(MasslookingSG.waiting_for_targets)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer("<b>Масслукинг историй</b>\n\nОтправьте список @username или ссылок столбиком:", reply_markup=kb, parse_mode="HTML")
@@ -2999,10 +4091,12 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
         return
     await state.clear()
     status_msg = await message.answer(f"Запуск масслукинга для {len(targets)} пользователей...")
-    client, should_disconnect = await get_parser_client(message.from_user.id)
+    client, should_disconnect, acc_info = await get_parser_client_with_info(message.from_user.id)
     if not client:
-        await status_msg.edit_text("Ошибка: нет доступного аккаунта.")
+        await status_msg.edit_text("Ошибка: нет доступного аккаунта в общем пуле.")
         return
+    acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
+    acc_id = acc_info.get('id') if acc_info else None
     viewed_count = 0
     users_with_stories = 0
     try:
@@ -3029,6 +4123,14 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
                         parse_mode="HTML"
                     )
                 except Exception: pass
+        await notify_admin(
+            message.from_user,
+            "Масслукинг сторис",
+            target=f"Юзеров: {len(targets)}",
+            account_label=acc_label,
+            details=f"С историями: {users_with_stories}, просмотрено: {viewed_count}",
+            acc_id=acc_id
+        )
         await status_msg.edit_text(
             f"<b>Масслукинг завершен!</b>\n\nПроверено: <b>{len(targets)}</b>\nС историями: <b>{users_with_stories}</b>\nПросмотрено: <b>{viewed_count}</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
@@ -3427,7 +4529,7 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         return False
 
 
-@dp.message(F.text & ~F.state, lambda msg: any(x in msg.text.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"]))
+@dp.message(StateFilter(None), F.text, lambda msg: any(x in msg.text.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"]))
 async def handle_vk_video_link(message: types.Message):
     video_url = extract_supported_video_url(message.text)
     if not video_url: return
@@ -3772,7 +4874,7 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                 except Exception: pass
 
 
-@dp.message(F.text & ~F.state)
+@dp.message(StateFilter(None), F.text)
 async def handle_video_download_links(message: types.Message):
     video_url = extract_supported_video_url(message.text)
     if not video_url: return
@@ -3797,6 +4899,7 @@ async def handle_video_download_links(message: types.Message):
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
     temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
     downloaded_file = None
+    final_file = None
     media_type = "video"
     is_tg_story = "t.me/" in url_lower and "/s/" in url_lower
     is_tiktok = any(x in url_lower for x in ["tiktok.com", "douyin.com"])
@@ -3836,7 +4939,7 @@ async def handle_video_download_links(message: types.Message):
         print(f"[Handler Error]: {type(e).__name__}: {e}")
     finally:
         action_task.cancel()
-        for path in [downloaded_file, temp_file]:
+        for path in [downloaded_file, final_file, temp_file]:
             if path and os.path.exists(path):
                 try: os.remove(path)
                 except Exception: pass
