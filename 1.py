@@ -1661,7 +1661,8 @@ async def _resolve_vk_session_and_token(force_cookie_mode: bool = False) -> tupl
         return sess, None, "m.vk.ru", "VK_COOKIES (HTML)", w_err
 
     return None, None, "api.vk.com", "", "Не задан ни VK_TOKEN, ни VK_COOKIES."
-
+    
+VK_TOKEN_DEAD_CODES = {4, 5, 10, 15, 17, 18, 27, 28, 29, 1114, 1116, 1117, 3610}
 
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
     candidates = extract_vk_candidates(target_raw)
@@ -1669,13 +1670,18 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
         return False, "Введен пустой запрос VK.", None
 
     mode = get_vk_auth_mode()
+    has_static_token = bool(VK_TOKEN and VK_TOKEN.strip().strip('"').strip("'"))
     raw_cookies = get_vk_cookies_raw()
     has_cookies = len(parse_netscape_cookies(raw_cookies)) > 0
 
-    for try_cookies_fallback in ([False, True] if (mode == "auto" and VK_TOKEN and has_cookies) else [False]):
+    try_list = [False, True] if (mode == "auto" and has_static_token and has_cookies) else [False]
+
+    for try_cookies_fallback in try_list:
+        can_fallback = (not try_cookies_fallback) and (mode == "auto") and has_cookies
         session, token, api_domain, auth_label, init_err = await _resolve_vk_session_and_token(force_cookie_mode=try_cookies_fallback)
+        print(f"[VK friends] mode={mode}, try_cookies={try_cookies_fallback}, auth={auth_label}, has_token={bool(token)}, init_err={init_err}")
         if not session:
-            if not try_cookies_fallback and mode == "auto" and has_cookies:
+            if can_fallback:
                 continue
             return False, init_err or "Не удалось инициализировать VK-сессию.", None
 
@@ -1700,7 +1706,8 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                                     err = data['error']
                                     code = err.get('error_code')
                                     msg = err.get('error_msg')
-                                    if code in (5, 28, 1114):
+                                    print(f"[VK {method_name}] error code={code} msg={msg}")
+                                    if code in VK_TOKEN_DEAD_CODES:
                                         token_dead = True
                                     if code == 9:
                                         await asyncio.sleep((attempt + 1) * 2)
@@ -1709,6 +1716,7 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                                 return data.get('response'), None
                         except Exception as e:
                             if attempt == max_retries - 1:
+                                token_dead = True
                                 return None, f"Ошибка сети: {e}"
                             await asyncio.sleep(1.5)
                     return None, "Превышено число попыток обращения к VK."
@@ -1723,12 +1731,17 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                         target_user = response_data[0]
                         break
 
-                if token_dead and not try_cookies_fallback and mode == "auto" and has_cookies:
+                if token_dead and can_fallback:
+                    print("[VK friends] Токен невалиден на users.get -> переключаюсь на VK_COOKIES")
                     continue
 
                 if not target_user and not token_dead:
                     for cand in candidates:
-                        response_data, _ = await call_vk_method('utils.resolveScreenName', {'screen_name': cand})
+                        response_data, err_msg = await call_vk_method('utils.resolveScreenName', {'screen_name': cand})
+                        if token_dead:
+                            break
+                        if err_msg:
+                            last_api_error = err_msg
                         if response_data and isinstance(response_data, dict):
                             obj = response_data
                             if obj.get('type') == 'user':
@@ -1740,7 +1753,14 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                             elif obj.get('type') in ['group', 'page', 'event']:
                                 return False, f"Ссылка ведет на сообщество VK (ID {obj.get('object_id')}), а не на профиль.", None
 
+                if token_dead and can_fallback:
+                    print("[VK friends] Токен невалиден на resolveScreenName -> переключаюсь на VK_COOKIES")
+                    continue
+
                 if not target_user:
+                    if can_fallback and last_api_error:
+                        print(f"[VK friends] Ошибка ({last_api_error}) -> пробую VK_COOKIES")
+                        continue
                     return False, f"Пользователь VK не найден. {last_api_error or ''}".strip(), None
                 if 'deactivated' in target_user:
                     return False, f"Пользователь VK (ID {target_user.get('id')}) заблокирован или удален.", None
@@ -1752,11 +1772,17 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
 
                 friends_response, err_msg = await call_vk_method('friends.get', {'user_id': target_id})
                 if err_msg:
+                    if can_fallback:
+                        print(f"[VK friends] Ошибка friends.get ({err_msg}) -> переключаюсь на VK_COOKIES")
+                        continue
                     if "15" in err_msg or "30" in err_msg:
                         return False, f"Список друзей пользователя ID {target_id} закрыт приватностью VK.", None
                     return False, err_msg, None
+
                 friend_ids = friends_response.get('items', []) if isinstance(friends_response, dict) else []
                 if not friend_ids:
+                    if can_fallback:
+                        continue
                     return False, f"У пользователя ID {target_id} нет друзей или список скрыт.", None
 
                 chunk_size = 25
@@ -1773,6 +1799,10 @@ async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, O
                 for res_item in chunk_results:
                     if isinstance(res_item, list):
                         friends_data.extend(res_item)
+
+                if not friends_data and can_fallback:
+                    print("[VK friends] execute вернул пусто -> переключаюсь на VK_COOKIES")
+                    continue
             else:
                 target_user = None
                 for cand in candidates:
@@ -1821,13 +1851,17 @@ async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], fil
         return False, "Список пользователей пуст.", None
 
     mode = get_vk_auth_mode()
+    has_static_token = bool(VK_TOKEN and VK_TOKEN.strip().strip('"').strip("'"))
     raw_cookies = get_vk_cookies_raw()
     has_cookies = len(parse_netscape_cookies(raw_cookies)) > 0
 
-    for try_cookies_fallback in ([False, True] if (mode == "auto" and VK_TOKEN and has_cookies) else [False]):
+    try_list = [False, True] if (mode == "auto" and has_static_token and has_cookies) else [False]
+
+    for try_cookies_fallback in try_list:
+        can_fallback = (not try_cookies_fallback) and (mode == "auto") and has_cookies
         session, token, api_domain, auth_label, init_err = await _resolve_vk_session_and_token(force_cookie_mode=try_cookies_fallback)
         if not session:
-            if not try_cookies_fallback and mode == "auto" and has_cookies:
+            if can_fallback:
                 continue
             return False, init_err or "Не удалось инициализировать VK-сессию.", None
 
@@ -1859,7 +1893,8 @@ async def fetch_vk_users_from_id_list(vk_token: str, raw_id_list: List[str], fil
                 users_data = [r for r in res_list if isinstance(r, dict)]
 
             if not users_data:
-                if not try_cookies_fallback and mode == "auto" and has_cookies:
+                if can_fallback:
+                    print("[VK batch] Токен не дал результатов -> переключаюсь на VK_COOKIES")
                     continue
                 return False, "Не удалось получить данные пользователей по списку.", None
 
@@ -1882,13 +1917,17 @@ async def _vk_parse_with_progress(status_msg, token_unused: str, ids: List[str],
         return False, "Список пользователей пуст.", None
 
     mode = get_vk_auth_mode()
+    has_static_token = bool(VK_TOKEN and VK_TOKEN.strip().strip('"').strip("'"))
     raw_cookies = get_vk_cookies_raw()
     has_cookies = len(parse_netscape_cookies(raw_cookies)) > 0
 
-    for try_cookies_fallback in ([False, True] if (mode == "auto" and VK_TOKEN and has_cookies) else [False]):
+    try_list = [False, True] if (mode == "auto" and has_static_token and has_cookies) else [False]
+
+    for try_cookies_fallback in try_list:
+        can_fallback = (not try_cookies_fallback) and (mode == "auto") and has_cookies
         session, token, api_domain, auth_label, init_err = await _resolve_vk_session_and_token(force_cookie_mode=try_cookies_fallback)
         if not session:
-            if not try_cookies_fallback and mode == "auto" and has_cookies:
+            if can_fallback:
                 continue
             return False, init_err or "Не удалось инициализировать VK-сессию.", None
 
@@ -1958,7 +1997,8 @@ async def _vk_parse_with_progress(status_msg, token_unused: str, ids: List[str],
                 await asyncio.gather(*[fetch_html_one(u) for u in ids])
 
             if not users_data:
-                if not try_cookies_fallback and mode == "auto" and has_cookies:
+                if can_fallback:
+                    print("[VK progress] Токен не дал результатов -> переключаюсь на VK_COOKIES")
                     continue
                 return False, "Не удалось получить данные ни по одному профилю.", None
 
