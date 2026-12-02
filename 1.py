@@ -4497,10 +4497,19 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# СБОР КОММЕНТАРИЕВ (С ОБЩИМ ПУЛОМ, КАНАЛАМИ В ПРОФИЛЕ И УВЕДОМЛЕНИЕМ)
+# СБОР КОММЕНТАРИЕВ (ПОСТЫ/КАНАЛЫ, БИО, ЖИВОСТЬ, ОТКР. КОММЕНТЫ)
 # =========================================================
 
-comments_pending_requests: Dict[str, str] = {}
+from telethon.tl.functions.users import GetFullUserRequest
+from telethon.tl.types import (
+    UserStatusOnline,
+    UserStatusOffline,
+    UserStatusRecently,
+    UserStatusLastWeek,
+    UserStatusLastMonth,
+)
+
+comments_pending_requests: Dict[str, dict] = {}
 active_comments_tasks: Dict[str, bool] = {}
 
 
@@ -4512,19 +4521,40 @@ async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(CommentsCollectSG.waiting_for_link)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Сбор комментаторов / подарков профиля:</b>\n\nОтправьте ссылку на канал, чат, пост или профиль (@username):",
+        "<b>Сбор комментаторов / каналов и подарков:</b>\n\n"
+        "Отправьте ссылку на канал, чат, конкретный пост (<code>t.me/канал/123</code>) или профиль (<code>@username</code>):",
         reply_markup=kb,
         parse_mode="HTML"
     )
 
 
-def _extract_tg_target(raw_text: str) -> str:
+def _parse_tg_link(raw_text: str) -> dict:
     s = raw_text.strip()
-    s = re.sub(r'^https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/', '', s, flags=re.IGNORECASE)
-    s = re.sub(r'^(t\.me|telegram\.me|telegram\.dog)/', '', s, flags=re.IGNORECASE)
-    if s.lower().startswith("s/"):
-        s = s[2:]
-    return s.lstrip("@").split("/")[0].split("?")[0].strip()
+    is_invite = ("+" in s or "joinchat/" in s)
+    if is_invite:
+        return {"raw": s, "username": "", "post_id": None, "private_chat_id": None, "is_invite": True}
+
+    c_match = re.search(r'(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:/(\d+))?', s, re.IGNORECASE)
+    if c_match:
+        cid = int(c_match.group(1))
+        pid = int(c_match.group(2)) if c_match.group(2) else None
+        return {"raw": s, "username": "", "post_id": pid, "private_chat_id": cid, "is_invite": False}
+
+    cleaned = re.sub(r'^https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/', '', s, flags=re.IGNORECASE)
+    cleaned = re.sub(r'^(t\.me|telegram\.me|telegram\.dog)/', '', cleaned, flags=re.IGNORECASE)
+    if cleaned.lower().startswith("s/"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.split("?")[0].strip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    username = parts[0].lstrip("@").strip() if parts else ""
+    post_id = None
+    if len(parts) >= 2 and parts[1].isdigit():
+        post_id = int(parts[1])
+    return {"raw": s, "username": username, "post_id": post_id, "private_chat_id": None, "is_invite": False}
+
+
+def _extract_tg_target(raw_text: str) -> str:
+    return _parse_tg_link(raw_text)["username"]
 
 
 @dp.message(CommentsCollectSG.waiting_for_link, F.text)
@@ -4546,8 +4576,9 @@ async def process_comments_link_input(message: types.Message, state: FSMContext)
         await message.answer("Некорректная ссылка. Попробуйте снова.")
         return
 
-    clean_username = _extract_tg_target(text)
-    if not ("+" in text or "joinchat/" in text) and re.search(r'[а-яА-ЯёЁ]', clean_username):
+    parsed = _parse_tg_link(text)
+    clean_username = parsed["username"]
+    if not parsed["is_invite"] and clean_username and re.search(r'[а-яА-ЯёЁ]', clean_username):
         await message.answer(
             f"<b>Ошибка в ссылке:</b> в юзернейме <code>{html.escape(clean_username)}</code> есть русские буквы (кириллица).\n"
             "Юзернеймы в Telegram бывают только на латинице.",
@@ -4557,17 +4588,35 @@ async def process_comments_link_input(message: types.Message, state: FSMContext)
 
     await state.clear()
     req_key = f"cm_{message.from_user.id}_{int(datetime.now().timestamp())}"
-    comments_pending_requests[req_key] = text
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Быстрый сбор (только юзеры)", callback_data=f"comments_mode:{req_key}:fast")],
-        [InlineKeyboardButton(text="Сбор + каналы в профилях", callback_data=f"comments_mode:{req_key}:channels")],
-        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
-    ])
+    comments_pending_requests[req_key] = parsed
+
+    if parsed["post_id"]:
+        pid = parsed["post_id"]
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"Быстрый сбор (пост #{pid})", callback_data=f"comments_mode:{req_key}:fast:post")],
+            [InlineKeyboardButton(text=f"Каналы + Био + Живые (пост #{pid})", callback_data=f"comments_mode:{req_key}:channels:post")],
+            [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
+        ])
+        desc = f"Распознан конкретный пост <b>#{pid}</b>."
+    else:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Быстро: 10 постов", callback_data=f"comments_mode:{req_key}:fast:recent10"),
+                InlineKeyboardButton(text="Быстро: Весь чат", callback_data=f"comments_mode:{req_key}:fast:all")
+            ],
+            [
+                InlineKeyboardButton(text="Каналы+Био: 10 постов", callback_data=f"comments_mode:{req_key}:channels:recent10"),
+                InlineKeyboardButton(text="Каналы+Био: Весь чат", callback_data=f"comments_mode:{req_key}:channels:all")
+            ],
+            [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
+        ])
+        desc = "Выберите режим и диапазон сбора:"
+
     await message.answer(
         f"<b>Цель:</b> <code>{html.escape(text)}</code>\n\n"
-        "Выберите режим сбора:\n"
-        "• <b>Быстрый сбор</b> — только @username и ID (за пару секунд).\n"
-        "• <b>+ каналы в профилях</b> — дополнительно проверяет профиль каждого юзера и вытаскивает прикреплённый личный канал (дольше из-за лимитов Telegram).",
+        f"{desc}\n"
+        "• <b>Быстро</b> — только живые и неактивные @username / ID (удалённые и боты сразу отсеиваются).\n"
+        "• <b>Каналы+Био</b> — проверяет живых на личный канал, ссылки в Био и открытость комментариев в их каналах.",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -4579,15 +4628,15 @@ async def process_comments_mode_choice(callback: types.CallbackQuery):
         return
     await callback.answer()
     parts = callback.data.split(":")
-    if len(parts) != 3:
+    if len(parts) != 4:
         return
-    _, req_key, mode = parts
-    target_text = comments_pending_requests.pop(req_key, None)
-    if not target_text:
+    _, req_key, mode, range_mode = parts
+    parsed = comments_pending_requests.pop(req_key, None)
+    if not parsed:
         await callback.message.edit_text("Запрос устарел. Отправьте ссылку заново.")
         return
     status_msg = await callback.message.edit_text("Запуск сбора...")
-    asyncio.create_task(run_comments_collection(callback.message, callback.from_user, target_text, status_msg, mode=mode))
+    asyncio.create_task(run_comments_collection(callback.message, callback.from_user, parsed, status_msg, mode=mode, range_mode=range_mode))
 
 
 @dp.callback_query(F.data.startswith("stop_comments:"))
@@ -4600,8 +4649,12 @@ async def stop_comments_collection_callback(callback: types.CallbackQuery):
         await callback.answer("Задача уже завершена", show_alert=True)
 
 
-async def _resolve_entity_on_client(client: TelegramClient, text: str, clean_username: str):
-    if "+" in text or "joinchat/" in text:
+async def _resolve_entity_on_client(client: TelegramClient, parsed: dict):
+    text = parsed["raw"]
+    clean_username = parsed["username"]
+    private_cid = parsed.get("private_chat_id")
+
+    if parsed.get("is_invite"):
         invite_hash = (
             text.split("+")[-1].split("?")[0].split("/")[0].strip()
             if "+" in text
@@ -4613,6 +4666,9 @@ async def _resolve_entity_on_client(client: TelegramClient, text: str, clean_use
         except UserAlreadyParticipantError:
             check = await client(CheckChatInviteRequest(invite_hash))
             return getattr(check, 'chat', None)
+
+    if private_cid:
+        return await client.get_entity(int(f"-100{private_cid}"))
 
     last_err = None
     try:
@@ -4638,39 +4694,200 @@ async def _resolve_entity_on_client(client: TelegramClient, text: str, clean_use
     raise ValueError(f'No user has "{clean_username}" as username')
 
 
-async def _scan_users_personal_channels(
+def _is_user_alive(u: User) -> tuple[bool, bool]:
+    """Возвращает (is_alive, is_premium). Удалённые и боты отсеиваются заранее."""
+    is_pro = bool(getattr(u, 'premium', False))
+    st = getattr(u, 'status', None)
+    if isinstance(st, (UserStatusOnline, UserStatusRecently, UserStatusLastWeek)):
+        return True, is_pro
+    if isinstance(st, UserStatusOffline):
+        was_online = getattr(st, 'was_online', None)
+        if was_online:
+            try:
+                if was_online.tzinfo is not None:
+                    days_ago = (datetime.now(was_online.tzinfo) - was_online).total_seconds() / 86400.0
+                else:
+                    days_ago = (datetime.utcnow() - was_online).total_seconds() / 86400.0
+                return (days_ago <= 14.0), is_pro
+            except Exception:
+                return False, is_pro
+        return False, is_pro
+    if isinstance(st, UserStatusLastMonth):
+        return False, is_pro
+    return False, is_pro
+
+
+def _format_user_disp(u: User) -> str:
+    is_pro = bool(getattr(u, 'premium', False))
+    un = getattr(u, 'username', None)
+    if un:
+        base = f"@{un}"
+    else:
+        full_name = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+        base = f"ID:{u.id} ({full_name})" if full_name else f"ID:{u.id}"
+    return f"{base} [PRO]" if is_pro else base
+
+
+def _extract_bio_refs(about_text: str, own_username: Optional[str] = None) -> tuple[List[str], List[str]]:
+    """Возвращает (tg_slugs_for_resolve, direct_links_or_invites)."""
+    if not about_text:
+        return [], []
+    own_low = (own_username or "").strip().lstrip("@").lower()
+    slugs = []
+    seen_slugs = set()
+    invites_or_other = []
+    seen_other = set()
+
+    for m in re.finditer(r'(?:https?://)?(?:t\.me|telegram\.me)/(\+[a-zA-Z0-9_-]+)', about_text, re.IGNORECASE):
+        inv = f"https://t.me/{m.group(1)}"
+        if inv not in seen_other:
+            seen_other.add(inv)
+            invites_or_other.append(inv)
+
+    for m in re.finditer(r'(?:https?://)?(?:t\.me|telegram\.me)/([a-zA-Z0-9_]{4,32})', about_text, re.IGNORECASE):
+        slug = m.group(1)
+        if slug.lower() in ("joinchat", "s", "c", "share", "addstickers", "proxy"):
+            continue
+        if slug.lower() != own_low and slug.lower() not in seen_slugs:
+            seen_slugs.add(slug.lower())
+            slugs.append(slug)
+
+    for m in re.finditer(r'(?<![a-zA-Z0-9._%+-])@([a-zA-Z][a-zA-Z0-9_]{3,31})', about_text):
+        slug = m.group(1)
+        if slug.lower() != own_low and slug.lower() not in seen_slugs:
+            seen_slugs.add(slug.lower())
+            slugs.append(slug)
+
+    return slugs, invites_or_other
+
+
+async def _switch_pool_client(current_client: Optional[TelegramClient], should_disconnect: bool, tried_acc_ids: set, preferred_user_id: int):
+    for row in get_shared_pool_accounts(preferred_owner_id=preferred_user_id):
+        alt_id, alt_phone, alt_sess, _, alt_fn, alt_ln, alt_un, alt_em, _, _, _ = row
+        if alt_id in tried_acc_ids or alt_em == '[ERR]':
+            continue
+        tried_acc_ids.add(alt_id)
+        alt_client = await _connect_telethon_with_fallback(alt_sess)
+        if not alt_client:
+            continue
+        try:
+            if await alt_client.is_user_authorized():
+                if should_disconnect and current_client:
+                    try: await current_client.disconnect()
+                    except Exception: pass
+                update_account_last_used(alt_id)
+                alt_label = format_account_display_name(alt_phone, alt_fn, alt_ln, alt_un)
+                return alt_client, True, alt_id, alt_label
+        except Exception:
+            pass
+        try: await alt_client.disconnect()
+        except Exception: pass
+    return None, should_disconnect, None, None
+
+
+async def _inspect_channel_cached(
+    client: TelegramClient,
+    ch_target,
+    ch_cache: Dict[str, dict]
+) -> Optional[dict]:
+    if isinstance(ch_target, Channel):
+        cache_key = f"id:{ch_target.id}"
+    elif isinstance(ch_target, int):
+        cache_key = f"id:{ch_target}"
+    else:
+        cache_key = f"slug:{str(ch_target).lower()}"
+
+    if cache_key in ch_cache:
+        return ch_cache[cache_key]
+
+    try:
+        full_ch = await client(GetFullChannelRequest(ch_target))
+        chats = getattr(full_ch, 'chats', []) or []
+        ch_ent = chats[0] if chats else (ch_target if isinstance(ch_target, Channel) else None)
+        if not ch_ent:
+            ch_cache[cache_key] = None
+            return None
+        ch_id = ch_ent.id
+        ch_un = getattr(ch_ent, 'username', None)
+        ch_title = re.sub(r'\s+', ' ', (getattr(ch_ent, 'title', '') or '')).strip()
+        ch_link = f"https://t.me/{ch_un}" if ch_un else f"https://t.me/c/{ch_id}"
+        linked_id = getattr(full_ch.full_chat, 'linked_chat_id', None)
+        subs = int(getattr(full_ch.full_chat, 'participants_count', 0) or 0)
+        info = {
+            "id": ch_id,
+            "link": ch_link,
+            "title": ch_title,
+            "comments_open": bool(linked_id),
+            "subs": subs,
+        }
+        ch_cache[cache_key] = info
+        ch_cache[f"id:{ch_id}"] = info
+        if ch_un:
+            ch_cache[f"slug:{ch_un.lower()}"] = info
+        return info
+    except FloodWaitError:
+        raise
+    except Exception:
+        ch_cache[cache_key] = None
+        return None
+
+
+async def _scan_users_and_channels(
     parser_client: TelegramClient,
     should_disconnect: bool,
     acc_id: Optional[int],
     acc_label: str,
     user_id: int,
-    collected_users: Dict[int, object],
+    alive_users: Dict[int, User],
+    sender_channels: Dict[int, Channel],
     status_msg: types.Message,
     task_key: str
 ):
-    """
-    Проверяет профиль каждого пользователя из collected_users через GetFullUserRequest
-    и достает прикрепленный личный канал (personal_channel_id).
-    Возвращает: (entries_with_channels, unique_channel_links, checked_count, parser_client, should_disconnect, acc_id, acc_label)
-    """
-    users_list = list(collected_users.values())
+    users_list = list(alive_users.values())
     total_u = len(users_list)
     active_comments_tasks[task_key] = True
     stop_kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_comments:{task_key}")]
     ])
 
-    with_channels = []
-    unique_channel_links = []
-    seen_ch_links = set()
+    open_rows = []          # (u_disp, ch_link, ch_title, subs, src_tag)
+    closed_rows = []        # (u_disp, ch_link, ch_title, subs, src_tag)
+    bio_contacts = []       # (u_disp, contact_str)
+    seen_user_ch_pairs = set()
+
+    ch_cache: Dict[str, dict] = {}
+    bio_slug_cache: Dict[str, tuple] = {}  # slug_low -> ("channel", info_dict) | ("contact", "@slug") | ("none", None)
+
     checked_count = 0
     tried_acc_ids = {acc_id}
     last_ui_ts = asyncio.get_event_loop().time()
 
+    # Сначала проверяем каналы тех, кто комментировал прямо от имени канала
+    for ch_obj in sender_channels.values():
+        if not active_comments_tasks.get(task_key, False):
+            break
+        try:
+            info = await _inspect_channel_cached(parser_client, ch_obj, ch_cache)
+            if info:
+                pair_key = (f"ch:{info['id']}", info['link'])
+                if pair_key not in seen_user_ch_pairs:
+                    seen_user_ch_pairs.add(pair_key)
+                    row = ("[комм. от канала]", info["link"], info["title"], info["subs"], "коммент")
+                    if info["comments_open"]:
+                        open_rows.append(row)
+                    else:
+                        closed_rows.append(row)
+            await asyncio.sleep(0.25)
+        except FloodWaitError as fw:
+            if fw.seconds <= 15:
+                await asyncio.sleep(fw.seconds + 1)
+        except Exception:
+            pass
+
     try:
         await status_msg.edit_text(
-            f"Найдено уникальных пользователей: <b>{total_u}</b>\n"
-            f"Начинаю проверку личных каналов в профилях (0/{total_u})...",
+            f"Живых пользователей к проверке: <b>{total_u}</b>\n"
+            f"Запуск проверки каналов в профилях и Био (0/{total_u})...",
             reply_markup=stop_kb,
             parse_mode="HTML"
         )
@@ -4683,61 +4900,92 @@ async def _scan_users_personal_channels(
             break
         u = users_list[idx]
         u_id = getattr(u, 'id', None)
-        u_un = getattr(u, 'username', None)
-        u_name = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
-        u_disp = f"@{u_un}" if u_un else (f"ID:{u_id} ({u_name})" if u_name else f"ID:{u_id}")
+        u_disp = _format_user_disp(u)
 
         try:
-            target_inp = u
-            if getattr(u, 'access_hash', None) and u_id:
-                target_inp = InputUser(user_id=u_id, access_hash=u.access_hash)
-
+            target_inp = InputUser(user_id=u_id, access_hash=u.access_hash) if (getattr(u, 'access_hash', None) and u_id) else u
             full_res = await parser_client(GetFullUserRequest(target_inp))
             full_u = getattr(full_res, 'full_user', None)
+
+            # 1) Личный канал в профиле
             p_ch_id = getattr(full_u, 'personal_channel_id', None) if full_u else None
             if p_ch_id:
                 ch_obj = next((c for c in getattr(full_res, 'chats', []) if getattr(c, 'id', None) == p_ch_id), None)
-                ch_un = getattr(ch_obj, 'username', None) if ch_obj else None
-                ch_title = (getattr(ch_obj, 'title', '') or '') if ch_obj else ''
-                ch_link = f"https://t.me/{ch_un}" if ch_un else f"https://t.me/c/{p_ch_id}"
-                with_channels.append((u_disp, ch_link, ch_title))
-                if ch_link not in seen_ch_links:
-                    seen_ch_links.add(ch_link)
-                    unique_channel_links.append(ch_link)
+                ch_target = ch_obj if ch_obj else p_ch_id
+                ch_info = await _inspect_channel_cached(parser_client, ch_target, ch_cache)
+                if not ch_info and ch_obj:
+                    ch_un = getattr(ch_obj, 'username', None)
+                    ch_info = {
+                        "id": p_ch_id,
+                        "link": f"https://t.me/{ch_un}" if ch_un else f"https://t.me/c/{p_ch_id}",
+                        "title": re.sub(r'\s+', ' ', (getattr(ch_obj, 'title', '') or '')).strip(),
+                        "comments_open": False,
+                        "subs": 0,
+                    }
+                if ch_info:
+                    pair_key = (u_disp, ch_info["link"])
+                    if pair_key not in seen_user_ch_pairs:
+                        seen_user_ch_pairs.add(pair_key)
+                        row = (u_disp, ch_info["link"], ch_info["title"], ch_info["subs"], "профиль")
+                        if ch_info["comments_open"]:
+                            open_rows.append(row)
+                        else:
+                            closed_rows.append(row)
+
+            # 2) Ссылки и контакты из Био (about)
+            about_text = getattr(full_u, 'about', '') or ''
+            if about_text:
+                slugs, invite_links = _extract_bio_refs(about_text, own_username=getattr(u, 'username', None))
+                for inv in invite_links:
+                    bio_contacts.append((u_disp, inv))
+
+                for slug in slugs[:3]:
+                    s_low = slug.lower()
+                    if s_low not in bio_slug_cache:
+                        try:
+                            res_b = await parser_client(ResolveUsernameRequest(slug))
+                            b_chats = getattr(res_b, 'chats', []) or []
+                            b_users = getattr(res_b, 'users', []) or []
+                            if b_chats and isinstance(b_chats[0], Channel):
+                                ch_info = await _inspect_channel_cached(parser_client, b_chats[0], ch_cache)
+                                if ch_info:
+                                    bio_slug_cache[s_low] = ("channel", ch_info)
+                                else:
+                                    bio_slug_cache[s_low] = ("contact", f"https://t.me/{slug}")
+                            elif b_users:
+                                bio_slug_cache[s_low] = ("contact", f"@{slug}")
+                            else:
+                                bio_slug_cache[s_low] = ("none", None)
+                            await asyncio.sleep(0.25)
+                        except FloodWaitError:
+                            raise
+                        except Exception:
+                            bio_slug_cache[s_low] = ("contact", f"@{slug}")
+
+                    kind, val = bio_slug_cache.get(s_low, ("none", None))
+                    if kind == "channel" and isinstance(val, dict):
+                        pair_key = (u_disp, val["link"])
+                        if pair_key not in seen_user_ch_pairs:
+                            seen_user_ch_pairs.add(pair_key)
+                            row = (u_disp, val["link"], val["title"], val["subs"], "био")
+                            if val["comments_open"]:
+                                open_rows.append(row)
+                            else:
+                                closed_rows.append(row)
+                    elif kind == "contact" and val:
+                        bio_contacts.append((u_disp, val))
+
             checked_count += 1
             idx += 1
         except FloodWaitError as fw:
             if fw.seconds <= 15:
                 await asyncio.sleep(fw.seconds + 1)
                 continue
-            # Пробуем переключиться на другой аккаунт из общего пула
-            switched = False
-            for row in get_shared_pool_accounts(preferred_owner_id=user_id):
-                alt_id, alt_phone, alt_sess, _, alt_fn, alt_ln, alt_un, alt_em, _, _, _ = row
-                if alt_id in tried_acc_ids or alt_em == '[ERR]':
-                    continue
-                tried_acc_ids.add(alt_id)
-                alt_client = await _connect_telethon_with_fallback(alt_sess)
-                if not alt_client:
-                    continue
-                try:
-                    if await alt_client.is_user_authorized():
-                        if should_disconnect and parser_client:
-                            try: await parser_client.disconnect()
-                            except Exception: pass
-                        parser_client = alt_client
-                        should_disconnect = True
-                        acc_id = alt_id
-                        acc_label = format_account_display_name(alt_phone, alt_fn, alt_ln, alt_un)
-                        update_account_last_used(alt_id)
-                        switched = True
-                        break
-                except Exception:
-                    pass
-                try: await alt_client.disconnect()
-                except Exception: pass
-            if not switched:
-                break
+            new_c, new_sd, new_id, new_lbl = await _switch_pool_client(parser_client, should_disconnect, tried_acc_ids, user_id)
+            if new_c:
+                parser_client, should_disconnect, acc_id, acc_label = new_c, new_sd, new_id, new_lbl
+                continue
+            break
         except Exception:
             checked_count += 1
             idx += 1
@@ -4748,9 +4996,11 @@ async def _scan_users_personal_channels(
             pct = int((checked_count / total_u) * 100) if total_u > 0 else 0
             try:
                 await status_msg.edit_text(
-                    f"<b>Проверка каналов в профилях...</b>\n\n"
-                    f"Проверено: <b>{checked_count} / {total_u}</b> ({pct}%)\n"
-                    f"Найдено каналов: <b>{len(with_channels)}</b>",
+                    f"<b>Проверка профилей и Био...</b>\n\n"
+                    f"Проверено живых: <b>{checked_count} / {total_u}</b> ({pct}%)\n"
+                    f"Каналов (комм. открыты): <b>{len(open_rows)}</b>\n"
+                    f"Каналов (комм. закрыты): <b>{len(closed_rows)}</b>\n"
+                    f"Контактов из Био: <b>{len(bio_contacts)}</b>",
                     reply_markup=stop_kb,
                     parse_mode="HTML"
                 )
@@ -4760,64 +5010,120 @@ async def _scan_users_personal_channels(
         await asyncio.sleep(random.uniform(0.35, 0.6))
 
     active_comments_tasks.pop(task_key, None)
-    return with_channels, unique_channel_links, checked_count, parser_client, should_disconnect, acc_id, acc_label
+    return open_rows, closed_rows, bio_contacts, checked_count, parser_client, should_disconnect, acc_id, acc_label
+
+
+def _format_aligned_channel_rows(rows: List[tuple]) -> List[str]:
+    if not rows:
+        return ["Нет"]
+    sorted_rows = sorted(rows, key=lambda r: r[3], reverse=True)
+    str_rows = []
+    for u_disp, ch_link, ch_title, subs, src_tag in sorted_rows:
+        subs_s = f"{subs} подп." if subs > 0 else "-"
+        title_s = re.sub(r'\s+', ' ', ch_title or '').strip()
+        str_rows.append((u_disp, ch_link, subs_s, src_tag, title_s))
+    max_u = max(len(r[0]) for r in str_rows)
+    max_l = max(len(r[1]) for r in str_rows)
+    max_s = max(len(r[2]) for r in str_rows)
+    max_t = max(len(r[3]) for r in str_rows)
+    out = []
+    for u_disp, ch_link, subs_s, src_tag, title_s in str_rows:
+        out.append(f"{u_disp:<{max_u}} | {ch_link:<{max_l}} | {subs_s:<{max_s}} | {src_tag:<{max_t}} | {title_s}")
+    return out
+
+
+def _format_aligned_pair_rows(rows: List[tuple]) -> List[str]:
+    if not rows:
+        return ["Нет"]
+    dedup = list(dict.fromkeys(rows))
+    max_u = max(len(r[0]) for r in dedup)
+    return [f"{u:<{max_u}} | {v}" for u, v in dedup]
 
 
 def _format_comments_report(
     header_title: str,
-    usernames: set,
-    user_ids: set,
-    with_channels: Optional[List[tuple]] = None,
-    unique_channel_links: Optional[List[str]] = None,
+    alive_users: Dict[int, User],
+    inactive_users: Dict[int, User],
+    open_rows: Optional[List[tuple]] = None,
+    closed_rows: Optional[List[tuple]] = None,
+    bio_contacts: Optional[List[tuple]] = None,
     checked_count: int = 0,
     mode: str = "fast"
 ) -> str:
-    if mode != "channels":
-        content = "\n".join(sorted(usernames))
-        if usernames and user_ids:
-            content += "\n\n"
-        content += "\n".join(sorted(user_ids))
-        return content
+    alive_un = sorted([_format_user_disp(u) for u in alive_users.values() if getattr(u, 'username', None)])
+    alive_ids = sorted([_format_user_disp(u) for u in alive_users.values() if not getattr(u, 'username', None)])
+    inact_un = sorted([_format_user_disp(u) for u in inactive_users.values() if getattr(u, 'username', None)])
+    inact_ids = sorted([_format_user_disp(u) for u in inactive_users.values() if not getattr(u, 'username', None)])
+    total_all = len(alive_users) + len(inactive_users)
 
-    with_channels = with_channels or []
-    unique_channel_links = unique_channel_links or []
     lines = [
         f"{header_title}",
-        f"Всего участников: {len(usernames) + len(user_ids)} | Проверено профилей: {checked_count} | С каналом в профиле: {len(with_channels)}",
-        "",
-        f"=== ПОЛЬЗОВАТЕЛИ С КАНАЛОМ В ПРОФИЛЕ ({len(with_channels)}) ==="
+        f"Всего участников (без ботов и удаленных): {total_all} | Живых: {len(alive_users)} | Неактивных: {len(inactive_users)}",
     ]
-    if with_channels:
-        for u_disp, ch_link, ch_title in with_channels:
-            title_part = f" | {ch_title}" if ch_title else ""
-            lines.append(f"{u_disp} | {ch_link}{title_part}")
-    else:
-        lines.append("Не найдено")
 
-    lines.append("")
-    lines.append(f"=== ТОЛЬКО ССЫЛКИ НА КАНАЛЫ ({len(unique_channel_links)}) ===")
-    if unique_channel_links:
-        lines.extend(unique_channel_links)
-    else:
-        lines.append("Не найдено")
+    if mode == "channels":
+        open_rows = open_rows or []
+        closed_rows = closed_rows or []
+        bio_contacts = bio_contacts or []
 
-    lines.append("")
-    lines.append(f"=== ВСЕ @USERNAME ({len(usernames)}) ===")
-    if usernames:
-        lines.extend(sorted(usernames))
-    else:
-        lines.append("Нет")
+        open_links_unique = list(dict.fromkeys([r[1] for r in sorted(open_rows, key=lambda x: x[3], reverse=True)]))
+        closed_links_unique = list(dict.fromkeys([r[1] for r in sorted(closed_rows, key=lambda x: x[3], reverse=True)]))
 
-    if user_ids:
+        lines.append(f"Проверено живых профилей: {checked_count} | Комменты открыты: {len(open_rows)} | Комменты закрыты: {len(closed_rows)}")
         lines.append("")
-        lines.append(f"=== ID БЕЗ @USERNAME ({len(user_ids)}) ===")
-        lines.extend(sorted(user_ids))
+        lines.append(f"Пользователи с каналом (комментарии открыты) ({len(open_rows)}):")
+        lines.extend(_format_aligned_channel_rows(open_rows))
+
+        lines.append("")
+        lines.append(f"Пользователи с каналом (комментарии закрыты) ({len(closed_rows)}):")
+        lines.extend(_format_aligned_channel_rows(closed_rows))
+
+        lines.append("")
+        lines.append(f"Ссылки на каналы с открытыми комментариями ({len(open_links_unique)}):")
+        lines.extend(open_links_unique if open_links_unique else ["Нет"])
+
+        lines.append("")
+        lines.append(f"Ссылки на каналы с закрытыми комментариями ({len(closed_links_unique)}):")
+        lines.extend(closed_links_unique if closed_links_unique else ["Нет"])
+
+        if bio_contacts:
+            lines.append("")
+            lines.append(f"Контакты и ссылки из Био ({len(bio_contacts)}):")
+            lines.extend(_format_aligned_pair_rows(bio_contacts))
+
+    lines.append("")
+    lines.append(f"Живые пользователи (@username) ({len(alive_un)}):")
+    lines.extend(alive_un if alive_un else ["Нет"])
+
+    if alive_ids:
+        lines.append("")
+        lines.append(f"Живые пользователи (ID без @username) ({len(alive_ids)}):")
+        lines.extend(alive_ids)
+
+    lines.append("")
+    lines.append(f"Неактивные / давно не заходили (@username) ({len(inact_un)}):")
+    lines.extend(inact_un if inact_un else ["Нет"])
+
+    if inact_ids:
+        lines.append("")
+        lines.append(f"Неактивные / давно не заходили (ID) ({len(inact_ids)}):")
+        lines.extend(inact_ids)
 
     return "\n".join(lines)
 
 
-async def run_comments_collection(message_target: types.Message, actor: types.User, text: str, status_msg: types.Message, mode: str = "fast"):
-    clean_username = _extract_tg_target(text)
+async def run_comments_collection(
+    message_target: types.Message,
+    actor: types.User,
+    parsed: dict,
+    status_msg: types.Message,
+    mode: str = "fast",
+    range_mode: str = "all"
+):
+    text = parsed["raw"]
+    clean_username = parsed["username"]
+    post_id = parsed.get("post_id")
+
     parser_client, should_disconnect, acc_info = await get_parser_client_with_info(actor.id)
     if not parser_client:
         await status_msg.edit_text("<b>Ошибка подключения: нет доступных аккаунтов в общем пуле.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
@@ -4831,14 +5137,14 @@ async def run_comments_collection(message_target: types.Message, actor: types.Us
         channel = None
         resolve_errors = []
         try:
-            channel = await _resolve_entity_on_client(parser_client, text, clean_username)
+            channel = await _resolve_entity_on_client(parser_client, parsed)
         except (InviteHashInvalidError, InviteHashExpiredError):
             await status_msg.edit_text("Недействительная или истекшая ссылка-приглашение.")
             return
         except Exception as e:
             resolve_errors.append(f"{acc_label}: {type(e).__name__}: {e}")
 
-        if not channel and not ("+" in text or "joinchat/" in text):
+        if not channel and not parsed.get("is_invite"):
             tried_ids = {acc_id}
             extra_rows = get_shared_pool_accounts(preferred_owner_id=actor.id)
             attempts = 0
@@ -4858,7 +5164,7 @@ async def run_comments_collection(message_target: types.Message, actor: types.Us
                         update_account_status_in_db(alt_id, '[ERR]')
                         await alt_client.disconnect()
                         continue
-                    alt_ent = await _resolve_entity_on_client(alt_client, text, clean_username)
+                    alt_ent = await _resolve_entity_on_client(alt_client, parsed)
                     if alt_ent:
                         if should_disconnect and parser_client:
                             try: await parser_client.disconnect()
@@ -4879,14 +5185,7 @@ async def run_comments_collection(message_target: types.Message, actor: types.Us
 
         if not channel:
             err_detail = resolve_errors[-1] if resolve_errors else "Цель не найдена"
-            await notify_admin(
-                actor,
-                "Ошибка поиска канала/профиля",
-                target=text,
-                account_label=acc_label,
-                details=err_detail,
-                acc_id=acc_id
-            )
+            await notify_admin(actor, "Ошибка поиска канала/профиля", target=text, account_label=acc_label, details=err_detail, acc_id=acc_id)
             await status_msg.edit_text(
                 f"<b>Не удалось открыть:</b> <code>{html.escape(clean_username or text)}</code>\n\n"
                 f"Причина: <code>{html.escape(err_detail)}</code>\n"
@@ -4895,10 +5194,30 @@ async def run_comments_collection(message_target: types.Message, actor: types.Us
             )
             return
 
+        alive_users: Dict[int, User] = {}
+        inactive_users: Dict[int, User] = {}
+        sender_channels: Dict[int, Channel] = {}
+
+        def _register_sender(sender_obj):
+            if not sender_obj:
+                return
+            if isinstance(sender_obj, Channel):
+                if sender_obj.id not in sender_channels:
+                    sender_channels[sender_obj.id] = sender_obj
+                return
+            if isinstance(sender_obj, User):
+                if getattr(sender_obj, 'bot', False) or getattr(sender_obj, 'deleted', False):
+                    return
+                if sender_obj.id in alive_users or sender_obj.id in inactive_users:
+                    return
+                is_alive, _ = _is_user_alive(sender_obj)
+                if is_alive:
+                    alive_users[sender_obj.id] = sender_obj
+                else:
+                    inactive_users[sender_obj.id] = sender_obj
+
         if isinstance(channel, User):
             await status_msg.edit_text("Сканирование дарителей подарков...")
-            usernames, user_ids = set(), set()
-            collected_users: Dict[int, object] = {}
             try:
                 if GetSavedStarGiftsRequest:
                     input_peer = await parser_client.get_input_entity(channel)
@@ -4914,28 +5233,25 @@ async def run_comments_collection(message_target: types.Message, actor: types.Us
                                 if target_uid:
                                     try:
                                         sender_ent = await parser_client.get_entity(target_uid)
-                                        if isinstance(sender_ent, User) and not getattr(sender_ent, 'bot', False):
-                                            collected_users[sender_ent.id] = sender_ent
-                                            if sender_ent.username: usernames.add("@" + sender_ent.username)
-                                            else: user_ids.add(str(sender_ent.id))
+                                        _register_sender(sender_ent)
                                     except Exception:
-                                        user_ids.add(str(target_uid))
+                                        pass
                         offset = getattr(res, 'next_offset', '')
                         if not offset: break
                         await asyncio.sleep(0.5)
             except Exception as e:
                 print(f"Ошибка получения подарков: {e}")
 
-            total = len(usernames) + len(user_ids)
-            if not usernames and not user_ids:
+            total_all = len(alive_users) + len(inactive_users)
+            if total_all == 0:
                 await notify_admin(actor, "Сбор дарителей подарков", target=text, account_label=acc_label, details="Подарки не найдены (0)", acc_id=acc_id)
                 await status_msg.edit_text("У этого профиля нет открытых подарков.")
                 return
 
-            with_channels, unique_ch_links, checked_cnt = [], [], 0
-            if mode == "channels" and collected_users:
-                with_channels, unique_ch_links, checked_cnt, parser_client, should_disconnect, acc_id, acc_label = await _scan_users_personal_channels(
-                    parser_client, should_disconnect, acc_id, acc_label, actor.id, collected_users, status_msg, task_key
+            open_rows, closed_rows, bio_contacts, checked_cnt = [], [], [], 0
+            if mode == "channels" and alive_users:
+                open_rows, closed_rows, bio_contacts, checked_cnt, parser_client, should_disconnect, acc_id, acc_label = await _scan_users_and_channels(
+                    parser_client, should_disconnect, acc_id, acc_label, actor.id, alive_users, sender_channels, status_msg, task_key
                 )
 
             await notify_admin(
@@ -4943,94 +5259,145 @@ async def run_comments_collection(message_target: types.Message, actor: types.Us
                 "Сбор дарителей подарков",
                 target=text,
                 account_label=acc_label,
-                details=f"Найдено: {total} (@username: {len(usernames)}, ID: {len(user_ids)})" + (f" | Каналов в профилях: {len(with_channels)}" if mode == "channels" else ""),
+                details=f"Всего: {total_all} (живых: {len(alive_users)})" + (f" | Каналы откр: {len(open_rows)}, закр: {len(closed_rows)}" if mode == "channels" else ""),
                 acc_id=acc_id
             )
             content = _format_comments_report(
-                f"Подарки профиля: {text}", usernames, user_ids,
-                with_channels=with_channels, unique_channel_links=unique_ch_links,
+                f"Подарки профиля: {text}", alive_users, inactive_users,
+                open_rows=open_rows, closed_rows=closed_rows, bio_contacts=bio_contacts,
                 checked_count=checked_cnt, mode=mode
             )
             doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
-            caption = f"<b>Дарители подарков ({total}):</b>"
+            caption = f"<b>Дарители подарков ({total_all} | живых: {len(alive_users)}):</b>"
             if mode == "channels":
-                caption += f"\nНайдено каналов в профилях: <b>{len(with_channels)}</b>"
+                caption += f"\nКомменты открыты: <b>{len(open_rows)}</b> | закрыты: <b>{len(closed_rows)}</b>"
             await message_target.answer_document(doc, caption=caption, parse_mode="HTML")
             try: await status_msg.delete()
             except Exception: pass
             return
 
-        await status_msg.edit_text("Вступаю в канал/чат и собираю пользователей...")
+        # Сбор по каналу / посту / группе
+        await status_msg.edit_text("Вступаю и собираю аудиторию...")
         try: await parser_client(JoinChannelRequest(channel=channel))
         except Exception: pass
 
-        usernames, user_ids = set(), set()
-        collected_users: Dict[int, object] = {}
+        is_broadcast = bool(getattr(channel, 'broadcast', False))
 
-        try:
-            async for user in parser_client.iter_participants(channel, limit=5000):
-                if isinstance(user, User) and not user.bot:
-                    collected_users[user.id] = user
-                    if user.username: usernames.add("@" + user.username)
-                    else: user_ids.add(str(user.id))
-        except Exception: pass
+        if range_mode == "post" and post_id:
+            await status_msg.edit_text(f"Сбор комментаторов под постом #{post_id}...")
+            try:
+                async for comment in parser_client.iter_messages(channel, reply_to=post_id, limit=2000):
+                    if comment and comment.sender:
+                        _register_sender(comment.sender)
+            except Exception as e:
+                print(f"[post #{post_id} comments error] {e}")
 
-        try:
-            full = await parser_client(GetFullChannelRequest(channel=channel))
-            linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
-            discussion_chat = None
-            if linked_chat_id:
-                discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
-                if not discussion_chat:
-                    try: discussion_chat = await parser_client.get_entity(linked_chat_id)
-                    except Exception: pass
-            if discussion_chat:
-                try: await parser_client(JoinChannelRequest(channel=discussion_chat))
-                except Exception: pass
+        elif range_mode == "recent10":
+            if is_broadcast:
+                await status_msg.edit_text("Сбор комментаторов под последними 10 постами...")
+                post_ids = []
                 try:
-                    async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
-                        if not comment: continue
-                        sender = comment.sender
-                        if isinstance(sender, User) and not getattr(sender, 'bot', False):
-                            collected_users[sender.id] = sender
-                            if sender.username: usernames.add("@" + sender.username)
-                            else: user_ids.add(str(sender.id))
-                except Exception: pass
-        except Exception: pass
+                    async for post in parser_client.iter_messages(channel, limit=20):
+                        if post and not getattr(post, 'action', None):
+                            post_ids.append(post.id)
+                            if len(post_ids) >= 10:
+                                break
+                except Exception:
+                    pass
+                for p_idx, pid in enumerate(post_ids, start=1):
+                    try:
+                        await status_msg.edit_text(
+                            f"Сбор комментаторов: пост <b>{p_idx}/{len(post_ids)}</b> (собрано живых: {len(alive_users)})...",
+                            parse_mode="HTML"
+                        )
+                    except Exception:
+                        pass
+                    try:
+                        async for comment in parser_client.iter_messages(channel, reply_to=pid, limit=500):
+                            if comment and comment.sender:
+                                _register_sender(comment.sender)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.3)
+            else:
+                await status_msg.edit_text("Сбор активных из последних 300 сообщений чата...")
+                try:
+                    async for msg_item in parser_client.iter_messages(channel, limit=300):
+                        if msg_item and msg_item.sender:
+                            _register_sender(msg_item.sender)
+                except Exception:
+                    pass
 
-        total = len(usernames) + len(user_ids)
+        else:
+            # Весь чат (all)
+            try:
+                async for user in parser_client.iter_participants(channel, limit=5000):
+                    _register_sender(user)
+            except Exception:
+                pass
+            try:
+                full = await parser_client(GetFullChannelRequest(channel=channel))
+                linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
+                discussion_chat = None
+                if linked_chat_id:
+                    discussion_chat = next((c for c in full.chats if c.id == linked_chat_id), None)
+                    if not discussion_chat:
+                        try: discussion_chat = await parser_client.get_entity(linked_chat_id)
+                        except Exception: pass
+                if discussion_chat:
+                    try: await parser_client(JoinChannelRequest(channel=discussion_chat))
+                    except Exception: pass
+                    try:
+                        async for comment in parser_client.iter_messages(discussion_chat, limit=5000):
+                            if comment and comment.sender:
+                                _register_sender(comment.sender)
+                    except Exception:
+                        pass
+                elif not is_broadcast:
+                    try:
+                        async for msg_item in parser_client.iter_messages(channel, limit=5000):
+                            if msg_item and msg_item.sender:
+                                _register_sender(msg_item.sender)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        total_all = len(alive_users) + len(inactive_users)
         ch_title = getattr(channel, 'title', '') or ''
         target_desc = f"{text} ({ch_title})" if ch_title else text
 
-        if not usernames and not user_ids:
-            await notify_admin(actor, "Сбор комментариев / участников", target=target_desc, account_label=acc_label, details="Участники не найдены (0)", acc_id=acc_id)
-            await status_msg.edit_text("Участники не найдены.")
+        if total_all == 0 and not sender_channels:
+            await notify_admin(actor, "Сбор комментариев", target=target_desc, account_label=acc_label, details="Участники не найдены (0)", acc_id=acc_id)
+            await status_msg.edit_text("Участники или комментаторы не найдены.")
             return
 
-        with_channels, unique_ch_links, checked_cnt = [], [], 0
-        if mode == "channels" and collected_users:
-            with_channels, unique_ch_links, checked_cnt, parser_client, should_disconnect, acc_id, acc_label = await _scan_users_personal_channels(
-                parser_client, should_disconnect, acc_id, acc_label, actor.id, collected_users, status_msg, task_key
+        open_rows, closed_rows, bio_contacts, checked_cnt = [], [], [], 0
+        if mode == "channels" and (alive_users or sender_channels):
+            open_rows, closed_rows, bio_contacts, checked_cnt, parser_client, should_disconnect, acc_id, acc_label = await _scan_users_and_channels(
+                parser_client, should_disconnect, acc_id, acc_label, actor.id, alive_users, sender_channels, status_msg, task_key
             )
 
+        range_label = {"post": f"пост #{post_id}", "recent10": "10 постов", "all": "весь чат"}.get(range_mode, range_mode)
         await notify_admin(
             actor,
-            "Сбор комментариев / участников",
+            f"Сбор комментариев ({range_label})",
             target=target_desc,
             account_label=acc_label,
-            details=f"Собрано уникальных: {total} (@username: {len(usernames)}, ID: {len(user_ids)})" + (f" | Каналов в профилях: {len(with_channels)}" if mode == "channels" else ""),
+            details=f"Всего: {total_all} (живых: {len(alive_users)})" + (f" | Каналы откр: {len(open_rows)}, закр: {len(closed_rows)}" if mode == "channels" else ""),
             acc_id=acc_id
         )
 
         content = _format_comments_report(
-            f"Источник: {target_desc}", usernames, user_ids,
-            with_channels=with_channels, unique_channel_links=unique_ch_links,
+            f"Источник: {target_desc} | Режим: {range_label}",
+            alive_users, inactive_users,
+            open_rows=open_rows, closed_rows=closed_rows, bio_contacts=bio_contacts,
             checked_count=checked_cnt, mode=mode
         )
         doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{actor.id}.txt")
-        caption = f"<b>Готово! Уникальных участников: {total}</b>"
+        caption = f"<b>Готово ({range_label})!</b>\nВсего: <b>{total_all}</b> | Живых: <b>{len(alive_users)}</b> | Неактивных: <b>{len(inactive_users)}</b>"
         if mode == "channels":
-            caption += f"\nПроверено профилей: <b>{checked_cnt}</b>\nС каналом в профиле: <b>{len(with_channels)}</b> (уникальных каналов: <b>{len(unique_ch_links)}</b>)"
+            caption += f"\nКаналы (комменты открыты): <b>{len(open_rows)}</b>\nКаналы (комменты закрыты): <b>{len(closed_rows)}</b>"
         await message_target.answer_document(doc, caption=caption, parse_mode="HTML")
         try: await status_msg.delete()
         except Exception: pass
