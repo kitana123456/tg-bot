@@ -33,7 +33,7 @@ from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest, InviteToChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, AddChatUserRequest
 from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest, ResolveUsernameRequest, ResetSavedRequest
-from telethon.tl.functions.users import GetUsersRequest , GetFullUserRequest
+from telethon.tl.functions.users import GetUsersRequest, GetFullUserRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
@@ -1175,6 +1175,7 @@ VK_WEB_TOKEN_CACHE: Dict[str, Union[str, int, float, None]] = {
     "cookies_hash": "",
     "user_id": None,
 }
+VK_TOKEN_DEAD_CODES = {4, 5, 10, 15, 17, 18, 27, 28, 29, 1114, 1116, 1117, 3610}
 
 
 def get_vk_auth_mode() -> str:
@@ -1661,8 +1662,7 @@ async def _resolve_vk_session_and_token(force_cookie_mode: bool = False) -> tupl
         return sess, None, "m.vk.ru", "VK_COOKIES (HTML)", w_err
 
     return None, None, "api.vk.com", "", "Не задан ни VK_TOKEN, ни VK_COOKIES."
-    
-VK_TOKEN_DEAD_CODES = {4, 5, 10, 15, 17, 18, 27, 28, 29, 1114, 1116, 1117, 3610}
+
 
 async def fetch_vk_friends(vk_token: str, target_raw: str) -> tuple[bool, str, Optional[dict]]:
     candidates = extract_vk_candidates(target_raw)
@@ -2306,6 +2306,9 @@ def main_inline_keyboard(user_id: int = 0) -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton(text="Масслукинг Сторис", callback_data="menu:masslooking"),
+            InlineKeyboardButton(text="Поиск каналов/чатов", callback_data="menu:tg_search")
+        ],
+        [
             InlineKeyboardButton(text="Управление профилями", callback_data="menu:profiles")
         ]
     ]
@@ -3050,9 +3053,9 @@ async def admin_vk_menu_callback(callback: types.CallbackQuery, state: FSMContex
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="Режим: Авто", callback_data="adm_vk_mode:auto"),
-            InlineKeyboardButton(text="Только Токен", callback_data="adm_vk_mode:token"),
-            InlineKeyboardButton(text="Только Куки", callback_data="adm_vk_mode:cookies")
+            InlineKeyboardButton(text=f"{'[✓] ' if mode == 'auto' else ''}Режим: Авто", callback_data="adm_vk_mode:auto"),
+            InlineKeyboardButton(text=f"{'[✓] ' if mode == 'token' else ''}Только Токен", callback_data="adm_vk_mode:token"),
+            InlineKeyboardButton(text=f"{'[✓] ' if mode == 'cookies' else ''}Только Куки", callback_data="adm_vk_mode:cookies")
         ],
         [
             InlineKeyboardButton(text="Загрузить VK Cookies (.txt)", callback_data="adm_vk_upload"),
@@ -3062,13 +3065,20 @@ async def admin_vk_menu_callback(callback: types.CallbackQuery, state: FSMContex
     if has_db_c:
         kb.inline_keyboard.append([InlineKeyboardButton(text="Сбросить куки из БД (к Railway ENV)", callback_data="adm_vk_reset_db")])
     kb.inline_keyboard.append([InlineKeyboardButton(text="В админ-панель", callback_data="menu:admin")])
-    await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
 
 
 @dp.callback_query(F.data.startswith("adm_vk_mode:"))
 async def admin_vk_mode_switch(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID: return
     new_mode = callback.data.split(":")[1]
+    if new_mode == get_vk_auth_mode():
+        await callback.answer("Этот режим уже активен")
+        return
     set_bot_setting("vk_auth_mode", new_mode)
     await callback.answer(f"Режим VK: {new_mode}")
     await admin_vk_menu_callback(callback, state)
@@ -4047,7 +4057,7 @@ async def process_2fa_input(message: types.Message, state: FSMContext):
         await asyncio.sleep(1.5)
     await status_msg.edit_text("<b>2FA настроен!</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
     await state.clear()
-# =========================================================
+    # =========================================================
 # ИНВАЙТИНГ
 # =========================================================
 
@@ -4500,15 +4510,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 # СБОР КОММЕНТАРИЕВ (ПОСТЫ/КАНАЛЫ, БИО, ЖИВОСТЬ, ОТКР. КОММЕНТЫ)
 # =========================================================
 
-from telethon.tl.functions.users import GetFullUserRequest
-from telethon.tl.types import (
-    UserStatusOnline,
-    UserStatusOffline,
-    UserStatusRecently,
-    UserStatusLastWeek,
-    UserStatusLastMonth,
-)
-
 comments_pending_requests: Dict[str, dict] = {}
 active_comments_tasks: Dict[str, bool] = {}
 
@@ -4589,34 +4590,18 @@ async def process_comments_link_input(message: types.Message, state: FSMContext)
     await state.clear()
     req_key = f"cm_{message.from_user.id}_{int(datetime.now().timestamp())}"
     comments_pending_requests[req_key] = parsed
+    range_mode = "post" if parsed["post_id"] else "all"
 
-    if parsed["post_id"]:
-        pid = parsed["post_id"]
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"Быстрый сбор (пост #{pid})", callback_data=f"comments_mode:{req_key}:fast:post")],
-            [InlineKeyboardButton(text=f"Каналы + Био + Живые (пост #{pid})", callback_data=f"comments_mode:{req_key}:channels:post")],
-            [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
-        ])
-        desc = f"Распознан конкретный пост <b>#{pid}</b>."
-    else:
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [
-                InlineKeyboardButton(text="Быстро: 10 постов", callback_data=f"comments_mode:{req_key}:fast:recent10"),
-                InlineKeyboardButton(text="Быстро: Весь чат", callback_data=f"comments_mode:{req_key}:fast:all")
-            ],
-            [
-                InlineKeyboardButton(text="Каналы+Био: 10 постов", callback_data=f"comments_mode:{req_key}:channels:recent10"),
-                InlineKeyboardButton(text="Каналы+Био: Весь чат", callback_data=f"comments_mode:{req_key}:channels:all")
-            ],
-            [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
-        ])
-        desc = "Выберите режим и диапазон сбора:"
-
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Быстрый сбор (только юзеры)", callback_data=f"comments_mode:{req_key}:fast:{range_mode}")],
+        [InlineKeyboardButton(text="Сбор + каналы, Био и Живые", callback_data=f"comments_mode:{req_key}:channels:{range_mode}")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
+    ])
     await message.answer(
         f"<b>Цель:</b> <code>{html.escape(text)}</code>\n\n"
-        f"{desc}\n"
-        "• <b>Быстро</b> — только живые и неактивные @username / ID (удалённые и боты сразу отсеиваются).\n"
-        "• <b>Каналы+Био</b> — проверяет живых на личный канал, ссылки в Био и открытость комментариев в их каналах.",
+        "Выберите режим сбора:\n"
+        "• <b>Быстрый сбор</b> — только юзеры (живые и неактивные, без ботов и удалённых).\n"
+        "• <b>Сбор + каналы, Био и Живые</b> — проверяет живых на канал в профиле, ссылки в Био и открытость комментариев.",
         reply_markup=kb,
         parse_mode="HTML"
     )
@@ -4695,7 +4680,6 @@ async def _resolve_entity_on_client(client: TelegramClient, parsed: dict):
 
 
 def _is_user_alive(u: User) -> tuple[bool, bool]:
-    """Возвращает (is_alive, is_premium). Удалённые и боты отсеиваются заранее."""
     is_pro = bool(getattr(u, 'premium', False))
     st = getattr(u, 'status', None)
     if isinstance(st, (UserStatusOnline, UserStatusRecently, UserStatusLastWeek)):
@@ -4729,7 +4713,6 @@ def _format_user_disp(u: User) -> str:
 
 
 def _extract_bio_refs(about_text: str, own_username: Optional[str] = None) -> tuple[List[str], List[str]]:
-    """Возвращает (tg_slugs_for_resolve, direct_links_or_invites)."""
     if not about_text:
         return [], []
     own_low = (own_username or "").strip().lstrip("@").lower()
@@ -4759,30 +4742,6 @@ def _extract_bio_refs(about_text: str, own_username: Optional[str] = None) -> tu
             slugs.append(slug)
 
     return slugs, invites_or_other
-
-
-async def _switch_pool_client(current_client: Optional[TelegramClient], should_disconnect: bool, tried_acc_ids: set, preferred_user_id: int):
-    for row in get_shared_pool_accounts(preferred_owner_id=preferred_user_id):
-        alt_id, alt_phone, alt_sess, _, alt_fn, alt_ln, alt_un, alt_em, _, _, _ = row
-        if alt_id in tried_acc_ids or alt_em == '[ERR]':
-            continue
-        tried_acc_ids.add(alt_id)
-        alt_client = await _connect_telethon_with_fallback(alt_sess)
-        if not alt_client:
-            continue
-        try:
-            if await alt_client.is_user_authorized():
-                if should_disconnect and current_client:
-                    try: await current_client.disconnect()
-                    except Exception: pass
-                update_account_last_used(alt_id)
-                alt_label = format_account_display_name(alt_phone, alt_fn, alt_ln, alt_un)
-                return alt_client, True, alt_id, alt_label
-        except Exception:
-            pass
-        try: await alt_client.disconnect()
-        except Exception: pass
-    return None, should_disconnect, None, None
 
 
 async def _inspect_channel_cached(
@@ -4850,19 +4809,18 @@ async def _scan_users_and_channels(
         [InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_comments:{task_key}")]
     ])
 
-    open_rows = []          # (u_disp, ch_link, ch_title, subs, src_tag)
-    closed_rows = []        # (u_disp, ch_link, ch_title, subs, src_tag)
-    bio_contacts = []       # (u_disp, contact_str)
+    open_rows = []
+    closed_rows = []
+    bio_contacts = []
     seen_user_ch_pairs = set()
 
     ch_cache: Dict[str, dict] = {}
-    bio_slug_cache: Dict[str, tuple] = {}  # slug_low -> ("channel", info_dict) | ("contact", "@slug") | ("none", None)
+    bio_slug_cache: Dict[str, tuple] = {}
 
     checked_count = 0
     tried_acc_ids = {acc_id}
     last_ui_ts = asyncio.get_event_loop().time()
 
-    # Сначала проверяем каналы тех, кто комментировал прямо от имени канала
     for ch_obj in sender_channels.values():
         if not active_comments_tasks.get(task_key, False):
             break
@@ -4907,7 +4865,6 @@ async def _scan_users_and_channels(
             full_res = await parser_client(GetFullUserRequest(target_inp))
             full_u = getattr(full_res, 'full_user', None)
 
-            # 1) Личный канал в профиле
             p_ch_id = getattr(full_u, 'personal_channel_id', None) if full_u else None
             if p_ch_id:
                 ch_obj = next((c for c in getattr(full_res, 'chats', []) if getattr(c, 'id', None) == p_ch_id), None)
@@ -4932,7 +4889,6 @@ async def _scan_users_and_channels(
                         else:
                             closed_rows.append(row)
 
-            # 2) Ссылки и контакты из Био (about)
             about_text = getattr(full_u, 'about', '') or ''
             if about_text:
                 slugs, invite_links = _extract_bio_refs(about_text, own_username=getattr(u, 'username', None))
@@ -5126,7 +5082,7 @@ async def run_comments_collection(
 
     parser_client, should_disconnect, acc_info = await get_parser_client_with_info(actor.id)
     if not parser_client:
-        await status_msg.edit_text("<b>Ошибка подключения: нет доступных аккаунтов в общем пуле.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
+        await status_msg.edit_text("<b>Ошибка подключения: нет доступных аккаунтов в общем пуле.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
         return
 
     acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
@@ -5276,12 +5232,9 @@ async def run_comments_collection(
             except Exception: pass
             return
 
-        # Сбор по каналу / посту / группе
         await status_msg.edit_text("Вступаю и собираю аудиторию...")
         try: await parser_client(JoinChannelRequest(channel=channel))
         except Exception: pass
-
-        is_broadcast = bool(getattr(channel, 'broadcast', False))
 
         if range_mode == "post" and post_id:
             await status_msg.edit_text(f"Сбор комментаторов под постом #{post_id}...")
@@ -5291,45 +5244,7 @@ async def run_comments_collection(
                         _register_sender(comment.sender)
             except Exception as e:
                 print(f"[post #{post_id} comments error] {e}")
-
-        elif range_mode == "recent10":
-            if is_broadcast:
-                await status_msg.edit_text("Сбор комментаторов под последними 10 постами...")
-                post_ids = []
-                try:
-                    async for post in parser_client.iter_messages(channel, limit=20):
-                        if post and not getattr(post, 'action', None):
-                            post_ids.append(post.id)
-                            if len(post_ids) >= 10:
-                                break
-                except Exception:
-                    pass
-                for p_idx, pid in enumerate(post_ids, start=1):
-                    try:
-                        await status_msg.edit_text(
-                            f"Сбор комментаторов: пост <b>{p_idx}/{len(post_ids)}</b> (собрано живых: {len(alive_users)})...",
-                            parse_mode="HTML"
-                        )
-                    except Exception:
-                        pass
-                    try:
-                        async for comment in parser_client.iter_messages(channel, reply_to=pid, limit=500):
-                            if comment and comment.sender:
-                                _register_sender(comment.sender)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.3)
-            else:
-                await status_msg.edit_text("Сбор активных из последних 300 сообщений чата...")
-                try:
-                    async for msg_item in parser_client.iter_messages(channel, limit=300):
-                        if msg_item and msg_item.sender:
-                            _register_sender(msg_item.sender)
-                except Exception:
-                    pass
-
         else:
-            # Весь чат (all)
             try:
                 async for user in parser_client.iter_participants(channel, limit=5000):
                     _register_sender(user)
@@ -5353,7 +5268,7 @@ async def run_comments_collection(
                                 _register_sender(comment.sender)
                     except Exception:
                         pass
-                elif not is_broadcast:
+                else:
                     try:
                         async for msg_item in parser_client.iter_messages(channel, limit=5000):
                             if msg_item and msg_item.sender:
@@ -5378,7 +5293,7 @@ async def run_comments_collection(
                 parser_client, should_disconnect, acc_id, acc_label, actor.id, alive_users, sender_channels, status_msg, task_key
             )
 
-        range_label = {"post": f"пост #{post_id}", "recent10": "10 постов", "all": "весь чат"}.get(range_mode, range_mode)
+        range_label = "конкретный пост" if range_mode == "post" else "весь чат"
         await notify_admin(
             actor,
             f"Сбор комментариев ({range_label})",
@@ -5419,7 +5334,7 @@ async def run_comments_collection(
         if should_disconnect and parser_client:
             try: await parser_client.disconnect()
             except Exception: pass
-# =========================================================
+                # =========================================================
 # МАССЛУКИНГ СТОРИС
 # =========================================================
 
@@ -5496,8 +5411,484 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
         if should_disconnect:
             await client.disconnect()
 
+
 # =========================================================
-# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО (с POT-провайдером для YouTube)
+# ПОИСК КАНАЛОВ И ЧАТОВ ПО СЛОВУ / ГОРОДУ (КАК OKSEARCH)
+# =========================================================
+
+from telethon.tl.functions.contacts import SearchRequest as TgContactsSearchRequest
+try:
+    from telethon.tl.functions.channels import GetChannelRecommendationsRequest
+except ImportError:
+    GetChannelRecommendationsRequest = None
+
+
+class ChannelSearchSG(StatesGroup):
+    waiting_for_keyword = State()
+
+
+tg_search_sessions: Dict[str, dict] = {}
+active_tg_search_tasks: Dict[str, bool] = {}
+
+
+def _translit_ru_to_lat(text: str) -> str:
+    table = {
+        'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
+        'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
+        'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
+        'ф': 'f', 'х': 'h', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'sch',
+        'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya'
+    }
+    return "".join(table.get(ch, ch) for ch in text.lower())
+
+
+def _build_search_queries(keyword: str) -> List[str]:
+    q = keyword.strip()
+    q_low = q.lower()
+    lat = _translit_ru_to_lat(q_low)
+    suffixes = [
+        "", "новости", "чат", "подслушано", "афиша", "авто", "барахолка",
+        "объявления", "работа", "чп", "live", "типичный", "сегодня",
+        "жизнь", "знакомства", "недвижимость", "отзывы", "услуги", "24", "топ"
+    ]
+    queries = []
+    for s in suffixes:
+        queries.append(q if not s else f"{q} {s}")
+    if lat and lat != q_low:
+        queries.append(lat)
+        queries.append(f"{lat} news")
+        queries.append(f"{lat} chat")
+    return list(dict.fromkeys(queries))
+
+
+def _filter_tg_search_items(items: List[dict], flt: str) -> List[dict]:
+    if flt == "channels":
+        return [x for x in items if not x["is_chat"]]
+    if flt == "chats":
+        return [x for x in items if x["is_chat"]]
+    if flt == "open_comments":
+        return [x for x in items if (not x["is_chat"]) and x["comments_open"]]
+    return items
+
+
+def _render_tg_search_page(search_key: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    sess = tg_search_sessions.get(search_key)
+    if not sess:
+        return "Результаты поиска устарели. Выполните поиск заново.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+
+    all_items = sess["items"]
+    flt = sess.get("filter", "all")
+    filtered = _filter_tg_search_items(all_items, flt)
+
+    per_page = 10
+    total = len(filtered)
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(0, min(page, total_pages - 1))
+    sess["page"] = page
+
+    slice_items = filtered[page * per_page:(page + 1) * per_page]
+
+    cnt_all = len(all_items)
+    cnt_ch = sum(1 for x in all_items if not x["is_chat"])
+    cnt_chat = sum(1 for x in all_items if x["is_chat"])
+    cnt_open = sum(1 for x in all_items if (not x["is_chat"]) and x["comments_open"])
+
+    flt_titles = {
+        "all": "Все",
+        "channels": "Только каналы",
+        "chats": "Только чаты",
+        "open_comments": "С открытыми комментариями",
+    }
+
+    lines = [
+        f"<b>Поиск:</b> <code>{html.escape(sess['query'])}</code>",
+        f"Фильтр: <b>{flt_titles.get(flt, 'Все')}</b> | Найдено: <b>{total}</b> | Стр. <b>{page + 1}/{total_pages}</b>\n"
+    ]
+
+    if not slice_items:
+        lines.append("<i>По этому фильтру ничего не найдено.</i>")
+    else:
+        for idx, item in enumerate(slice_items, start=page * per_page + 1):
+            kind = "Чат" if item["is_chat"] else "Канал"
+            subs_s = f"{item['subs']:,}".replace(",", " ") if item["subs"] else "0"
+            if item["is_chat"]:
+                comm_s = "Чат"
+            else:
+                comm_s = "Комм: Откр." if item["comments_open"] else "Комм: Закр."
+            title_esc = html.escape(item["title"][:60] or item["username"])
+            link = item["link"]
+            contact_part = f" | {html.escape(item['contacts'])}" if item["contacts"] else ""
+            lines.append(
+                f"{idx}. <a href=\"{link}\"><b>{title_esc}</b></a>\n"
+                f"    {kind} | {subs_s} подп. | {comm_s}{contact_part}"
+            )
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="<< Назад", callback_data=f"tg_s_page:{search_key}:{page - 1}"))
+    nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="tg_s_noop"))
+    if page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton(text="Вперед >>", callback_data=f"tg_s_page:{search_key}:{page + 1}"))
+
+    kb_rows = []
+    if total > per_page:
+        kb_rows.append(nav_row)
+
+    kb_rows.append([
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'all' else ''}Все ({cnt_all})", callback_data=f"tg_s_filt:{search_key}:all"),
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'channels' else ''}Каналы ({cnt_ch})", callback_data=f"tg_s_filt:{search_key}:channels")
+    ])
+    kb_rows.append([
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'chats' else ''}Чаты ({cnt_chat})", callback_data=f"tg_s_filt:{search_key}:chats"),
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'open_comments' else ''}Откр. комм ({cnt_open})", callback_data=f"tg_s_filt:{search_key}:open_comments")
+    ])
+    kb_rows.append([
+        InlineKeyboardButton(text="Скачать .txt", callback_data=f"tg_s_txt:{search_key}"),
+        InlineKeyboardButton(text="Новый поиск", callback_data="menu:tg_search")
+    ])
+    kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+@dp.callback_query(F.data == "menu:tg_search")
+async def start_tg_channel_search(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback): return
+    await state.set_state(ChannelSearchSG.waiting_for_keyword)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Поиск каналов и чатов Telegram</b>\n\n"
+        "Введите город или любое ключевое слово (например: <code>Брянск</code>):",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data.startswith("stop_tg_search:"))
+async def stop_tg_channel_search_callback(callback: types.CallbackQuery):
+    task_key = callback.data.split(":", 1)[1]
+    if task_key in active_tg_search_tasks:
+        active_tg_search_tasks[task_key] = False
+        await callback.answer("Останавливаю и показываю найденное...", show_alert=True)
+    else:
+        await callback.answer("Поиск уже завершён")
+
+
+@dp.callback_query(F.data == "tg_s_noop")
+async def tg_search_noop_callback(callback: types.CallbackQuery):
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tg_s_page:"))
+async def tg_search_page_callback(callback: types.CallbackQuery):
+    if not await check_access(callback): return
+    await callback.answer()
+    _, search_key, page_s = callback.data.split(":")
+    text, kb = _render_tg_search_page(search_key, int(page_s))
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except TelegramBadRequest:
+        pass
+
+
+@dp.callback_query(F.data.startswith("tg_s_filt:"))
+async def tg_search_filter_callback(callback: types.CallbackQuery):
+    if not await check_access(callback): return
+    await callback.answer()
+    _, search_key, flt = callback.data.split(":")
+    sess = tg_search_sessions.get(search_key)
+    if sess:
+        sess["filter"] = flt
+    text, kb = _render_tg_search_page(search_key, 0)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except TelegramBadRequest:
+        pass
+
+
+@dp.callback_query(F.data.startswith("tg_s_txt:"))
+async def tg_search_export_txt_callback(callback: types.CallbackQuery):
+    if not await check_access(callback): return
+    await callback.answer()
+    search_key = callback.data.split(":", 1)[1]
+    sess = tg_search_sessions.get(search_key)
+    if not sess or not sess["items"]:
+        await callback.answer("Нет данных для выгрузки", show_alert=True)
+        return
+
+    filtered = _filter_tg_search_items(sess["items"], sess.get("filter", "all"))
+    if not filtered:
+        await callback.answer("По текущему фильтру пусто", show_alert=True)
+        return
+
+    str_rows = []
+    for x in filtered:
+        kind = "Чат" if x["is_chat"] else "Канал"
+        subs_s = f"{x['subs']} подп."
+        comm_s = "чат" if x["is_chat"] else ("откр. комм" if x["comments_open"] else "закр. комм")
+        title_s = re.sub(r'\s+', ' ', x["title"] or "").strip()
+        cont_s = x["contacts"] or "-"
+        str_rows.append((x["link"], kind, subs_s, comm_s, cont_s, title_s))
+
+    max_l = max(len(r[0]) for r in str_rows)
+    max_k = max(len(r[1]) for r in str_rows)
+    max_s = max(len(r[2]) for r in str_rows)
+    max_c = max(len(r[3]) for r in str_rows)
+    max_ct = max(len(r[4]) for r in str_rows)
+
+    out_lines = [
+        f"Поиск по запросу: {sess['query']} | Фильтр: {sess.get('filter', 'all')} | Всего: {len(filtered)}",
+        ""
+    ]
+    for l, k, s, c, ct, t in str_rows:
+        out_lines.append(f"{l:<{max_l}} | {k:<{max_k}} | {s:<{max_s}} | {c:<{max_c}} | {ct:<{max_ct}} | {t}")
+
+    out_lines.append("")
+    out_lines.append(f"Только ссылки ({len(filtered)}):")
+    for x in filtered:
+        out_lines.append(x["link"])
+
+    doc = BufferedInputFile("\n".join(out_lines).encode("utf-8"), filename=f"search_{search_key}.txt")
+    await callback.message.answer_document(doc, caption=f"Выгрузка по запросу <b>{html.escape(sess['query'])}</b> ({len(filtered)} шт.)", parse_mode="HTML")
+
+
+@dp.message(ChannelSearchSG.waiting_for_keyword, F.text)
+async def process_tg_search_keyword(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        await state.clear()
+        return
+    keyword = message.text.strip()
+    if len(keyword) < 2:
+        await message.answer("Введите слово длиной хотя бы 2 символа:")
+        return
+    await state.clear()
+    status_msg = await message.answer(f"Запуск поиска по запросу <code>{html.escape(keyword)}</code>...", parse_mode="HTML")
+    asyncio.create_task(run_tg_keyword_search(message, message.from_user, keyword, status_msg))
+
+
+async def run_tg_keyword_search(message_target: types.Message, actor: types.User, keyword: str, status_msg: types.Message):
+    client, should_disconnect, acc_info = await get_parser_client_with_info(actor.id)
+    if not client:
+        await status_msg.edit_text("<b>Ошибка: нет доступных аккаунтов в общем пуле.</b>", parse_mode="HTML")
+        return
+
+    acc_label = acc_info.get("label", "Неизвестный аккаунт") if acc_info else "Неизвестный аккаунт"
+    acc_id = acc_info.get("id") if acc_info else None
+    search_key = f"s_{actor.id}_{int(datetime.now().timestamp())}"
+    active_tg_search_tasks[search_key] = True
+    stop_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Стоп и показать найденное", callback_data=f"stop_tg_search:{search_key}")]
+    ])
+
+    queries = _build_search_queries(keyword)
+    q_low = keyword.strip().lower()
+    lat_low = _translit_ru_to_lat(q_low)
+    found_chats: Dict[int, Channel] = {}
+    tried_acc_ids = {acc_id}
+
+    try:
+        for idx, sub_q in enumerate(queries):
+            if not active_tg_search_tasks.get(search_key, False):
+                break
+            try:
+                res = await client(TgContactsSearchRequest(q=sub_q, limit=100))
+                for ch in getattr(res, "chats", []) or []:
+                    if isinstance(ch, Channel) and getattr(ch, "username", None):
+                        if ch.id not in found_chats:
+                            found_chats[ch.id] = ch
+            except FloodWaitError as fw:
+                if fw.seconds <= 15:
+                    await asyncio.sleep(fw.seconds + 1)
+                    try:
+                        res = await client(TgContactsSearchRequest(q=sub_q, limit=100))
+                        for ch in getattr(res, "chats", []) or []:
+                            if isinstance(ch, Channel) and getattr(ch, "username", None):
+                                found_chats.setdefault(ch.id, ch)
+                    except Exception:
+                        pass
+                else:
+                    new_c, new_sd, new_id, new_lbl = await _switch_pool_client(client, should_disconnect, tried_acc_ids, actor.id)
+                    if new_c:
+                        client, should_disconnect, acc_id, acc_label = new_c, new_sd, new_id, new_lbl
+                    else:
+                        break
+            except Exception as e:
+                print(f"[SearchRequest '{sub_q}'] {e}")
+
+            if (idx + 1) % 3 == 0 or idx == len(queries) - 1:
+                try:
+                    await status_msg.edit_text(
+                        f"<b>Этап 1/2: Глобальный поиск «{html.escape(keyword)}»</b>\n\n"
+                        f"Запросов: <b>{idx + 1} / {len(queries)}</b>\n"
+                        f"Найдено каналов/чатов: <b>{len(found_chats)}</b>",
+                        reply_markup=stop_kb,
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(random.uniform(0.75, 1.15))
+
+        if GetChannelRecommendationsRequest and active_tg_search_tasks.get(search_key, False) and found_chats:
+            seed_channels = [
+                ch for ch in found_chats.values()
+                if getattr(ch, "broadcast", False)
+                and (q_low in (ch.title or "").lower() or q_low in (ch.username or "").lower() or (lat_low and lat_low in (ch.username or "").lower()))
+            ]
+            seed_channels.sort(key=lambda c: getattr(c, "participants_count", 0) or 0, reverse=True)
+            for s_idx, seed_ch in enumerate(seed_channels[:8]):
+                if not active_tg_search_tasks.get(search_key, False):
+                    break
+                try:
+                    rec_res = await client(GetChannelRecommendationsRequest(channel=seed_ch))
+                    for r_ch in getattr(rec_res, "chats", []) or []:
+                        if isinstance(r_ch, Channel) and getattr(r_ch, "username", None):
+                            t_low = (r_ch.title or "").lower()
+                            u_low = (r_ch.username or "").lower()
+                            if q_low in t_low or q_low in u_low or (lat_low and (lat_low in t_low or lat_low in u_low)):
+                                found_chats.setdefault(r_ch.id, r_ch)
+                    await asyncio.sleep(0.5)
+                except FloodWaitError as fw:
+                    if fw.seconds <= 10:
+                        await asyncio.sleep(fw.seconds + 1)
+                    else:
+                        break
+                except Exception:
+                    pass
+
+        if not found_chats:
+            await notify_admin(actor, "Поиск каналов/чатов", target=keyword, account_label=acc_label, details="Ничего не найдено (0)", acc_id=acc_id)
+            await status_msg.edit_text(f"По запросу <b>{html.escape(keyword)}</b> публичных каналов/чатов не найдено.", parse_mode="HTML")
+            return
+
+        candidates_sorted = sorted(
+            found_chats.values(),
+            key=lambda c: getattr(c, "participants_count", 0) or 0,
+            reverse=True
+        )
+        to_inspect = candidates_sorted[:80]
+        rest_channels = candidates_sorted[80:]
+
+        items = []
+        last_ui_ts = asyncio.get_event_loop().time()
+        for c_idx, ch in enumerate(to_inspect):
+            if not active_tg_search_tasks.get(search_key, False):
+                for rem_ch in candidates_sorted[c_idx:]:
+                    un = getattr(rem_ch, "username", "")
+                    items.append({
+                        "id": rem_ch.id,
+                        "title": getattr(rem_ch, "title", "") or un,
+                        "username": un,
+                        "link": f"https://t.me/{un}",
+                        "subs": int(getattr(rem_ch, "participants_count", 0) or 0),
+                        "is_chat": not bool(getattr(rem_ch, "broadcast", False)),
+                        "comments_open": False,
+                        "contacts": "",
+                    })
+                break
+
+            un = getattr(ch, "username", "")
+            is_chat = not bool(getattr(ch, "broadcast", False))
+            subs = int(getattr(ch, "participants_count", 0) or 0)
+            comments_open = False
+            contacts_str = ""
+            title = getattr(ch, "title", "") or un
+
+            try:
+                full_res = await client(GetFullChannelRequest(ch))
+                full_chat = full_res.full_chat
+                subs = int(getattr(full_chat, "participants_count", 0) or subs)
+                comments_open = bool(getattr(full_chat, "linked_chat_id", None))
+                about = getattr(full_chat, "about", "") or ""
+                if about:
+                    slugs, invites = _extract_bio_refs(about, own_username=un)
+                    c_list = [f"@{s}" for s in slugs[:2]] + invites[:1]
+                    contacts_str = ", ".join(c_list)
+            except FloodWaitError as fw:
+                if fw.seconds <= 12:
+                    await asyncio.sleep(fw.seconds + 1)
+                else:
+                    new_c, new_sd, new_id, new_lbl = await _switch_pool_client(client, should_disconnect, tried_acc_ids, actor.id)
+                    if new_c:
+                        client, should_disconnect, acc_id, acc_label = new_c, new_sd, new_id, new_lbl
+            except Exception:
+                pass
+
+            items.append({
+                "id": ch.id,
+                "title": re.sub(r'\s+', ' ', title).strip(),
+                "username": un,
+                "link": f"https://t.me/{un}",
+                "subs": subs,
+                "is_chat": is_chat,
+                "comments_open": comments_open,
+                "contacts": contacts_str,
+            })
+
+            now_ts = asyncio.get_event_loop().time()
+            if now_ts - last_ui_ts >= 2.5 or c_idx == len(to_inspect) - 1:
+                last_ui_ts = now_ts
+                try:
+                    await status_msg.edit_text(
+                        f"<b>Этап 2/2: Проверка подписчиков и комментов...</b>\n\n"
+                        f"Проверено: <b>{c_idx + 1} / {len(to_inspect)}</b> (всего найдено: {len(candidates_sorted)})",
+                        reply_markup=stop_kb,
+                        parse_mode="HTML"
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(0.25)
+
+        if active_tg_search_tasks.get(search_key, False):
+            for rem_ch in rest_channels:
+                un = getattr(rem_ch, "username", "")
+                items.append({
+                    "id": rem_ch.id,
+                    "title": re.sub(r'\s+', ' ', getattr(rem_ch, "title", "") or un).strip(),
+                    "username": un,
+                    "link": f"https://t.me/{un}",
+                    "subs": int(getattr(rem_ch, "participants_count", 0) or 0),
+                    "is_chat": not bool(getattr(rem_ch, "broadcast", False)),
+                    "comments_open": False,
+                    "contacts": "",
+                })
+
+        items.sort(key=lambda x: x["subs"], reverse=True)
+        tg_search_sessions[search_key] = {
+            "query": keyword,
+            "owner_id": actor.id,
+            "items": items,
+            "filter": "all",
+            "page": 0,
+        }
+
+        await notify_admin(
+            actor,
+            "Поиск каналов/чатов",
+            target=keyword,
+            account_label=acc_label,
+            details=f"Найдено всего: {len(items)} (с откр. комментами: {sum(1 for x in items if not x['is_chat'] and x['comments_open'])})",
+            acc_id=acc_id
+        )
+
+        text, kb = _render_tg_search_page(search_key, 0)
+        await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except Exception as e:
+        await notify_admin(actor, "Ошибка поиска каналов/чатов", target=keyword, account_label=acc_label, details=str(e), acc_id=acc_id)
+        try:
+            await status_msg.edit_text(f"Ошибка поиска: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        except Exception:
+            pass
+    finally:
+        active_tg_search_tasks.pop(search_key, None)
+        if should_disconnect and client:
+            try: await client.disconnect()
+            except Exception: pass
+
+
+# =========================================================
+# УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО
 # =========================================================
 
 SUPPORTED_VIDEO_DOMAINS = [
@@ -5651,7 +6042,6 @@ async def optimize_and_compress_video(input_path: str) -> str:
 
 
 def _build_youtube_extractor_args():
-    """Аргументы для yt-dlp — клиенты, понимающие cookies и POT."""
     args = {'youtube': {'player_client': ['web', 'tv', 'mweb']}}
     if POT_PROVIDER_URL:
         args['youtubepot-bgutilhttp'] = {'base_url': POT_PROVIDER_URL}
@@ -6338,5 +6728,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-
