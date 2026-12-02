@@ -4516,12 +4516,61 @@ async def process_comments_link_input(message: types.Message, state: FSMContext)
     await process_channel(message)
 
 
+def _extract_tg_target(raw_text: str) -> str:
+    s = raw_text.strip()
+    s = re.sub(r'^https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/', '', s, flags=re.IGNORECASE)
+    s = re.sub(r'^(t\.me|telegram\.me|telegram\.dog)/', '', s, flags=re.IGNORECASE)
+    if s.lower().startswith("s/"):
+        s = s[2:]
+    return s.lstrip("@").split("/")[0].split("?")[0].strip()
+
+
+async def _resolve_entity_on_client(client: TelegramClient, text: str, clean_username: str):
+    if "+" in text or "joinchat/" in text:
+        invite_hash = (
+            text.split("+")[-1].split("?")[0].split("/")[0].strip()
+            if "+" in text
+            else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
+        )
+        try:
+            res = await client(ImportChatInviteRequest(invite_hash))
+            return res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
+        except UserAlreadyParticipantError:
+            check = await client(CheckChatInviteRequest(invite_hash))
+            return getattr(check, 'chat', None)
+
+    last_err = None
+    try:
+        res = await client(ResolveUsernameRequest(clean_username))
+        if getattr(res, 'chats', None):
+            return res.chats[0]
+        if getattr(res, 'users', None):
+            return res.users[0]
+    except Exception as e:
+        last_err = e
+        print(f"[ResolveUsernameRequest '{clean_username}'] {type(e).__name__}: {e}")
+
+    for variant in (clean_username, f"@{clean_username}", text):
+        try:
+            ent = await client.get_entity(variant)
+            if ent:
+                return ent
+        except Exception as e:
+            last_err = e
+
+    if last_err:
+        raise last_err
+    raise ValueError(f'No user has "{clean_username}" as username')
+
+
 async def process_channel(message: types.Message):
     text = message.text.strip()
     if not (
         text.startswith("https://t.me/")
         or text.startswith("http://t.me/")
         or text.startswith("t.me/")
+        or text.startswith("https://telegram.me/")
+        or text.startswith("telegram.me/")
         or text.startswith("@")
         or text.startswith("+")
         or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)
@@ -4529,46 +4578,94 @@ async def process_channel(message: types.Message):
         await message.answer("Некорректная ссылка. Попробуйте снова.")
         return
     if not await check_access(message): return
+
+    clean_username = _extract_tg_target(text)
+    if not ("+" in text or "joinchat/" in text) and re.search(r'[а-яА-ЯёЁ]', clean_username):
+        await message.answer(
+            f"<b>Ошибка в ссылке:</b> в юзернейме <code>{html.escape(clean_username)}</code> есть русские буквы (кириллица).\n"
+            "Юзернеймы в Telegram бывают только на латинице.",
+            parse_mode="HTML"
+        )
+        return
+
     status_msg = await message.answer("Анализ ссылки...")
     parser_client, should_disconnect, acc_info = await get_parser_client_with_info(message.from_user.id)
     if not parser_client:
         await status_msg.edit_text("<b>Ошибка подключения: нет доступных аккаунтов в общем пуле.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
         return
+
     acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
     acc_id = acc_info.get('id') if acc_info else None
+
     try:
         channel = None
-        if "+" in text or "joinchat/" in text:
-            invite_hash = text.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in text else text.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
-            try:
-                res = await parser_client(ImportChatInviteRequest(invite_hash))
-                channel = res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
-            except UserAlreadyParticipantError:
-                check = await parser_client(CheckChatInviteRequest(invite_hash))
-                channel = getattr(check, 'chat', None)
-            except (InviteHashInvalidError, InviteHashExpiredError):
-                await status_msg.edit_text("Недействительная ссылка-приглашение.")
-                if should_disconnect: await parser_client.disconnect()
-                return
-        if not channel:
-            clean_username = text.split("t.me/")[-1].lstrip("@").split("/")[0].split("?")[0].strip()
-            try:
-                res = await parser_client(ResolveUsernameRequest(clean_username))
-                if getattr(res, 'chats', None):
-                    channel = res.chats[0]
-                elif getattr(res, 'users', None):
-                    channel = res.users[0]
-            except Exception: pass
-            if not channel:
-                try: channel = await parser_client.get_entity(clean_username)
-                except Exception:
-                    try: channel = await parser_client.get_entity(f"@{clean_username}")
-                    except Exception:
-                        channel = await parser_client.get_entity(text)
-        if not channel:
-            await status_msg.edit_text("Не удалось найти цель.")
-            if should_disconnect: await parser_client.disconnect()
+        resolve_errors = []
+        try:
+            channel = await _resolve_entity_on_client(parser_client, text, clean_username)
+        except (InviteHashInvalidError, InviteHashExpiredError):
+            await status_msg.edit_text("Недействительная или истекшая ссылка-приглашение.")
             return
+        except Exception as e:
+            resolve_errors.append(f"{acc_label}: {type(e).__name__}: {e}")
+
+        # Если первый аккаунт пула не смог найти канал (FloodWait, рег. блок и т.д.) — пробуем другие аккаунты пула
+        if not channel and not ("+" in text or "joinchat/" in text):
+            tried_ids = {acc_id}
+            extra_rows = get_shared_pool_accounts(preferred_owner_id=message.from_user.id)
+            attempts = 0
+            for row in extra_rows:
+                if attempts >= 4:
+                    break
+                alt_id, alt_phone, alt_sess, _, alt_fn, alt_ln, alt_un, alt_em, _, _, _ = row
+                if alt_id in tried_ids or alt_em == '[ERR]':
+                    continue
+                tried_ids.add(alt_id)
+                attempts += 1
+                alt_client = await _connect_telethon_with_fallback(alt_sess)
+                if not alt_client:
+                    continue
+                try:
+                    if not await alt_client.is_user_authorized():
+                        update_account_status_in_db(alt_id, '[ERR]')
+                        await alt_client.disconnect()
+                        continue
+                    alt_ent = await _resolve_entity_on_client(alt_client, text, clean_username)
+                    if alt_ent:
+                        if should_disconnect and parser_client:
+                            try: await parser_client.disconnect()
+                            except Exception: pass
+                        parser_client = alt_client
+                        should_disconnect = True
+                        acc_id = alt_id
+                        acc_label = format_account_display_name(alt_phone, alt_fn, alt_ln, alt_un)
+                        update_account_last_used(alt_id)
+                        channel = alt_ent
+                        break
+                except Exception as e:
+                    resolve_errors.append(f"{alt_phone}: {type(e).__name__}: {e}")
+                try:
+                    await alt_client.disconnect()
+                except Exception:
+                    pass
+
+        if not channel:
+            err_detail = resolve_errors[-1] if resolve_errors else "Цель не найдена"
+            await notify_admin(
+                message.from_user,
+                "Ошибка поиска канала/профиля",
+                target=text,
+                account_label=acc_label,
+                details=err_detail,
+                acc_id=acc_id
+            )
+            await status_msg.edit_text(
+                f"<b>Не удалось открыть:</b> <code>{html.escape(clean_username or text)}</code>\n\n"
+                f"Причина: <code>{html.escape(err_detail)}</code>\n"
+                "<i>Проверьте, что юзернейм публичный и написан без опечаток (либо отправьте инвайт-ссылку t.me/+...).</i>",
+                parse_mode="HTML"
+            )
+            return
+
         if isinstance(channel, User):
             await status_msg.edit_text("Сканирование дарителей подарков...")
             usernames, user_ids = set(), set()
@@ -4608,7 +4705,6 @@ async def process_channel(message: types.Message):
             )
             if not usernames and not user_ids:
                 await status_msg.edit_text("У этого профиля нет открытых подарков.")
-                if should_disconnect: await parser_client.disconnect()
                 return
             content = "\n".join(sorted(usernames))
             if usernames and user_ids: content += "\n\n"
@@ -4617,8 +4713,8 @@ async def process_channel(message: types.Message):
             preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
             await message.answer_document(doc, caption=f"<b>Дарители подарков ({total}):</b>\n\n<pre>{html.escape(preview_text)}</pre>", parse_mode="HTML")
             await status_msg.delete()
-            if should_disconnect: await parser_client.disconnect()
             return
+
         await status_msg.edit_text("Вступаю в канал/чат...")
         try: await parser_client(JoinChannelRequest(channel=channel))
         except Exception: pass
@@ -4663,7 +4759,6 @@ async def process_channel(message: types.Message):
         )
         if not usernames and not user_ids:
             await status_msg.edit_text("Участники не найдены.")
-            if should_disconnect: await parser_client.disconnect()
             return
         content = "\n".join(sorted(usernames))
         if usernames and user_ids: content += "\n\n"
@@ -4683,8 +4778,8 @@ async def process_channel(message: types.Message):
         await status_msg.edit_text(f"Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
     finally:
         if should_disconnect and parser_client:
-            await parser_client.disconnect()
-
+            try: await parser_client.disconnect()
+            except Exception: pass
 
 # =========================================================
 # МАССЛУКИНГ СТОРИС
