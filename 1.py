@@ -33,7 +33,7 @@ from telethon import TelegramClient
 from telethon.tl.functions.channels import JoinChannelRequest, GetFullChannelRequest, InviteToChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest, CheckChatInviteRequest, AddChatUserRequest
 from telethon.tl.functions.contacts import ImportContactsRequest, DeleteContactsRequest, GetContactsRequest, AddContactRequest, ResolveUsernameRequest, ResetSavedRequest
-from telethon.tl.functions.users import GetUsersRequest
+from telethon.tl.functions.users import GetUsersRequest , GetFullUserRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.account import UpdateProfileRequest, UpdateUsernameRequest
 from telethon.tl.functions.photos import UploadProfilePhotoRequest
@@ -4497,8 +4497,12 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
 
 
 # =========================================================
-# СБОР КОММЕНТАРИЕВ (С ОБЩИМ ПУЛОМ И УВЕДОМЛЕНИЕМ АДМИНУ)
+# СБОР КОММЕНТАРИЕВ (С ОБЩИМ ПУЛОМ, КАНАЛАМИ В ПРОФИЛЕ И УВЕДОМЛЕНИЕМ)
 # =========================================================
+
+comments_pending_requests: Dict[str, str] = {}
+active_comments_tasks: Dict[str, bool] = {}
+
 
 @dp.callback_query(F.data == "menu:comments")
 async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
@@ -4507,13 +4511,11 @@ async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     if not await check_access(callback): return
     await state.set_state(CommentsCollectSG.waiting_for_link)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer("<b>Сбор комментаторов / подарков профиля:</b>", reply_markup=kb, parse_mode="HTML")
-
-
-@dp.message(CommentsCollectSG.waiting_for_link, F.text)
-async def process_comments_link_input(message: types.Message, state: FSMContext):
-    await state.clear()
-    await process_channel(message)
+    await callback.message.answer(
+        "<b>Сбор комментаторов / подарков профиля:</b>\n\nОтправьте ссылку на канал, чат, пост или профиль (@username):",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
 
 
 def _extract_tg_target(raw_text: str) -> str:
@@ -4523,6 +4525,79 @@ def _extract_tg_target(raw_text: str) -> str:
     if s.lower().startswith("s/"):
         s = s[2:]
     return s.lstrip("@").split("/")[0].split("?")[0].strip()
+
+
+@dp.message(CommentsCollectSG.waiting_for_link, F.text)
+async def process_comments_link_input(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        await state.clear()
+        return
+    text = message.text.strip()
+    if not (
+        text.startswith("https://t.me/")
+        or text.startswith("http://t.me/")
+        or text.startswith("t.me/")
+        or text.startswith("https://telegram.me/")
+        or text.startswith("telegram.me/")
+        or text.startswith("@")
+        or text.startswith("+")
+        or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)
+    ):
+        await message.answer("Некорректная ссылка. Попробуйте снова.")
+        return
+
+    clean_username = _extract_tg_target(text)
+    if not ("+" in text or "joinchat/" in text) and re.search(r'[а-яА-ЯёЁ]', clean_username):
+        await message.answer(
+            f"<b>Ошибка в ссылке:</b> в юзернейме <code>{html.escape(clean_username)}</code> есть русские буквы (кириллица).\n"
+            "Юзернеймы в Telegram бывают только на латинице.",
+            parse_mode="HTML"
+        )
+        return
+
+    await state.clear()
+    req_key = f"cm_{message.from_user.id}_{int(datetime.now().timestamp())}"
+    comments_pending_requests[req_key] = text
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Быстрый сбор (только юзеры)", callback_data=f"comments_mode:{req_key}:fast")],
+        [InlineKeyboardButton(text="Сбор + каналы в профилях", callback_data=f"comments_mode:{req_key}:channels")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")]
+    ])
+    await message.answer(
+        f"<b>Цель:</b> <code>{html.escape(text)}</code>\n\n"
+        "Выберите режим сбора:\n"
+        "• <b>Быстрый сбор</b> — только @username и ID (за пару секунд).\n"
+        "• <b>+ каналы в профилях</b> — дополнительно проверяет профиль каждого юзера и вытаскивает прикреплённый личный канал (дольше из-за лимитов Telegram).",
+        reply_markup=kb,
+        parse_mode="HTML"
+    )
+
+
+@dp.callback_query(F.data.startswith("comments_mode:"))
+async def process_comments_mode_choice(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+    await callback.answer()
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        return
+    _, req_key, mode = parts
+    target_text = comments_pending_requests.pop(req_key, None)
+    if not target_text:
+        await callback.message.edit_text("Запрос устарел. Отправьте ссылку заново.")
+        return
+    status_msg = await callback.message.edit_text("Запуск сбора...")
+    asyncio.create_task(run_comments_collection(callback.message, callback.from_user, target_text, status_msg, mode=mode))
+
+
+@dp.callback_query(F.data.startswith("stop_comments:"))
+async def stop_comments_collection_callback(callback: types.CallbackQuery):
+    task_key = callback.data.split(":", 1)[1]
+    if task_key in active_comments_tasks:
+        active_comments_tasks[task_key] = False
+        await callback.answer("Останавливаю и выгружаю собранное...", show_alert=True)
+    else:
+        await callback.answer("Задача уже завершена", show_alert=True)
 
 
 async def _resolve_entity_on_client(client: TelegramClient, text: str, clean_username: str):
@@ -4563,39 +4638,194 @@ async def _resolve_entity_on_client(client: TelegramClient, text: str, clean_use
     raise ValueError(f'No user has "{clean_username}" as username')
 
 
-async def process_channel(message: types.Message):
-    text = message.text.strip()
-    if not (
-        text.startswith("https://t.me/")
-        or text.startswith("http://t.me/")
-        or text.startswith("t.me/")
-        or text.startswith("https://telegram.me/")
-        or text.startswith("telegram.me/")
-        or text.startswith("@")
-        or text.startswith("+")
-        or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)
-    ):
-        await message.answer("Некорректная ссылка. Попробуйте снова.")
-        return
-    if not await check_access(message): return
+async def _scan_users_personal_channels(
+    parser_client: TelegramClient,
+    should_disconnect: bool,
+    acc_id: Optional[int],
+    acc_label: str,
+    user_id: int,
+    collected_users: Dict[int, object],
+    status_msg: types.Message,
+    task_key: str
+):
+    """
+    Проверяет профиль каждого пользователя из collected_users через GetFullUserRequest
+    и достает прикрепленный личный канал (personal_channel_id).
+    Возвращает: (entries_with_channels, unique_channel_links, checked_count, parser_client, should_disconnect, acc_id, acc_label)
+    """
+    users_list = list(collected_users.values())
+    total_u = len(users_list)
+    active_comments_tasks[task_key] = True
+    stop_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_comments:{task_key}")]
+    ])
 
-    clean_username = _extract_tg_target(text)
-    if not ("+" in text or "joinchat/" in text) and re.search(r'[а-яА-ЯёЁ]', clean_username):
-        await message.answer(
-            f"<b>Ошибка в ссылке:</b> в юзернейме <code>{html.escape(clean_username)}</code> есть русские буквы (кириллица).\n"
-            "Юзернеймы в Telegram бывают только на латинице.",
+    with_channels = []
+    unique_channel_links = []
+    seen_ch_links = set()
+    checked_count = 0
+    tried_acc_ids = {acc_id}
+    last_ui_ts = asyncio.get_event_loop().time()
+
+    try:
+        await status_msg.edit_text(
+            f"Найдено уникальных пользователей: <b>{total_u}</b>\n"
+            f"Начинаю проверку личных каналов в профилях (0/{total_u})...",
+            reply_markup=stop_kb,
             parse_mode="HTML"
         )
-        return
+    except Exception:
+        pass
 
-    status_msg = await message.answer("Анализ ссылки...")
-    parser_client, should_disconnect, acc_info = await get_parser_client_with_info(message.from_user.id)
+    idx = 0
+    while idx < total_u:
+        if not active_comments_tasks.get(task_key, False):
+            break
+        u = users_list[idx]
+        u_id = getattr(u, 'id', None)
+        u_un = getattr(u, 'username', None)
+        u_name = f"{getattr(u, 'first_name', '') or ''} {getattr(u, 'last_name', '') or ''}".strip()
+        u_disp = f"@{u_un}" if u_un else (f"ID:{u_id} ({u_name})" if u_name else f"ID:{u_id}")
+
+        try:
+            target_inp = u
+            if getattr(u, 'access_hash', None) and u_id:
+                target_inp = InputUser(user_id=u_id, access_hash=u.access_hash)
+
+            full_res = await parser_client(GetFullUserRequest(target_inp))
+            full_u = getattr(full_res, 'full_user', None)
+            p_ch_id = getattr(full_u, 'personal_channel_id', None) if full_u else None
+            if p_ch_id:
+                ch_obj = next((c for c in getattr(full_res, 'chats', []) if getattr(c, 'id', None) == p_ch_id), None)
+                ch_un = getattr(ch_obj, 'username', None) if ch_obj else None
+                ch_title = (getattr(ch_obj, 'title', '') or '') if ch_obj else ''
+                ch_link = f"https://t.me/{ch_un}" if ch_un else f"https://t.me/c/{p_ch_id}"
+                with_channels.append((u_disp, ch_link, ch_title))
+                if ch_link not in seen_ch_links:
+                    seen_ch_links.add(ch_link)
+                    unique_channel_links.append(ch_link)
+            checked_count += 1
+            idx += 1
+        except FloodWaitError as fw:
+            if fw.seconds <= 15:
+                await asyncio.sleep(fw.seconds + 1)
+                continue
+            # Пробуем переключиться на другой аккаунт из общего пула
+            switched = False
+            for row in get_shared_pool_accounts(preferred_owner_id=user_id):
+                alt_id, alt_phone, alt_sess, _, alt_fn, alt_ln, alt_un, alt_em, _, _, _ = row
+                if alt_id in tried_acc_ids or alt_em == '[ERR]':
+                    continue
+                tried_acc_ids.add(alt_id)
+                alt_client = await _connect_telethon_with_fallback(alt_sess)
+                if not alt_client:
+                    continue
+                try:
+                    if await alt_client.is_user_authorized():
+                        if should_disconnect and parser_client:
+                            try: await parser_client.disconnect()
+                            except Exception: pass
+                        parser_client = alt_client
+                        should_disconnect = True
+                        acc_id = alt_id
+                        acc_label = format_account_display_name(alt_phone, alt_fn, alt_ln, alt_un)
+                        update_account_last_used(alt_id)
+                        switched = True
+                        break
+                except Exception:
+                    pass
+                try: await alt_client.disconnect()
+                except Exception: pass
+            if not switched:
+                break
+        except Exception:
+            checked_count += 1
+            idx += 1
+
+        now_ts = asyncio.get_event_loop().time()
+        if now_ts - last_ui_ts >= 3.0 or idx == total_u:
+            last_ui_ts = now_ts
+            pct = int((checked_count / total_u) * 100) if total_u > 0 else 0
+            try:
+                await status_msg.edit_text(
+                    f"<b>Проверка каналов в профилях...</b>\n\n"
+                    f"Проверено: <b>{checked_count} / {total_u}</b> ({pct}%)\n"
+                    f"Найдено каналов: <b>{len(with_channels)}</b>",
+                    reply_markup=stop_kb,
+                    parse_mode="HTML"
+                )
+            except Exception:
+                pass
+
+        await asyncio.sleep(random.uniform(0.35, 0.6))
+
+    active_comments_tasks.pop(task_key, None)
+    return with_channels, unique_channel_links, checked_count, parser_client, should_disconnect, acc_id, acc_label
+
+
+def _format_comments_report(
+    header_title: str,
+    usernames: set,
+    user_ids: set,
+    with_channels: Optional[List[tuple]] = None,
+    unique_channel_links: Optional[List[str]] = None,
+    checked_count: int = 0,
+    mode: str = "fast"
+) -> str:
+    if mode != "channels":
+        content = "\n".join(sorted(usernames))
+        if usernames and user_ids:
+            content += "\n\n"
+        content += "\n".join(sorted(user_ids))
+        return content
+
+    with_channels = with_channels or []
+    unique_channel_links = unique_channel_links or []
+    lines = [
+        f"{header_title}",
+        f"Всего участников: {len(usernames) + len(user_ids)} | Проверено профилей: {checked_count} | С каналом в профиле: {len(with_channels)}",
+        "",
+        f"=== ПОЛЬЗОВАТЕЛИ С КАНАЛОМ В ПРОФИЛЕ ({len(with_channels)}) ==="
+    ]
+    if with_channels:
+        for u_disp, ch_link, ch_title in with_channels:
+            title_part = f" | {ch_title}" if ch_title else ""
+            lines.append(f"{u_disp} | {ch_link}{title_part}")
+    else:
+        lines.append("Не найдено")
+
+    lines.append("")
+    lines.append(f"=== ТОЛЬКО ССЫЛКИ НА КАНАЛЫ ({len(unique_channel_links)}) ===")
+    if unique_channel_links:
+        lines.extend(unique_channel_links)
+    else:
+        lines.append("Не найдено")
+
+    lines.append("")
+    lines.append(f"=== ВСЕ @USERNAME ({len(usernames)}) ===")
+    if usernames:
+        lines.extend(sorted(usernames))
+    else:
+        lines.append("Нет")
+
+    if user_ids:
+        lines.append("")
+        lines.append(f"=== ID БЕЗ @USERNAME ({len(user_ids)}) ===")
+        lines.extend(sorted(user_ids))
+
+    return "\n".join(lines)
+
+
+async def run_comments_collection(message_target: types.Message, actor: types.User, text: str, status_msg: types.Message, mode: str = "fast"):
+    clean_username = _extract_tg_target(text)
+    parser_client, should_disconnect, acc_info = await get_parser_client_with_info(actor.id)
     if not parser_client:
         await status_msg.edit_text("<b>Ошибка подключения: нет доступных аккаунтов в общем пуле.</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]), parse_mode="HTML")
         return
 
     acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
     acc_id = acc_info.get('id') if acc_info else None
+    task_key = f"{actor.id}_{int(datetime.now().timestamp())}"
 
     try:
         channel = None
@@ -4608,10 +4838,9 @@ async def process_channel(message: types.Message):
         except Exception as e:
             resolve_errors.append(f"{acc_label}: {type(e).__name__}: {e}")
 
-        # Если первый аккаунт пула не смог найти канал (FloodWait, рег. блок и т.д.) — пробуем другие аккаунты пула
         if not channel and not ("+" in text or "joinchat/" in text):
             tried_ids = {acc_id}
-            extra_rows = get_shared_pool_accounts(preferred_owner_id=message.from_user.id)
+            extra_rows = get_shared_pool_accounts(preferred_owner_id=actor.id)
             attempts = 0
             for row in extra_rows:
                 if attempts >= 4:
@@ -4651,7 +4880,7 @@ async def process_channel(message: types.Message):
         if not channel:
             err_detail = resolve_errors[-1] if resolve_errors else "Цель не найдена"
             await notify_admin(
-                message.from_user,
+                actor,
                 "Ошибка поиска канала/профиля",
                 target=text,
                 account_label=acc_label,
@@ -4669,6 +4898,7 @@ async def process_channel(message: types.Message):
         if isinstance(channel, User):
             await status_msg.edit_text("Сканирование дарителей подарков...")
             usernames, user_ids = set(), set()
+            collected_users: Dict[int, object] = {}
             try:
                 if GetSavedStarGiftsRequest:
                     input_peer = await parser_client.get_input_entity(channel)
@@ -4685,6 +4915,7 @@ async def process_channel(message: types.Message):
                                     try:
                                         sender_ent = await parser_client.get_entity(target_uid)
                                         if isinstance(sender_ent, User) and not getattr(sender_ent, 'bot', False):
+                                            collected_users[sender_ent.id] = sender_ent
                                             if sender_ent.username: usernames.add("@" + sender_ent.username)
                                             else: user_ids.add(str(sender_ent.id))
                                     except Exception:
@@ -4694,37 +4925,56 @@ async def process_channel(message: types.Message):
                         await asyncio.sleep(0.5)
             except Exception as e:
                 print(f"Ошибка получения подарков: {e}")
+
             total = len(usernames) + len(user_ids)
+            if not usernames and not user_ids:
+                await notify_admin(actor, "Сбор дарителей подарков", target=text, account_label=acc_label, details="Подарки не найдены (0)", acc_id=acc_id)
+                await status_msg.edit_text("У этого профиля нет открытых подарков.")
+                return
+
+            with_channels, unique_ch_links, checked_cnt = [], [], 0
+            if mode == "channels" and collected_users:
+                with_channels, unique_ch_links, checked_cnt, parser_client, should_disconnect, acc_id, acc_label = await _scan_users_personal_channels(
+                    parser_client, should_disconnect, acc_id, acc_label, actor.id, collected_users, status_msg, task_key
+                )
+
             await notify_admin(
-                message.from_user,
+                actor,
                 "Сбор дарителей подарков",
                 target=text,
                 account_label=acc_label,
-                details=f"Найдено: {total} (@username: {len(usernames)}, ID: {len(user_ids)})",
+                details=f"Найдено: {total} (@username: {len(usernames)}, ID: {len(user_ids)})" + (f" | Каналов в профилях: {len(with_channels)}" if mode == "channels" else ""),
                 acc_id=acc_id
             )
-            if not usernames and not user_ids:
-                await status_msg.edit_text("У этого профиля нет открытых подарков.")
-                return
-            content = "\n".join(sorted(usernames))
-            if usernames and user_ids: content += "\n\n"
-            content += "\n".join(sorted(user_ids))
+            content = _format_comments_report(
+                f"Подарки профиля: {text}", usernames, user_ids,
+                with_channels=with_channels, unique_channel_links=unique_ch_links,
+                checked_count=checked_cnt, mode=mode
+            )
             doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
-            preview_text = "\n".join(list(usernames)[:15]) if usernames else "\n".join(list(user_ids)[:15])
-            await message.answer_document(doc, caption=f"<b>Дарители подарков ({total}):</b>\n\n<pre>{html.escape(preview_text)}</pre>", parse_mode="HTML")
-            await status_msg.delete()
+            caption = f"<b>Дарители подарков ({total}):</b>"
+            if mode == "channels":
+                caption += f"\nНайдено каналов в профилях: <b>{len(with_channels)}</b>"
+            await message_target.answer_document(doc, caption=caption, parse_mode="HTML")
+            try: await status_msg.delete()
+            except Exception: pass
             return
 
-        await status_msg.edit_text("Вступаю в канал/чат...")
+        await status_msg.edit_text("Вступаю в канал/чат и собираю пользователей...")
         try: await parser_client(JoinChannelRequest(channel=channel))
         except Exception: pass
+
         usernames, user_ids = set(), set()
+        collected_users: Dict[int, object] = {}
+
         try:
             async for user in parser_client.iter_participants(channel, limit=5000):
                 if isinstance(user, User) and not user.bot:
+                    collected_users[user.id] = user
                     if user.username: usernames.add("@" + user.username)
                     else: user_ids.add(str(user.id))
         except Exception: pass
+
         try:
             full = await parser_client(GetFullChannelRequest(channel=channel))
             linked_chat_id = getattr(full.full_chat, 'linked_chat_id', None)
@@ -4742,45 +4992,66 @@ async def process_channel(message: types.Message):
                         if not comment: continue
                         sender = comment.sender
                         if isinstance(sender, User) and not getattr(sender, 'bot', False):
+                            collected_users[sender.id] = sender
                             if sender.username: usernames.add("@" + sender.username)
                             else: user_ids.add(str(sender.id))
                 except Exception: pass
         except Exception: pass
+
         total = len(usernames) + len(user_ids)
         ch_title = getattr(channel, 'title', '') or ''
         target_desc = f"{text} ({ch_title})" if ch_title else text
+
+        if not usernames and not user_ids:
+            await notify_admin(actor, "Сбор комментариев / участников", target=target_desc, account_label=acc_label, details="Участники не найдены (0)", acc_id=acc_id)
+            await status_msg.edit_text("Участники не найдены.")
+            return
+
+        with_channels, unique_ch_links, checked_cnt = [], [], 0
+        if mode == "channels" and collected_users:
+            with_channels, unique_ch_links, checked_cnt, parser_client, should_disconnect, acc_id, acc_label = await _scan_users_personal_channels(
+                parser_client, should_disconnect, acc_id, acc_label, actor.id, collected_users, status_msg, task_key
+            )
+
         await notify_admin(
-            message.from_user,
+            actor,
             "Сбор комментариев / участников",
             target=target_desc,
             account_label=acc_label,
-            details=f"Собрано уникальных: {total} (@username: {len(usernames)}, ID: {len(user_ids)})",
+            details=f"Собрано уникальных: {total} (@username: {len(usernames)}, ID: {len(user_ids)})" + (f" | Каналов в профилях: {len(with_channels)}" if mode == "channels" else ""),
             acc_id=acc_id
         )
-        if not usernames and not user_ids:
-            await status_msg.edit_text("Участники не найдены.")
-            return
-        content = "\n".join(sorted(usernames))
-        if usernames and user_ids: content += "\n\n"
-        content += "\n".join(sorted(user_ids))
-        doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{message.from_user.id}.txt")
-        await message.answer_document(doc, caption=f"<b>Готово! Уникальных участников: {total}</b>", parse_mode="HTML")
-        await status_msg.delete()
+
+        content = _format_comments_report(
+            f"Источник: {target_desc}", usernames, user_ids,
+            with_channels=with_channels, unique_channel_links=unique_ch_links,
+            checked_count=checked_cnt, mode=mode
+        )
+        doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{actor.id}.txt")
+        caption = f"<b>Готово! Уникальных участников: {total}</b>"
+        if mode == "channels":
+            caption += f"\nПроверено профилей: <b>{checked_cnt}</b>\nС каналом в профиле: <b>{len(with_channels)}</b> (уникальных каналов: <b>{len(unique_ch_links)}</b>)"
+        await message_target.answer_document(doc, caption=caption, parse_mode="HTML")
+        try: await status_msg.delete()
+        except Exception: pass
     except Exception as e:
         await notify_admin(
-            message.from_user,
+            actor,
             "Ошибка сбора комментариев",
             target=text,
             account_label=acc_label,
             details=str(e),
             acc_id=acc_id
         )
-        await status_msg.edit_text(f"Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        try:
+            await status_msg.edit_text(f"Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        except Exception:
+            pass
     finally:
+        active_comments_tasks.pop(task_key, None)
         if should_disconnect and parser_client:
             try: await parser_client.disconnect()
             except Exception: pass
-
 # =========================================================
 # МАССЛУКИНГ СТОРИС
 # =========================================================
