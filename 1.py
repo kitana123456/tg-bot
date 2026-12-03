@@ -2280,9 +2280,22 @@ def _extract_vk_slugs_from_text(raw_text: str) -> List[str]:
     return slugs
 
 
+def _vk_surname_stem(surname: str) -> str:
+    s = (surname or "").strip().lower()
+    suffixes = ['ова', 'ева', 'ина', 'ына', 'ская', 'цкая', 'ая', 'яя', 'ов', 'ев', 'ин', 'ын', 'ский', 'цкий', 'ий', 'ый']
+    for suffix in suffixes:
+        if s.endswith(suffix) and len(s) > len(suffix) + 2:
+            return s[:-len(suffix)]
+    return s
+
+
 async def _vk_api_request(session: aiohttp.ClientSession, method: str, params: dict, token: str) -> dict:
     p = {**params, "access_token": token, "v": "5.199", "lang": "ru"}
-    async with session.get(f"https://api.vk.com/method/{method}", params=p, timeout=20) as resp:
+    t_out = aiohttp.ClientTimeout(total=20)
+    if method == "execute" or len(str(params)) > 1000:
+        async with session.post(f"https://api.vk.com/method/{method}", data=p, timeout=t_out) as resp:
+            return await resp.json()
+    async with session.get(f"https://api.vk.com/method/{method}", params=p, timeout=t_out) as resp:
         return await resp.json()
 
 
@@ -2323,7 +2336,7 @@ async def _obtain_active_vk_token(session_no_cookies: aiohttp.ClientSession, ses
 
 
 async def _vk_fetch_users_details(session: aiohttp.ClientSession, user_ids: List[Union[int, str]], token: str) -> tuple[List[dict], Optional[str]]:
-    fields = "online,last_seen,domain,sex,bdate,city,contacts,counters,can_write_private_message,is_closed,deactivated"
+    fields = "online,last_seen,can_write_private_message,is_closed,deactivated"
     all_users: List[dict] = []
     last_err: Optional[str] = None
     chunk_size = 500
@@ -2346,103 +2359,168 @@ async def _vk_fetch_users_details(session: aiohttp.ClientSession, user_ids: List
     return all_users, last_err
 
 
-def _format_vk_user_row(u: dict) -> tuple[str, str]:
-    """Возвращает (категория, отформатированная_строка)."""
-    uid = u.get("id")
-    domain = u.get("domain") or f"id{uid}"
-    link = f"https://vk.com/{domain}"
-    name = f"{u.get('first_name', '')} {u.get('last_name', '')}".strip() or f"id{uid}"
-    deactivated = u.get("deactivated")
-    is_closed = bool(u.get("is_closed"))
-    online = bool(u.get("online"))
+async def _vk_fetch_friends_counts(
+    session: aiohttp.ClientSession,
+    uids: List[int],
+    token: str,
+    status_msg: Optional[types.Message] = None,
+) -> Dict[int, Optional[int]]:
+    counts: Dict[int, Optional[int]] = {}
+    if not uids:
+        return counts
+    execute_supported = True
+    total = len(uids)
+
+    for i in range(0, total, 25):
+        batch = uids[i:i + 25]
+        ids_js = json.dumps(batch)
+        code = (
+            f"var ids={ids_js};var i=0;var out=[];"
+            "while(i<ids.length){"
+            "var r=API.users.get({\"user_ids\":ids[i],\"fields\":\"counters\"});"
+            "if(r&&r.length>0){out.push(r[0]);}"
+            "i=i+1;}return out;"
+        )
+        try:
+            res = await _vk_api_request(session, "execute", {"code": code}, token)
+            if "error" in res:
+                err_code = (res["error"] or {}).get("error_code")
+                if err_code in (3, 5, 12, 13, 15, 28, 29):
+                    execute_supported = False
+                    break
+            elif isinstance(res.get("response"), list):
+                for item in res["response"]:
+                    if isinstance(item, dict) and "id" in item:
+                        c = item.get("counters") or {}
+                        counts[int(item["id"])] = c.get("friends")
+        except Exception:
+            execute_supported = False
+            break
+
+        if status_msg and ((i + 25) % 100 == 0 or i + 25 >= total):
+            try:
+                await safe_edit_text(status_msg, f"Подсчёт друзей: {min(i + 25, total)}/{total}...")
+            except Exception:
+                pass
+        await asyncio.sleep(0.35)
+
+    if not execute_supported:
+        for uid in uids[:150]:
+            if uid in counts:
+                continue
+            try:
+                res = await _vk_api_request(session, "users.get", {"user_ids": str(uid), "fields": "counters"}, token)
+                items = res.get("response") or []
+                if items and isinstance(items, list):
+                    c = items[0].get("counters") or {}
+                    counts[int(uid)] = c.get("friends")
+            except Exception:
+                pass
+            await asyncio.sleep(0.34)
+
+    return counts
+
+
+def _is_vk_online_15m(u: dict, now_ts: float) -> bool:
+    if u.get("deactivated"):
+        return False
+    if bool(u.get("online")):
+        return True
     last_seen_ts = (u.get("last_seen") or {}).get("time")
-    counters = u.get("counters") or {}
-    friends_cnt = counters.get("friends")
-    can_dm = u.get("can_write_private_message")
-    city = ((u.get("city") or {}).get("title") or "").strip()
-    phone = (u.get("mobile_phone") or u.get("home_phone") or "").strip()
-
-    if deactivated:
-        cat = "dead"
-        st_str = f"статус: {deactivated}"
-    elif online:
-        cat = "online"
-        st_str = "Онлайн сейчас"
-    elif last_seen_ts:
-        age_sec = time.time() - float(last_seen_ts)
-        dt_str = datetime.fromtimestamp(last_seen_ts).strftime("%d.%m.%Y %H:%M")
-        if age_sec <= 14 * 86400:
-            cat = "recent"
-            st_str = f"был {dt_str}"
-        else:
-            cat = "inactive"
-            st_str = f"неакт. ({dt_str})"
-    else:
-        cat = "closed" if is_closed else "inactive"
-        st_str = "профиль закрыт" if is_closed else "вход скрыт"
-
-    parts = [link, name, st_str]
-    if friends_cnt is not None:
-        parts.append(f"друзей: {friends_cnt}")
-    if can_dm is not None:
-        parts.append("ЛС: откр" if can_dm == 1 else "ЛС: закр")
-    if is_closed and not deactivated:
-        parts.append("закр. профиль")
-    if city:
-        parts.append(city)
-    if phone:
-        parts.append(phone)
-
-    return cat, " | ".join(parts)
+    if last_seen_ts and (now_ts - float(last_seen_ts)) <= 900.0:
+        return True
+    return False
 
 
-def _build_vk_report(title: str, source_used: str, users_dicts: List[dict], errors: List[str]) -> tuple[str, dict]:
-    buckets = {"online": [], "recent": [], "inactive": [], "dead": [], "closed": []}
-    alive_links = []
+def _build_vk_report(
+    users_dicts: List[dict],
+    friends_counts: Dict[int, Optional[int]],
+    errors: List[str],
+    target_header: str = "",
+    target_last_name: str = "",
+) -> tuple[str, dict]:
+    now_ts = time.time()
+    target_stem = _vk_surname_stem(target_last_name) if target_last_name else ""
+
+    online_rows = []
+    open_dm_rows = []
+    closed_dm_rows = []
+    surname_rows = []
 
     for u in users_dicts:
-        cat, row_str = _format_vk_user_row(u)
-        buckets.setdefault(cat, []).append(row_str)
-        if cat in ("online", "recent"):
-            domain = u.get("domain") or f"id{u.get('id')}"
-            alive_links.append(f"https://vk.com/{domain}")
+        uid = u.get("id")
+        if not uid or u.get("deactivated"):
+            continue
+        fn = (u.get("first_name") or "").strip()
+        ln = (u.get("last_name") or "").strip()
+        name = re.sub(r'\s+', ' ', f"{fn} {ln}".strip()) or f"id{uid}"
+        cnt = friends_counts.get(int(uid))
+        if cnt is None and isinstance(u.get("counters"), dict):
+            cnt = u["counters"].get("friends")
 
-    lines = [
-        title,
-        f"Источник: {source_used} | Всего: {len(users_dicts)}",
-        f"Онлайн сейчас: {len(buckets['online'])} | Заходили <=14д: {len(buckets['recent'])} | Неактивные: {len(buckets['inactive'])} | Закрытые: {len(buckets['closed'])} | Удалённые: {len(buckets['dead'])}",
-    ]
+        row_tuple = (int(uid), name, cnt)
+
+        if target_stem and len(target_stem) >= 2 and _vk_surname_stem(ln) == target_stem:
+            surname_rows.append(row_tuple)
+
+        if _is_vk_online_15m(u, now_ts):
+            online_rows.append(row_tuple)
+        elif u.get("can_write_private_message") == 1:
+            open_dm_rows.append(row_tuple)
+        else:
+            closed_dm_rows.append(row_tuple)
+
+    all_rows = online_rows + open_dm_rows + closed_dm_rows + surname_rows
+    if all_rows:
+        max_l = max(len(f"https://vk.com/id{r[0]}") for r in all_rows)
+        max_n = max(len(r[1]) for r in all_rows)
+    else:
+        max_l = 27
+        max_n = 15
+
+    def _fmt_sec(rows: List[tuple]) -> List[str]:
+        if not rows:
+            return ["Нет"]
+        sorted_r = sorted(rows, key=lambda r: (0 if r[2] is not None else 1, r[2] if r[2] is not None else 0))
+        out = []
+        for uid, name, cnt in sorted_r:
+            link = f"https://vk.com/id{uid}"
+            cnt_s = str(cnt) if cnt is not None else "-"
+            out.append(f"{link:<{max_l}} | {name:<{max_n}} | {cnt_s} |")
+        return out
+
+    lines = []
+    if target_header:
+        lines.append(target_header)
+        lines.append("")
+
+    lines.append("Пользователи онлайн в течение последних 15 минут:")
+    lines.extend(_fmt_sec(online_rows))
+
+    lines.append("")
+    lines.append("Пользователи с открытым ЛС:")
+    lines.extend(_fmt_sec(open_dm_rows))
+
+    lines.append("")
+    lines.append("Пользователи с закрытым ЛС:")
+    lines.extend(_fmt_sec(closed_dm_rows))
+
+    if target_stem:
+        lines.append("")
+        lines.append("Однофамильцы:")
+        lines.extend(_fmt_sec(surname_rows))
 
     if errors:
         lines.append("")
         lines.append(f"Ошибки ({len(errors)}):")
         lines.extend(errors[:100])
 
-    sections = [
-        ("Онлайн сейчас", buckets["online"]),
-        ("Недавно заходили (до 14 дней)", buckets["recent"]),
-        ("Неактивные (>14 дней или скрыт вход)", buckets["inactive"]),
-        ("Закрытые профили", buckets["closed"]),
-        ("Удалённые / забаненные", buckets["dead"]),
-    ]
-    for sec_title, sec_rows in sections:
-        if sec_rows:
-            lines.append("")
-            lines.append(f"{sec_title} ({len(sec_rows)}):")
-            lines.extend(sec_rows)
-
-    if alive_links:
-        lines.append("")
-        lines.append(f"Только ссылки живых (онлайн + недавние) ({len(alive_links)}):")
-        lines.extend(list(dict.fromkeys(alive_links)))
-
     stats = {
-        "total": len(users_dicts),
-        "online": len(buckets["online"]),
-        "recent": len(buckets["recent"]),
-        "inactive": len(buckets["inactive"]),
-        "closed": len(buckets["closed"]),
-        "dead": len(buckets["dead"]),
+        "total": len(online_rows) + len(open_dm_rows) + len(closed_dm_rows),
+        "online": len(online_rows),
+        "open_dm": len(open_dm_rows),
+        "closed_dm": len(closed_dm_rows),
+        "surname": len(surname_rows),
     }
     return "\n".join(lines), stats
 
@@ -2454,7 +2532,6 @@ async def execute_vk_action(
     action_mode: str,
     status_msg: types.Message,
 ):
-    """action_mode: 'friends' (друзья/участники) или 'check' (проверка списка профилей)."""
     if not slugs:
         await safe_edit_text(status_msg, "Причина: не найдено ни одной ссылки или ID VK.")
         return
@@ -2483,9 +2560,11 @@ async def execute_vk_action(
             collected_ids: List[Union[int, str]] = []
             seen_ids = set()
             errors: List[str] = []
+            main_obj_id = None
+            target_header = ""
+            target_last_name = ""
 
             if action_mode == "check":
-                # Проверка переданных профилей (если есть id123 -> передаём напрямую в users.get)
                 await safe_edit_text(status_msg, f"Проверка профилей VK ({len(slugs)})...")
                 clean_inputs = []
                 for sl in slugs:
@@ -2501,24 +2580,22 @@ async def execute_vk_action(
                     await safe_edit_text(status_msg, "Причина: указанные профили VK не найдены.")
                     return
 
-                report_txt, stats = _build_vk_report(f"Проверка профилей VK ({len(slugs)})", source_used, users_dicts, errors)
-                await notify_admin(actor, "Проверка профилей VK", target=f"Профилей: {len(slugs)}", details=f"{source_used} | Найдено: {stats['total']}, онлайн: {stats['online']}")
+                now_ts = time.time()
+                online_uids = [int(u["id"]) for u in users_dicts if u.get("id") and _is_vk_online_15m(u, now_ts)]
+                other_uids = [int(u["id"]) for u in users_dicts if u.get("id") and not u.get("deactivated") and not _is_vk_online_15m(u, now_ts)]
+                target_for_cnt = (online_uids + other_uids)[:1500]
+                f_counts = await _vk_fetch_friends_counts(api_sess, target_for_cnt, active_token, status_msg=status_msg)
+
+                report_txt, stats = _build_vk_report(users_dicts, f_counts, errors)
+                await notify_admin(actor, "Проверка VK", target=f"Профилей: {len(slugs)}", details=f"{source_used} | Онлайн 15м: {stats['online']}, откр.ЛС: {stats['open_dm']}, закр.ЛС: {stats['closed_dm']}")
                 doc = BufferedInputFile(report_txt.encode("utf-8"), filename=f"vk_check_{actor.id}.txt")
-                await message_target.answer_document(
-                    doc,
-                    caption=(
-                        f"<b>Проверка VK ({source_used})</b>\n"
-                        f"Всего: {stats['total']} | Онлайн: {stats['online']} | Недавние: {stats['recent']} | Неакт: {stats['inactive']} | Удалённые: {stats['dead']}"
-                    ),
-                    parse_mode="HTML",
-                )
+                await message_target.answer_document(doc, caption=f"Онлайн 15м: {stats['online']} | Откр. ЛС: {stats['open_dm']} | Закр. ЛС: {stats['closed_dm']}")
                 try:
                     await status_msg.delete()
                 except Exception:
                     pass
                 return
 
-            # Режим 'friends': парсинг друзей профилей или участников групп
             for s_idx, slug in enumerate(slugs[:30], start=1):
                 if len(slugs) > 1:
                     try:
@@ -2545,14 +2622,25 @@ async def execute_vk_action(
                         errors.append(f"{slug}: страница не найдена")
                         continue
 
+                if main_obj_id is None and obj_id:
+                    main_obj_id = obj_id
+
                 if obj_type == "user" and obj_id:
+                    if len(slugs) == 1 and not target_header:
+                        u_target_res, _ = await _vk_fetch_users_details(api_sess, [obj_id], active_token)
+                        if u_target_res:
+                            tu = u_target_res[0]
+                            tfn = (tu.get("first_name") or "").strip()
+                            tln = (tu.get("last_name") or "").strip()
+                            target_last_name = tln
+                            target_header = f"{tfn} {tln}".strip() + f" https://vk.com/id{obj_id}"
+
                     fr_res = await _vk_api_request(api_sess, "friends.get", {"user_id": obj_id, "count": 5000}, active_token)
                     if "error" in fr_res:
                         errors.append(f"{slug}: {_format_vk_api_error(fr_res['error'])}")
                         continue
                     items = (fr_res.get("response") or {}).get("items", [])
                     if not items:
-                        # Проверяем сам профиль, может он удалён или друзей правда 0
                         u_check, _ = await _vk_fetch_users_details(api_sess, [obj_id], active_token)
                         if u_check:
                             u0 = u_check[0]
@@ -2599,7 +2687,7 @@ async def execute_vk_action(
                 return
 
             try:
-                await safe_edit_text(status_msg, f"Собрано {len(collected_ids)} ID. Проверка онлайна, друзей и ЛС...")
+                await safe_edit_text(status_msg, f"Собрано {len(collected_ids)} ID. Проверка онлайна, ЛС и друзей...")
             except Exception:
                 pass
 
@@ -2608,20 +2696,22 @@ async def execute_vk_action(
                 await safe_edit_text(status_msg, f"Причина: {html.escape(fetch_err)}")
                 return
 
-            target_label = slugs[0] if len(slugs) == 1 else f"{len(slugs)} целей"
-            report_txt, stats = _build_vk_report(f"Парсинг VK: {target_label}", source_used, users_dicts, errors)
-            await notify_admin(actor, "Парсинг VK", target=target_label, details=f"{source_used} | Собрано: {stats['total']}, онлайн: {stats['online']}")
+            now_ts = time.time()
+            online_uids = [int(u["id"]) for u in users_dicts if u.get("id") and _is_vk_online_15m(u, now_ts)]
+            other_uids = [int(u["id"]) for u in users_dicts if u.get("id") and not u.get("deactivated") and not _is_vk_online_15m(u, now_ts)]
+            target_for_cnt = (online_uids + other_uids)[:1500]
+            f_counts = await _vk_fetch_friends_counts(api_sess, target_for_cnt, active_token, status_msg=status_msg)
 
-            fname_slug = re.sub(r'[^a-zA-Z0-9_]', '', slugs[0])[:25] if len(slugs) == 1 else f"batch_{actor.id}"
-            doc = BufferedInputFile(report_txt.encode("utf-8"), filename=f"vk_{fname_slug}.txt")
-            await message_target.answer_document(
-                doc,
-                caption=(
-                    f"<b>Парсинг VK ({source_used})</b>\n"
-                    f"Всего: {stats['total']} | Онлайн: {stats['online']} | Недавние: {stats['recent']} | Неакт: {stats['inactive']}"
-                ),
-                parse_mode="HTML",
+            target_label = slugs[0] if len(slugs) == 1 else f"{len(slugs)} целей"
+            report_txt, stats = _build_vk_report(
+                users_dicts, f_counts, errors,
+                target_header=target_header, target_last_name=target_last_name,
             )
+            await notify_admin(actor, "Парсинг VK", target=target_label, details=f"{source_used} | Онлайн 15м: {stats['online']}, откр.ЛС: {stats['open_dm']}, закр.ЛС: {stats['closed_dm']}")
+
+            fname = f"vkfriends_{main_obj_id or actor.id}.txt" if len(slugs) == 1 else f"vkfriends_batch_{actor.id}.txt"
+            doc = BufferedInputFile(report_txt.encode("utf-8"), filename=fname)
+            await message_target.answer_document(doc, caption=f"Онлайн 15м: {stats['online']} | Откр. ЛС: {stats['open_dm']} | Закр. ЛС: {stats['closed_dm']}")
             try:
                 await status_msg.delete()
             except Exception:
@@ -2629,86 +2719,6 @@ async def execute_vk_action(
 
     except Exception as e:
         await safe_edit_text(status_msg, f"Причина: {type(e).__name__}: {html.escape(str(e))}")
-
-
-@dp.callback_query(F.data == "menu:vk_parse")
-async def start_vk_parse_menu(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    if not await check_access(callback):
-        return
-    await state.set_state(VKParseSG.waiting_for_target)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer(
-        "<b>Парсинг и чекер VK</b>\n\nОтправьте ссылку на профиль/группу, список ссылок/ID текстом или .txt файл:",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-
-
-@dp.message(VKParseSG.waiting_for_target, F.text | F.document)
-async def process_vk_parse_input(message: types.Message, state: FSMContext):
-    if not await check_access(message):
-        await state.clear()
-        return
-    raw_text = ""
-    if message.document:
-        if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
-            await message.answer("Отправьте .txt файл.")
-            return
-        fp = os.path.join(TEMP_PHOTOS_DIR, f"vk_in_{message.from_user.id}.txt")
-        if not await download_tg_file(message.document, destination=fp):
-            await message.answer("Причина: не удалось загрузить файл из Telegram.")
-            return
-        try:
-            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                raw_text = f.read()
-        finally:
-            if os.path.exists(fp):
-                os.remove(fp)
-    elif message.text:
-        raw_text = message.text
-
-    slugs = _extract_vk_slugs_from_text(raw_text)
-    if not slugs:
-        await message.answer("Ссылки или ID VK не распознаны. Попробуйте снова:")
-        return
-
-    await state.clear()
-    req_key = f"vkp_{message.from_user.id}_{int(datetime.now().timestamp())}"
-    vk_parse_pending_requests[req_key] = {"slugs": slugs}
-
-    if len(slugs) == 1:
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Спарсить друзей / участников", callback_data=f"vk_act:{req_key}:friends")],
-            [InlineKeyboardButton(text="Проверить профиль (онлайн, друзья, ЛС)", callback_data=f"vk_act:{req_key}:check")],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-        ])
-        await message.answer(f"Цель VK: <code>{html.escape(slugs[0])}</code>", reply_markup=kb, parse_mode="HTML")
-    else:
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"Проверить профили ({len(slugs)} шт.)", callback_data=f"vk_act:{req_key}:check")],
-            [InlineKeyboardButton(text=f"Спарсить друзей со всех ({len(slugs)} шт.)", callback_data=f"vk_act:{req_key}:friends")],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-        ])
-        await message.answer(f"Распознано целей VK: <b>{len(slugs)}</b>", reply_markup=kb, parse_mode="HTML")
-
-
-@dp.callback_query(F.data.startswith("vk_act:"))
-async def process_vk_action_choice(callback: types.CallbackQuery):
-    if not await check_access(callback):
-        return
-    await callback.answer()
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        return
-    _, req_key, action_mode = parts
-    req_data = vk_parse_pending_requests.pop(req_key, None)
-    if not req_data:
-        await safe_edit_text(callback.message, "Запрос устарел.")
-        return
-    status_msg = await callback.message.edit_text("Запуск...")
-    asyncio.create_task(execute_vk_action(callback.from_user, callback.message, req_data["slugs"], action_mode, status_msg))
 
 
 # =========================================================
