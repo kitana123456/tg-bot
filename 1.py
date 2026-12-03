@@ -6,13 +6,12 @@ import re
 import random
 import shutil
 import sqlite3
-import time
 import urllib.parse
 import urllib.request
 import aiohttp
 import yt_dlp
 from aiohttp_socks import ProxyConnector
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import List, Optional, Dict, Union
 from dotenv import load_dotenv
 
@@ -37,7 +36,7 @@ from telethon.tl.functions.contacts import (
     AddContactRequest,
     ResolveUsernameRequest,
     ResetSavedRequest,
-    SearchRequest as TgContactsSearchRequest,
+    SearchRequest,
 )
 from telethon.tl.functions.users import GetUsersRequest, GetFullUserRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
@@ -115,10 +114,6 @@ try:
         AuthKeyUnregisteredError,
         UserDeactivatedError,
         UserDeactivatedBanError,
-        ChatAdminRequiredError,
-        ChatWriteForbiddenError,
-        ChannelPrivateError,
-        UserBannedInChannelError,
     )
 except ImportError:
     PhoneCodeInvalidError = Exception
@@ -127,10 +122,6 @@ except ImportError:
     AuthKeyUnregisteredError = Exception
     UserDeactivatedError = Exception
     UserDeactivatedBanError = Exception
-    ChatAdminRequiredError = Exception
-    ChatWriteForbiddenError = Exception
-    ChannelPrivateError = Exception
-    UserBannedInChannelError = Exception
 
 from telethon.sessions import StringSession
 
@@ -159,7 +150,9 @@ try:
     _PYSOCKS_AVAILABLE = True
 except ImportError:
     _PYSOCKS_AVAILABLE = False
-    print("[startup] PySocks НЕ УСТАНОВЛЕН")
+    print("[startup] PySocks НЕ УСТАНОВЛЕН — добавь 'PySocks>=1.7.1' в requirements.txt")
+
+print(f"[startup] FFMPEG_BIN={_FFMPEG_BIN}, FFPROBE_BIN={_FFPROBE_BIN}, PySocks={_PYSOCKS_AVAILABLE}")
 
 # =========================================================
 # ИНИЦИАЛИЗАЦИЯ И НАСТРОЙКИ
@@ -192,7 +185,7 @@ if LOCAL_SERVER_URL:
 bot = Bot(token=BOT_TOKEN, session=bot_session)
 
 if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
-    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в переменных окружения")
+    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в Variables!")
 
 dp = Dispatcher(storage=MemoryStorage())
 
@@ -200,7 +193,6 @@ DB_PATH = os.getenv("DB_PATH", "accounts.db")
 TEMP_PHOTOS_DIR = os.getenv("TEMP_PHOTOS_DIR", "temp_photos")
 BOT_USERNAME = ""
 VK_FIXED_PROXY_URL = None
-DEAD_PROXIES_SET = set()
 
 if os.path.dirname(DB_PATH):
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -211,15 +203,25 @@ if _youtube_cookies_env and not os.path.exists("cookies.txt"):
     try:
         with open("cookies.txt", "w", encoding="utf-8") as f:
             f.write(_youtube_cookies_env)
-    except Exception:
-        pass
+        print("[startup] cookies.txt создан из YOUTUBE_COOKIES")
+    except Exception as e:
+        print(f"[startup] не удалось создать cookies.txt: {e}")
+
+if os.path.exists("cookies.txt"):
+    print(f"[startup] cookies.txt найден, размер={os.path.getsize('cookies.txt')} байт")
+else:
+    print("[startup] cookies.txt НЕ найден")
+
+if POT_PROVIDER_URL:
+    print(f"[startup] POT_PROVIDER_URL={POT_PROVIDER_URL}")
+else:
+    print("[startup] POT_PROVIDER_URL НЕ задан — YouTube будет часто падать")
 
 active_mailing_tasks: Dict[int, bool] = {}
-paused_mailing_states: Dict[int, dict] = {}
-active_inviting_tasks: Dict[str, bool] = {}
-paused_inviting_states: Dict[str, dict] = {}
+active_inviting_tasks: Dict[int, bool] = {}
+channel_search_cache: Dict[str, dict] = {}
+media_lock = asyncio.Lock()
 temp_auth_clients: Dict[int, dict] = {}
-auto_pending_actions: Dict[str, dict] = {}
 
 # =========================================================
 # FSM СОСТОЯНИЯ
@@ -232,11 +234,13 @@ class AddAccountSG(StatesGroup):
 
 class EditProfileSG(StatesGroup):
     waiting_for_first_name = State()
+    waiting_for_last_name = State()
     waiting_for_username = State()
     waiting_for_bio = State()
     waiting_for_photo = State()
 
 class MailingSG(StatesGroup):
+    waiting_for_account = State()
     waiting_for_targets = State()
     waiting_for_text = State()
     waiting_for_media = State()
@@ -261,6 +265,7 @@ class ChannelSearchSG(StatesGroup):
 
 class VKParseSG(StatesGroup):
     waiting_for_target = State()
+    waiting_for_ids = State()
 
 # =========================================================
 # РАБОТА С ПРОКСИ
@@ -318,16 +323,10 @@ def _all_proxy_strings() -> List[str]:
 
 
 def get_random_proxy() -> Optional[tuple]:
-    lines = [l for l in _all_proxy_strings() if l not in DEAD_PROXIES_SET]
-    if not lines:
-        lines = _all_proxy_strings()
+    lines = _all_proxy_strings()
     if not lines:
         return None
     random.shuffle(lines)
-    for l in lines:
-        p = parse_proxy(l)
-        if p and proxy_tuple_to_url(p) not in DEAD_PROXIES_SET:
-            return p
     for l in lines:
         p = parse_proxy(l)
         if p:
@@ -340,23 +339,21 @@ def get_vk_proxy_url(rotate: bool = False) -> Optional[str]:
     lines = _all_proxy_strings()
     if not lines:
         return None
-    live_lines = [l for l in lines if l not in DEAD_PROXIES_SET] or lines
-    if rotate or VK_FIXED_PROXY_URL is None or VK_FIXED_PROXY_URL in DEAD_PROXIES_SET:
+    if rotate or VK_FIXED_PROXY_URL is None:
         start_idx = 0
         if VK_FIXED_PROXY_URL:
-            for idx, l in enumerate(live_lines):
+            for idx, l in enumerate(lines):
                 p = parse_proxy(l)
                 if p and proxy_tuple_to_url(p) == VK_FIXED_PROXY_URL:
-                    start_idx = (idx + 1) % len(live_lines)
+                    start_idx = (idx + 1) % len(lines)
                     break
-        for off in range(len(live_lines)):
-            idx = (start_idx + off) % len(live_lines)
-            p = parse_proxy(live_lines[idx])
+        for off in range(len(lines)):
+            idx = (start_idx + off) % len(lines)
+            p = parse_proxy(lines[idx])
             if p:
-                url_p = proxy_tuple_to_url(p)
-                if url_p not in DEAD_PROXIES_SET or len(DEAD_PROXIES_SET) >= len(lines):
-                    VK_FIXED_PROXY_URL = url_p
-                    return VK_FIXED_PROXY_URL
+                VK_FIXED_PROXY_URL = proxy_tuple_to_url(p)
+                print(f"[VK proxy] using {VK_FIXED_PROXY_URL}")
+                return VK_FIXED_PROXY_URL
         return None
     return VK_FIXED_PROXY_URL
 
@@ -365,7 +362,7 @@ def get_ytdlp_proxy_str() -> Optional[str]:
     return get_vk_proxy_url()
 
 # =========================================================
-# ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM
+# НАДЕЖНЫЙ ЗАГРУЗЧИК ФАЙЛОВ TELEGRAM
 # =========================================================
 
 def _extract_relative_path(remote_path: str) -> str:
@@ -379,18 +376,24 @@ def _extract_relative_path(remote_path: str) -> str:
         if idx != -1:
             return p[idx+1:]
     parts = [x for x in p.split("/") if x]
-    return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
+    if len(parts) >= 2:
+        return "/".join(parts[-2:])
+    return parts[-1] if parts else ""
 
 
 async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str], destination: str) -> bool:
     file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
+    print(f"[download_tg_file] START file_id={file_id[:40]}... dest={destination}")
+
     if not LOCAL_SERVER_URL:
         try:
             await bot.download(file_obj, destination=destination)
             if os.path.exists(destination) and os.path.getsize(destination) > 0:
+                print(f"[download_tg_file] OK via bot.download, size={os.path.getsize(destination)}")
                 return True
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[download_tg_file] bot.download FAILED: {type(e).__name__}: {e}")
+
     try:
         file_info = await bot.get_file(file_id)
         raw_path = file_info.file_path or ""
@@ -416,8 +419,12 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
                     urls_to_try.append(f"{base_url}/file/bot{BOT_TOKEN}/{rel2}")
             if raw_path.startswith("http"):
                 urls_to_try.append(raw_path)
+
+            seen = set()
+            urls_to_try = [u for u in urls_to_try if u not in seen and not seen.add(u)]
+
             async with aiohttp.ClientSession() as sess:
-                for u in list(dict.fromkeys(urls_to_try)):
+                for u in urls_to_try:
                     try:
                         async with sess.get(u, timeout=90) as resp:
                             if resp.status == 200:
@@ -429,23 +436,27 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
                     except Exception:
                         pass
 
-        if remote_path:
-            official_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{remote_path}"
-            async with aiohttp.ClientSession() as sess:
-                async with sess.get(official_url, timeout=90) as resp:
-                    if resp.status == 200:
-                        data = await resp.read()
-                        if data:
-                            with open(destination, "wb") as f:
-                                f.write(data)
-                            return True
+        try:
+            if remote_path:
+                official_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{remote_path}"
+                async with aiohttp.ClientSession() as sess:
+                    async with sess.get(official_url, timeout=90) as resp:
+                        if resp.status == 200:
+                            data = await resp.read()
+                            if data:
+                                with open(destination, "wb") as f:
+                                    f.write(data)
+                                return True
+        except Exception:
+            pass
+
     except Exception as e:
-        print(f"[download_tg_file] error: {e}")
+        print(f"[download_tg_file] get_file FAILED: {type(e).__name__}: {e}")
 
     return os.path.exists(destination) and os.path.getsize(destination) > 0
 
 # =========================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ И VK-КУКИ
 # =========================================================
 
 def get_vk_cookies_raw() -> str:
@@ -462,17 +473,22 @@ def get_vk_cookies_raw() -> str:
 
 async def check_vk_proxy_at_startup():
     proxy_url = get_vk_proxy_url()
+    msg_lines = ["<b>Проверка при старте:</b>"]
+    if not proxy_url:
+        msg_lines.append("Прокси НЕ задан.")
+    else:
+        msg_lines.append(f"Прокси: <code>{html.escape(proxy_url)}</code>")
     ff_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     fp_ok = bool(_FFPROBE_BIN and (os.path.exists(_FFPROBE_BIN) or shutil.which("ffprobe")))
-    lines = [
-        "<b>Старт бота</b>",
-        f"Прокси: <code>{html.escape(proxy_url or 'нет')}</code>",
-        f"ffmpeg/ffprobe: {'OK' if ff_ok else 'НЕТ'} / {'OK' if fp_ok else 'НЕТ'}",
-        f"cookies.txt: {'OK' if os.path.exists('cookies.txt') else 'НЕТ'} | POT: {'OK' if POT_PROVIDER_URL else 'НЕТ'}",
-        f"VK_TOKEN: {'OK' if bool(VK_TOKEN) else 'НЕТ'} | VK_COOKIES: {'OK' if bool(get_vk_cookies_raw()) else 'НЕТ'}",
-    ]
+    msg_lines.append(f"ffmpeg: <b>{'OK' if ff_ok else 'НЕТ'}</b>")
+    msg_lines.append(f"ffprobe: <b>{'OK' if fp_ok else 'НЕТ'}</b>")
+    msg_lines.append(f"PySocks: <b>{'OK' if _PYSOCKS_AVAILABLE else 'НЕТ'}</b>")
+    msg_lines.append(f"cookies.txt: <b>{'OK' if os.path.exists('cookies.txt') else 'НЕТ'}</b>")
+    msg_lines.append(f"VK_TOKEN: <b>{'OK' if bool(VK_TOKEN) else 'НЕТ'}</b>")
+    msg_lines.append(f"VK_COOKIES: <b>{'OK' if bool(get_vk_cookies_raw()) else 'НЕТ'}</b>")
+    msg_lines.append(f"POT provider: <b>{'OK' if POT_PROVIDER_URL else 'НЕТ'}</b>")
     try:
-        await bot.send_message(ADMIN_ID, "\n".join(lines), parse_mode="HTML")
+        await bot.send_message(ADMIN_ID, "\n".join(msg_lines), parse_mode="HTML")
     except Exception:
         pass
 
@@ -523,18 +539,18 @@ async def notify_admin(
             actor = actor_or_text
             actor_lbl = format_tg_user_label(actor) if isinstance(actor, types.User) else f"ID: <code>{actor}</code>"
             lines = [
-                f"<b>{html.escape(action or 'Событие')}</b>",
-                f"Кто: {actor_lbl}",
+                f"🔔 <b>{html.escape(action or 'Событие')}</b>",
+                f"👤 <b>Кто:</b> {actor_lbl}",
             ]
             if target:
-                lines.append(f"Цель: <code>{html.escape(str(target))}</code>")
+                lines.append(f"🎯 <b>Цель:</b> <code>{html.escape(str(target))}</code>")
             if account_label:
                 acc_str = html.escape(str(account_label))
                 if acc_id is not None:
                     acc_str += f" (ID:{acc_id})"
-                lines.append(f"Аккаунт: {acc_str}")
+                lines.append(f"📱 <b>Аккаунт:</b> {acc_str}")
             if details:
-                lines.append(f"Детали: {html.escape(str(details))}")
+                lines.append(f"ℹ️ <b>Детали:</b> {html.escape(str(details))}")
             text = "\n".join(lines)
         await bot.send_message(ADMIN_ID, text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=True)
     except Exception as e:
@@ -546,6 +562,12 @@ def apply_spintax(text: str) -> str:
     while re.search(pattern, text):
         text = re.sub(pattern, lambda m: random.choice(m.group(1).split('|')), text)
     return text
+
+
+def get_bot_handle() -> str:
+    if not BOT_USERNAME:
+        return ""
+    return f"@{BOT_USERNAME.lstrip('@')}"
 
 
 def normalize_phone_number(raw_str: str) -> Optional[str]:
@@ -561,6 +583,15 @@ def normalize_phone_number(raw_str: str) -> Optional[str]:
     return None
 
 
+def normalize_surname_stem(surname: str) -> str:
+    s = surname.strip().lower()
+    suffixes = ['ова', 'ева', 'ина', 'ына', 'ская', 'цкая', 'ая', 'яя', 'ов', 'ев', 'ин', 'ын', 'ский', 'цкий', 'ий', 'ый']
+    for suffix in suffixes:
+        if s.endswith(suffix) and len(s) > len(suffix) + 2:
+            return s[:-len(suffix)]
+    return s
+
+
 async def fetch_telegram_login_code(client: TelegramClient) -> Optional[tuple[str, str]]:
     try:
         msgs = await client.get_messages(777000, limit=3)
@@ -570,10 +601,12 @@ async def fetch_telegram_login_code(client: TelegramClient) -> Optional[tuple[st
             match = re.search(r'\b(\d{5,6})\b', m.text)
             if match:
                 msg_time = m.date.timestamp() if m.date else 0
-                if (datetime.now().timestamp() - msg_time) < 300:
+                now = datetime.now().timestamp()
+                if (now - msg_time) < 300:
                     return match.group(1), m.text
         return None
-    except Exception:
+    except Exception as e:
+        print(f"Ошибка получения кода 777000: {e}")
         return None
 
 # =========================================================
@@ -631,24 +664,7 @@ def init_db():
                 current_index INTEGER DEFAULT 0,
                 media_ids_json TEXT,
                 mail_text TEXT,
-                auto_rotate INTEGER DEFAULT 0,
-                mail_mode TEXT DEFAULT 'dm'
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS mailing_sent_log (
-                mode TEXT NOT NULL,
-                target_key TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (mode, target_key)
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS invited_history (
-                chat_key TEXT NOT NULL,
-                user_key TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                PRIMARY KEY (chat_key, user_key)
+                auto_rotate INTEGER DEFAULT 0
             )
         """)
         cursor.execute("PRAGMA table_info(user_accounts)")
@@ -668,11 +684,6 @@ def init_db():
             cursor.execute("ALTER TABLE allowed_users ADD COLUMN last_name TEXT DEFAULT ''")
         if 'access_source' not in usr_cols:
             cursor.execute("ALTER TABLE allowed_users ADD COLUMN access_source TEXT DEFAULT 'manual'")
-
-        cursor.execute("PRAGMA table_info(mailings)")
-        mail_cols = [c[1] for c in cursor.fetchall()]
-        if 'mail_mode' not in mail_cols:
-            cursor.execute("ALTER TABLE mailings ADD COLUMN mail_mode TEXT DEFAULT 'dm'")
 
         conn.commit()
 
@@ -695,34 +706,6 @@ def set_bot_setting(key: str, value: str):
         conn.commit()
 
 
-def is_target_already_sent(mode: str, target_key: str) -> bool:
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT 1 FROM mailing_sent_log WHERE mode = ? AND target_key = ?", (mode, target_key.lower()))
-        return cursor.fetchone() is not None
-
-
-def mark_target_sent(mode: str, target_key: str):
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO mailing_sent_log (mode, target_key) VALUES (?, ?)", (mode, target_key.lower()))
-        conn.commit()
-
-
-def get_invited_users_for_chat(chat_key: str) -> set:
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT user_key FROM invited_history WHERE chat_key = ?", (chat_key.lower(),))
-        return {r[0] for r in cursor.fetchall()}
-
-
-def mark_invited_user(chat_key: str, user_key: str):
-    with sqlite3.connect(DB_PATH) as conn:
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR IGNORE INTO invited_history (chat_key, user_key) VALUES (?, ?)", (chat_key.lower(), user_key.lower()))
-        conn.commit()
-
-
 def format_datetime(dt_str: Optional[str]) -> str:
     if not dt_str:
         return "Никогда"
@@ -736,7 +719,13 @@ def format_datetime(dt_str: Optional[str]) -> str:
 def format_account_display_name(phone: str, first_name: Optional[str] = None, last_name: Optional[str] = None, username: Optional[str] = None, emoji: Optional[str] = None) -> str:
     name_parts = [p for p in [first_name, last_name] if p]
     full_name = " ".join(name_parts).strip()
-    name_str = f"({full_name} | @{username})" if full_name and username else (f"({full_name})" if full_name else (f"(@{username})" if username else ""))
+    name_str = ""
+    if full_name and username:
+        name_str = f"({full_name} | @{username})"
+    elif full_name:
+        name_str = f"({full_name})"
+    elif username:
+        name_str = f"(@{username})"
     prefix = f"{emoji} " if emoji else ""
     return f"{prefix}{phone} {name_str}".strip()
 
@@ -750,17 +739,17 @@ def update_account_status_in_db(acc_id: int, emoji: str):
         conn.commit()
 
 
-def create_mailing_record(user_id: int, account_phone: str, targets: List[str], mail_text: str, media_ids: List[str], auto_rotate: int = 0, mail_mode: str = "dm") -> int:
+def create_mailing_record(user_id: int, account_phone: str, targets: List[str], mail_text: str, media_ids: List[str], auto_rotate: int = 0) -> int:
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO mailings (
                 user_id, account_phone, status, total_targets, text_preview,
-                targets_json, media_ids_json, mail_text, auto_rotate, mail_mode
-            ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
+                targets_json, media_ids_json, mail_text, auto_rotate
+            ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
         """, (
             user_id, account_phone, len(targets), mail_text[:100],
-            json.dumps(targets), json.dumps(media_ids), mail_text, auto_rotate, mail_mode
+            json.dumps(targets), json.dumps(media_ids), mail_text, auto_rotate
         ))
         conn.commit()
         return cursor.lastrowid
@@ -813,7 +802,7 @@ def get_user_mailings(user_id: int, limit: int = 20):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT id, account_phone, status, total_targets, success_count, failed_count, text_preview, started_at, ended_at, mail_mode
+            SELECT id, account_phone, status, total_targets, success_count, failed_count, text_preview, started_at, ended_at
             FROM mailings WHERE user_id = ?
             ORDER BY id DESC LIMIT ?
         """, (user_id, limit))
@@ -824,7 +813,7 @@ def get_mailing_by_id(mailing_id: int, user_id: int):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            SELECT id, account_phone, status, total_targets, success_count, failed_count, text_preview, started_at, ended_at, targets_json, current_index, media_ids_json, mail_text, auto_rotate, mail_mode
+            SELECT id, account_phone, status, total_targets, success_count, failed_count, text_preview, started_at, ended_at, targets_json, current_index, media_ids_json, mail_text, auto_rotate
             FROM mailings WHERE id = ? AND user_id = ?
         """, (mailing_id, user_id))
         return cursor.fetchone()
@@ -838,11 +827,12 @@ async def auto_clean_temp_files():
             if os.path.exists(TEMP_PHOTOS_DIR):
                 for filename in os.listdir(TEMP_PHOTOS_DIR):
                     filepath = os.path.join(TEMP_PHOTOS_DIR, filename)
-                    if os.path.isfile(filepath) and now - os.path.getmtime(filepath) > 3600:
-                        try:
-                            os.remove(filepath)
-                        except Exception:
-                            pass
+                    if os.path.isfile(filepath):
+                        if now - os.path.getmtime(filepath) > 3600:
+                            try:
+                                os.remove(filepath)
+                            except Exception:
+                                pass
         except Exception:
             pass
 
@@ -873,7 +863,10 @@ def set_user_access_status(
         new_fn = first_name if first_name is not None else (existing[1] if existing else "")
         new_ln = last_name if last_name is not None else (existing[2] if existing else "")
         if access_source is not None:
-            new_src = "manual" if (existing and existing[3] == "manual" and access_source == "auto") else access_source
+            if existing and existing[3] == "manual" and access_source == "auto":
+                new_src = "manual"
+            else:
+                new_src = access_source
         else:
             new_src = existing[3] if existing else "manual"
         cursor.execute("""
@@ -924,12 +917,31 @@ def get_all_managed_users_detailed():
         return cursor.fetchall()
 
 
+def get_all_managed_users():
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT user_id, status FROM allowed_users")
+        return [row for row in cursor.fetchall() if row[0] != ADMIN_ID]
+
+
+def format_managed_user_display(uid: int, username: str = "", first_name: str = "", last_name: str = "") -> str:
+    full_name = " ".join([p for p in [first_name, last_name] if p]).strip()
+    parts = []
+    if full_name:
+        parts.append(full_name)
+    if username:
+        parts.append(f"@{username}")
+    if parts:
+        return f"{' | '.join(parts)} [{uid}]"
+    return f"ID {uid}"
+
+
 def add_account_to_db(owner_id: int, phone: str, session_string: str, first_name: str = "", last_name: str = "", username: str = "", is_shared: int = 1):
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
         cursor.execute(
             "INSERT INTO user_accounts (owner_id, phone, session_string, first_name, last_name, username, is_shared) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (owner_id, phone, session_string, first_name or "", last_name or "", username or "", is_shared),
+            (owner_id, phone, session_string, first_name or "", last_name or "", username or "", is_shared)
         )
         conn.commit()
 
@@ -939,7 +951,11 @@ def update_account_profile_info(acc_id: int, first_name: str, last_name: str, us
         return
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("UPDATE user_accounts SET first_name = ?, last_name = ?, username = ? WHERE id = ?", (first_name or "", last_name or "", username or "", acc_id))
+        cursor.execute("""
+            UPDATE user_accounts
+            SET first_name = ?, last_name = ?, username = ?
+            WHERE id = ?
+        """, (first_name or "", last_name or "", username or "", acc_id))
         conn.commit()
 
 
@@ -986,7 +1002,11 @@ def get_account_by_id(acc_id: int):
 def get_all_shared_accounts_pool():
     with sqlite3.connect(DB_PATH) as conn:
         cursor = conn.cursor()
-        cursor.execute("SELECT id, owner_id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji, is_shared FROM user_accounts ORDER BY id DESC")
+        cursor.execute("""
+            SELECT id, owner_id, phone, session_string, last_mailed_at, first_name, last_name, username, status_emoji, is_shared
+            FROM user_accounts
+            ORDER BY id DESC
+        """)
         return cursor.fetchall()
 
 
@@ -1054,16 +1074,17 @@ async def _connect_telethon_with_fallback(session_str: str) -> Optional[Telegram
     proxy = get_random_proxy() if _PYSOCKS_AVAILABLE else None
     if proxy:
         try:
-            c = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=proxy, timeout=12, connection_retries=1)
-            await asyncio.wait_for(c.connect(), timeout=12.0)
+            c = TelegramClient(StringSession(session_str), API_ID, API_HASH, proxy=proxy, timeout=15, connection_retries=1)
+            await asyncio.wait_for(c.connect(), timeout=15.0)
             return c
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[_connect_telethon proxy err]: {e}")
     try:
-        c = TelegramClient(StringSession(session_str), API_ID, API_HASH, timeout=12, connection_retries=1)
-        await asyncio.wait_for(c.connect(), timeout=12.0)
+        c = TelegramClient(StringSession(session_str), API_ID, API_HASH, timeout=15, connection_retries=1)
+        await asyncio.wait_for(c.connect(), timeout=15.0)
         return c
-    except Exception:
+    except Exception as e:
+        print(f"[_connect_telethon direct err]: {e}")
         return None
 
 
@@ -1077,7 +1098,7 @@ async def get_parser_client_with_info(user_id: int):
         if not c:
             continue
         try:
-            if await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
+            if await asyncio.wait_for(c.is_user_authorized(), timeout=10.0):
                 update_account_last_used(acc_id)
                 lbl = format_account_display_name(phone, fn, ln, un)
                 return c, True, {'id': acc_id, 'phone': phone, 'label': lbl}
@@ -1092,7 +1113,7 @@ async def get_parser_client_with_info(user_id: int):
         c = await _connect_telethon_with_fallback(SYSTEM_SESSION_ENV)
         if c:
             try:
-                if await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
+                if await asyncio.wait_for(c.is_user_authorized(), timeout=10.0):
                     return c, True, {'id': 0, 'phone': 'System', 'label': 'Системный аккаунт'}
                 await c.disconnect()
             except Exception:
@@ -1124,7 +1145,7 @@ async def _switch_pool_client(parser_client: Optional[TelegramClient], should_di
         if not c:
             continue
         try:
-            if await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
+            if await asyncio.wait_for(c.is_user_authorized(), timeout=10.0):
                 update_account_last_used(acc_id)
                 lbl = format_account_display_name(phone, fn, ln, un)
                 return c, True, acc_id, lbl
@@ -1138,19 +1159,18 @@ async def _switch_pool_client(parser_client: Optional[TelegramClient], should_di
     return None, False, None, ""
 
 # =========================================================
-# ДОСТУП, ГЛАВНОЕ МЕНЮ И МОИ АККАУНТЫ
+# ДОСТУП, ГЛАВНОЕ МЕНЮ И АККАУНТЫ
 # =========================================================
 
 def get_main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text="Собрать комментарии", callback_data="menu:comments")],
-        [InlineKeyboardButton(text="Парсинг VK", callback_data="menu:vk_parse"), InlineKeyboardButton(text="Поиск каналов и чатов", callback_data="menu:tg_search")],
-        [InlineKeyboardButton(text="Поиск по номерам", callback_data="menu:phones"), InlineKeyboardButton(text="Инвайтинг", callback_data="menu:inviting")],
-        [InlineKeyboardButton(text="Масслукинг", callback_data="menu:masslooking"), InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts")],
-        [InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing")],
+        [InlineKeyboardButton(text="✉️ Рассылка", callback_data="menu:mailing"), InlineKeyboardButton(text="👥 Инвайтинг", callback_data="menu:inviting")],
+        [InlineKeyboardButton(text="💬 Сбор комментариев", callback_data="menu:comments"), InlineKeyboardButton(text="📞 Поиск по номерам", callback_data="menu:phones")],
+        [InlineKeyboardButton(text="👁 Масслукинг", callback_data="menu:masslooking"), InlineKeyboardButton(text="🔍 Поиск каналов/чатов", callback_data="menu:tg_search")],
+        [InlineKeyboardButton(text="🔵 Парсинг VK", callback_data="menu:vk_parse"), InlineKeyboardButton(text="📱 Мои аккаунты", callback_data="menu:accounts")],
     ]
     if user_id == ADMIN_ID:
-        rows.append([InlineKeyboardButton(text="Админ-панель", callback_data="menu:admin")])
+        rows.append([InlineKeyboardButton(text="⚙️ Админ-панель", callback_data="menu:admin")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1165,24 +1185,32 @@ async def check_access(event: Union[types.Message, types.CallbackQuery]) -> bool
     if status == "approved":
         return True
     if status == "blocked":
+        msg_txt = "⛔️ <b>Ваш доступ заблокирован администратором.</b>"
         if isinstance(event, types.CallbackQuery):
             await event.answer("Доступ заблокирован", show_alert=True)
         else:
-            await event.answer("Доступ заблокирован администратором.")
+            await event.answer(msg_txt, parse_mode="HTML")
         return False
     if count_user_accounts(user.id) > 0:
         set_user_access_status(user.id, "approved", user.username, user.first_name, user.last_name, access_source="auto")
         return True
 
-    text = "Нет доступа. Добавьте аккаунт или запросите доступ."
+    text = (
+        "⛔️ <b>Доступ ограничен.</b>\n\n"
+        "Чтобы получить доступ, добавьте хотя бы 1 рабочий Telegram аккаунт в раздел «Мои аккаунты» "
+        "(доступ откроется автоматически) или отправьте запрос администратору."
+    )
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Добавить аккаунт", callback_data="acc:add")],
-        [InlineKeyboardButton(text="Запросить доступ", callback_data="req_access")],
+        [InlineKeyboardButton(text="📱 Добавить аккаунт", callback_data="acc:add")],
+        [InlineKeyboardButton(text="📩 Запросить доступ", callback_data="req_access")],
     ])
     if isinstance(event, types.CallbackQuery):
-        await event.message.answer(text, reply_markup=kb)
+        try:
+            await event.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        except Exception:
+            pass
     else:
-        await event.answer(text, reply_markup=kb)
+        await event.answer(text, reply_markup=kb, parse_mode="HTML")
     return False
 
 
@@ -1193,7 +1221,8 @@ async def cmd_start(message: types.Message, state: FSMContext):
     if not await check_access(message):
         return
     await message.answer(
-        "<b>Меню</b>",
+        f"👋 Привет, <b>{html.escape(message.from_user.first_name or 'пользователь')}</b>!\n\n"
+        "Выберите нужный инструмент в меню ниже:",
         reply_markup=get_main_menu_kb(message.from_user.id),
         parse_mode="HTML",
     )
@@ -1207,7 +1236,6 @@ async def cmd_menu(message: types.Message, state: FSMContext):
 @dp.callback_query(F.data == "menu:close")
 async def callback_close(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
-    await callback.answer()
     try:
         await callback.message.delete()
     except Exception:
@@ -1223,10 +1251,10 @@ async def callback_menu_main(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     if not await check_access(callback):
         return
-    await callback.message.answer(
-        "<b>Меню</b>",
+    await safe_edit_text(
+        callback.message,
+        "👋 Главное меню. Выберите нужный инструмент:",
         reply_markup=get_main_menu_kb(callback.from_user.id),
-        parse_mode="HTML",
     )
 
 
@@ -1234,56 +1262,44 @@ async def callback_menu_main(callback: types.CallbackQuery, state: FSMContext):
 async def callback_req_access(callback: types.CallbackQuery):
     u = callback.from_user
     if get_user_access_status(u.id) == "blocked":
-        await callback.answer("Заблокирован", show_alert=True)
+        await callback.answer("Вы заблокированы", show_alert=True)
         return
     set_user_access_status(u.id, "pending", u.username, u.first_name, u.last_name, access_source="manual")
-    await callback.answer("Запрос отправлен", show_alert=True)
+    await callback.answer("Запрос отправлен администратору!", show_alert=True)
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Одобрить", callback_data=f"adm_appr:{u.id}")],
-        [InlineKeyboardButton(text="Заблокировать", callback_data=f"adm_block:{u.id}")],
+        [InlineKeyboardButton(text="✅ Одобрить", callback_data=f"adm_appr:{u.id}")],
+        [InlineKeyboardButton(text="⛔️ Заблокировать", callback_data=f"adm_block:{u.id}")],
     ])
-    await notify_admin(f"Запрос доступа: {format_tg_user_label(u)}", reply_markup=kb)
-
-
-def _render_accounts_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    accs = get_user_accounts(user_id)
-    buttons = []
-    lines = ["<b>Мои аккаунты</b>\n"]
-    if not accs:
-        lines.append("Нет добавленных аккаунтов.")
-    else:
-        for a in accs[:30]:
-            a_id, phone, _, _, fn, ln, un, em, is_sh, _ = a
-            lbl = format_account_display_name(phone, fn, ln, un, em)
-            lines.append(f"• {html.escape(lbl)} [{'Пул' if is_sh else 'Личный'}]")
-            buttons.append([InlineKeyboardButton(text=f"{em} {phone}", callback_data=f"acc_card:{a_id}")])
-    if len(accs) < MAX_ACCOUNTS_PER_USER or user_id == ADMIN_ID:
-        buttons.append([InlineKeyboardButton(text="Добавить аккаунт", callback_data="acc:add")])
-    buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+    await notify_admin(f"📩 Запрос доступа от {format_tg_user_label(u)}", reply_markup=kb)
 
 
 @dp.callback_query(F.data == "menu:accounts")
 async def show_accounts_menu(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
     await callback.answer()
-    text, kb = _render_accounts_menu(callback.from_user.id)
-    await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
-
-
-@dp.callback_query(F.data == "acc:list_refresh")
-async def refresh_accounts_menu(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    text, kb = _render_accounts_menu(callback.from_user.id)
-    await safe_edit_text(callback.message, text, reply_markup=kb)
+    accs = get_user_accounts(callback.from_user.id)
+    buttons = []
+    lines = ["<b>📱 Управление аккаунтами:</b>\n"]
+    if not accs:
+        lines.append("<i>Аккаунтов пока нет. Добавьте хотя бы один аккаунт.</i>")
+    else:
+        for a in accs[:30]:
+            a_id, phone, _, last_m, fn, ln, un, em, is_sh, _ = a
+            lbl = format_account_display_name(phone, fn, ln, un, em)
+            sh_lbl = " [Пул]" if is_sh else " [Личный]"
+            lines.append(f"• {html.escape(lbl)}{sh_lbl}")
+            buttons.append([InlineKeyboardButton(text=f"{em} {phone}", callback_data=f"acc_card:{a_id}")])
+    if len(accs) < MAX_ACCOUNTS_PER_USER or callback.from_user.id == ADMIN_ID:
+        buttons.append([InlineKeyboardButton(text="➕ Добавить аккаунт", callback_data="acc:add")])
+    buttons.append([InlineKeyboardButton(text="<< Главное меню", callback_data="menu:main")])
+    await safe_edit_text(callback.message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 @dp.callback_query(F.data == "acc:add")
 async def start_add_account(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     if callback.from_user.id != ADMIN_ID and count_user_accounts(callback.from_user.id) >= MAX_ACCOUNTS_PER_USER:
-        await callback.message.answer(f"Лимит аккаунтов: {MAX_ACCOUNTS_PER_USER}.")
+        await callback.message.answer(f"Достигнут лимит аккаунтов ({MAX_ACCOUNTS_PER_USER}).")
         return
     old = temp_auth_clients.pop(callback.from_user.id, None)
     if old and old.get("client"):
@@ -1292,15 +1308,19 @@ async def start_add_account(callback: types.CallbackQuery, state: FSMContext):
         except Exception:
             pass
     await state.set_state(AddAccountSG.waiting_for_phone)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer("Номер телефона (например +79123456789):", reply_markup=kb)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="menu:accounts")]])
+    await safe_edit_text(
+        callback.message,
+        "<b>Добавление Telegram аккаунта</b>\n\nОтправьте номер телефона (например: <code>+79123456789</code>):",
+        reply_markup=kb,
+    )
 
 
 @dp.message(AddAccountSG.waiting_for_phone, F.text)
 async def process_account_phone(message: types.Message, state: FSMContext):
     phone_clean = normalize_phone_number(message.text.strip())
     if not phone_clean:
-        await message.answer("Неверный номер. Введите снова:")
+        await message.answer("Неверный формат номера. Попробуйте снова (например +79123456789):")
         return
     proxy = get_random_proxy() if _PYSOCKS_AVAILABLE else None
     client = TelegramClient(StringSession(), API_ID, API_HASH, proxy=proxy) if proxy else TelegramClient(StringSession(), API_ID, API_HASH)
@@ -1313,13 +1333,17 @@ async def process_account_phone(message: types.Message, state: FSMContext):
             "phone_code_hash": res.phone_code_hash,
         }
         await state.set_state(AddAccountSG.waiting_for_code)
-        await message.answer(f"Код отправлен на +{phone_clean}. Введите код:")
+        await message.answer(
+            f"📩 Код подтверждения отправлен на <b>+{phone_clean}</b>.\n"
+            "Введите код (можно через пробел, например <code>1 2 3 4 5</code>):",
+            parse_mode="HTML",
+        )
     except Exception as e:
         try:
             await client.disconnect()
         except Exception:
             pass
-        await message.answer(f"Причина ошибки: {html.escape(str(e))}", parse_mode="HTML")
+        await message.answer(f"Ошибка отправки кода: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
 
 
 @dp.message(AddAccountSG.waiting_for_code, F.text)
@@ -1327,9 +1351,10 @@ async def process_account_code(message: types.Message, state: FSMContext):
     data = temp_auth_clients.get(message.from_user.id)
     if not data:
         await state.clear()
-        await message.answer("Сессия истекла. Откройте добавление заново.")
+        await message.answer("Сессия авторизации истекла. Начните заново.")
         return
-    client, phone = data["client"], data["phone"]
+    client = data["client"]
+    phone = data["phone"]
     code = re.sub(r'[^\d]', '', message.text)
     if not code:
         await message.answer("Введите цифры кода:")
@@ -1338,13 +1363,13 @@ async def process_account_code(message: types.Message, state: FSMContext):
         await client.sign_in(phone=f"+{phone}", code=code, phone_code_hash=data["phone_code_hash"])
     except SessionPasswordNeededError:
         await state.set_state(AddAccountSG.waiting_for_password)
-        await message.answer("Введите пароль 2FA:")
+        await message.answer("🔐 На аккаунте включен облачный пароль (2FA). Введите пароль:")
         return
     except (PhoneCodeInvalidError, PhoneCodeExpiredError) as e:
-        await message.answer(f"Причина: {type(e).__name__}. Введите код заново:")
+        await message.answer(f"Неверный или просроченный код ({type(e).__name__}). Введите снова:")
         return
     except Exception as e:
-        await message.answer(f"Причина: {html.escape(str(e))}", parse_mode="HTML")
+        await message.answer(f"Ошибка входа: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         return
 
     await _finalize_added_account(message, state, client, phone)
@@ -1355,16 +1380,17 @@ async def process_account_password(message: types.Message, state: FSMContext):
     data = temp_auth_clients.get(message.from_user.id)
     if not data:
         await state.clear()
-        await message.answer("Сессия истекла.")
+        await message.answer("Сессия истекла. Начните заново.")
         return
-    client, phone = data["client"], data["phone"]
+    client = data["client"]
+    phone = data["phone"]
     try:
         await client.sign_in(password=message.text.strip())
     except PasswordHashInvalidError:
-        await message.answer("Неверный пароль 2FA. Введите снова:")
+        await message.answer("Неверный пароль 2FA. Попробуйте ещё раз:")
         return
     except Exception as e:
-        await message.answer(f"Причина: {html.escape(str(e))}", parse_mode="HTML")
+        await message.answer(f"Ошибка пароля: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         return
 
     await _finalize_added_account(message, state, client, phone)
@@ -1380,14 +1406,25 @@ async def _finalize_added_account(message: types.Message, state: FSMContext, cli
         add_account_to_db(message.from_user.id, phone, sess_str, fn, ln, un, is_shared=1)
         if message.from_user.id != ADMIN_ID:
             set_user_access_status(
-                message.from_user.id, "approved",
-                message.from_user.username, message.from_user.first_name, message.from_user.last_name,
+                message.from_user.id,
+                "approved",
+                message.from_user.username,
+                message.from_user.first_name,
+                message.from_user.last_name,
                 access_source="auto",
             )
-        await notify_admin(message.from_user, "Добавлен аккаунт", target=f"+{phone}", details=f"{fn} {ln} (@{un or '-'})")
+        await notify_admin(
+            message.from_user,
+            "Добавлен новый аккаунт",
+            target=f"+{phone}",
+            details=f"{fn} {ln} (@{un or '-'}) | Добавлен в общий пул",
+        )
         await message.answer(
-            f"Аккаунт <b>+{phone}</b> добавлен.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            f"✅ Аккаунт <b>+{phone}</b> успешно привязан и добавлен в пул!",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📱 Мои аккаунты", callback_data="menu:accounts")],
+                [InlineKeyboardButton(text="<< Главное меню", callback_data="menu:main")],
+            ]),
             parse_mode="HTML",
         )
     finally:
@@ -1405,30 +1442,31 @@ async def view_account_card(callback: types.CallbackQuery):
     acc_id = int(callback.data.split(":")[1])
     acc = get_account_by_id(acc_id)
     if not acc:
-        await safe_edit_text(callback.message, "Аккаунт не найден.")
+        await callback.message.edit_text("Аккаунт не найден.")
         return
     _, owner_id, phone, _, last_used, fn, ln, un, em, is_sh = acc
     if owner_id != callback.from_user.id and callback.from_user.id != ADMIN_ID:
         return
     text = (
-        f"<b>Аккаунт +{phone}</b>\n\n"
-        f"Имя: {html.escape(fn or '-')} {html.escape(ln or '')}\n"
+        f"📱 <b>Аккаунт +{phone}</b>\n\n"
+        f"Имя: <b>{html.escape(fn or '-')} {html.escape(ln or '')}</b>\n"
         f"Username: @{html.escape(un or '-')}\n"
-        f"Статус: {em} | Пул: {'Да' if is_sh else 'Нет'}\n"
-        f"Использован: {format_datetime(last_used)}"
+        f"Статус: <b>{em}</b>\n"
+        f"В общем пуле: <b>{'Да' if is_sh else 'Нет'}</b>\n"
+        f"Последняя активность: {format_datetime(last_used)}"
     )
     buttons = [
-        [InlineKeyboardButton(text="Код из 777000", callback_data=f"acc_code:{acc_id}")],
+        [InlineKeyboardButton(text="🔑 Код из 777000", callback_data=f"acc_code:{acc_id}")],
         [
-            InlineKeyboardButton(text="Имя", callback_data=f"acc_edit_fn:{acc_id}"),
-            InlineKeyboardButton(text="Юзернейм", callback_data=f"acc_edit_un:{acc_id}"),
+            InlineKeyboardButton(text="✏️ Имя", callback_data=f"acc_edit_fn:{acc_id}"),
+            InlineKeyboardButton(text="✏️ Юзернейм", callback_data=f"acc_edit_un:{acc_id}"),
         ],
         [
-            InlineKeyboardButton(text="Био", callback_data=f"acc_edit_bio:{acc_id}"),
-            InlineKeyboardButton(text="Аватарка", callback_data=f"acc_edit_photo:{acc_id}"),
+            InlineKeyboardButton(text="✏️ Био", callback_data=f"acc_edit_bio:{acc_id}"),
+            InlineKeyboardButton(text="🖼 Аватарка", callback_data=f"acc_edit_photo:{acc_id}"),
         ],
-        [InlineKeyboardButton(text="Удалить", callback_data=f"acc_del:{acc_id}")],
-        [InlineKeyboardButton(text="Назад", callback_data="acc:list_refresh")],
+        [InlineKeyboardButton(text="🗑 Удалить аккаунт", callback_data=f"acc_del:{acc_id}")],
+        [InlineKeyboardButton(text="<< Назад к аккаунтам", callback_data="menu:accounts")],
     ]
     await safe_edit_text(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
@@ -1438,20 +1476,23 @@ async def get_777000_code_callback(callback: types.CallbackQuery):
     acc_id = int(callback.data.split(":")[1])
     acc = get_account_by_id(acc_id)
     if not acc:
-        await callback.answer("Не найден", show_alert=True)
+        await callback.answer("Аккаунт не найден", show_alert=True)
         return
     client = await _connect_telethon_with_fallback(acc[3])
     if not client:
-        await callback.answer("Ошибка подключения", show_alert=True)
+        await callback.answer("Не удалось подключиться к аккаунту", show_alert=True)
         return
     try:
         res = await fetch_telegram_login_code(client)
         if res:
             code, raw_txt = res
-            await callback.message.answer(f"Код: <code>{code}</code>\n\n{html.escape(raw_txt)}", parse_mode="HTML")
+            await callback.message.answer(
+                f"🔑 <b>Код входа:</b> <code>{code}</code>\n\n{html.escape(raw_txt)}",
+                parse_mode="HTML",
+            )
             await callback.answer()
         else:
-            await callback.answer("Кодов за последние 5 мин нет", show_alert=True)
+            await callback.answer("Свежих кодов за последние 5 минут не найдено.", show_alert=True)
     finally:
         await client.disconnect()
 
@@ -1464,16 +1505,16 @@ async def start_edit_account_profile(callback: types.CallbackQuery, state: FSMCo
     await state.update_data(edit_acc_id=acc_id)
     if action == "acc_edit_fn":
         await state.set_state(EditProfileSG.waiting_for_first_name)
-        await callback.message.answer("Введите имя (или Имя | Фамилия):")
+        await callback.message.answer("Введите новое имя (или <code>Имя | Фамилия</code>):", parse_mode="HTML")
     elif action == "acc_edit_un":
         await state.set_state(EditProfileSG.waiting_for_username)
-        await callback.message.answer("Введите username (без @):")
+        await callback.message.answer("Введите новый @username (без @):")
     elif action == "acc_edit_bio":
         await state.set_state(EditProfileSG.waiting_for_bio)
-        await callback.message.answer("Введите Био (до 70 символов):")
+        await callback.message.answer("Введите новое описание (Био) до 70 символов:")
     elif action == "acc_edit_photo":
         await state.set_state(EditProfileSG.waiting_for_photo)
-        await callback.message.answer("Отправьте фото:")
+        await callback.message.answer("Отправьте новое фото для аватарки:")
 
 
 @dp.message(EditProfileSG.waiting_for_first_name, F.text)
@@ -1484,17 +1525,18 @@ async def apply_edit_name(message: types.Message, state: FSMContext):
     if not acc:
         return
     parts = [p.strip() for p in message.text.split("|", 1)]
-    fn, ln = parts[0], (parts[1] if len(parts) > 1 else "")
+    fn = parts[0]
+    ln = parts[1] if len(parts) > 1 else ""
     client = await _connect_telethon_with_fallback(acc[3])
     if not client:
-        await message.answer("Причина: ошибка подключения к аккаунту.")
+        await message.answer("Ошибка подключения к аккаунту.")
         return
     try:
         await client(UpdateProfileRequest(first_name=fn, last_name=ln))
         update_account_profile_info(acc[0], fn, ln, acc[7] or "")
-        await message.answer("Имя обновлено.")
+        await message.answer("✅ Имя обновлено!")
     except Exception as e:
-        await message.answer(f"Причина: {e}")
+        await message.answer(f"Ошибка: {e}")
     finally:
         await client.disconnect()
 
@@ -1509,14 +1551,16 @@ async def apply_edit_username(message: types.Message, state: FSMContext):
     new_un = message.text.strip().lstrip("@")
     client = await _connect_telethon_with_fallback(acc[3])
     if not client:
-        await message.answer("Причина: ошибка подключения к аккаунту.")
+        await message.answer("Ошибка подключения к аккаунту.")
         return
     try:
         await client(UpdateUsernameRequest(username=new_un))
         update_account_profile_info(acc[0], acc[5] or "", acc[6] or "", new_un)
-        await message.answer(f"Юзернейм @{html.escape(new_un)} установлен.", parse_mode="HTML")
+        await message.answer(f"✅ Юзернейм @{html.escape(new_un)} установлен!", parse_mode="HTML")
+    except (UsernameOccupiedError, UsernameInvalidError) as e:
+        await message.answer(f"Юзернейм занят или некорректен: {type(e).__name__}")
     except Exception as e:
-        await message.answer(f"Причина: {type(e).__name__}")
+        await message.answer(f"Ошибка: {e}")
     finally:
         await client.disconnect()
 
@@ -1530,13 +1574,13 @@ async def apply_edit_bio(message: types.Message, state: FSMContext):
         return
     client = await _connect_telethon_with_fallback(acc[3])
     if not client:
-        await message.answer("Причина: ошибка подключения к аккаунту.")
+        await message.answer("Ошибка подключения к аккаунту.")
         return
     try:
         await client(UpdateProfileRequest(about=message.text.strip()[:70]))
-        await message.answer("Био обновлено.")
+        await message.answer("✅ Био обновлено!")
     except Exception as e:
-        await message.answer(f"Причина: {e}")
+        await message.answer(f"Ошибка: {e}")
     finally:
         await client.disconnect()
 
@@ -1549,21 +1593,22 @@ async def apply_edit_photo(message: types.Message, state: FSMContext):
     if not acc:
         return
     tmp_path = os.path.join(TEMP_PHOTOS_DIR, f"ava_{acc[0]}.jpg")
-    if not await download_tg_file(message.photo[-1], destination=tmp_path):
-        await message.answer("Причина: не удалось загрузить фото из Telegram.")
+    ok = await download_tg_file(message.photo[-1], destination=tmp_path)
+    if not ok:
+        await message.answer("Не удалось загрузить фото.")
         return
     client = await _connect_telethon_with_fallback(acc[3])
     if not client:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
-        await message.answer("Причина: ошибка подключения к аккаунту.")
+        await message.answer("Ошибка подключения к аккаунту.")
         return
     try:
         uploaded = await client.upload_file(tmp_path)
         await client(UploadProfilePhotoRequest(file=uploaded))
-        await message.answer("Аватарка обновлена.")
+        await message.answer("✅ Аватарка обновлена!")
     except Exception as e:
-        await message.answer(f"Причина: {e}")
+        await message.answer(f"Ошибка: {e}")
     finally:
         await client.disconnect()
         if os.path.exists(tmp_path):
@@ -1579,91 +1624,19 @@ async def delete_account_callback(callback: types.CallbackQuery, state: FSMConte
     acc = get_account_by_id(acc_id)
     if acc and (acc[1] == callback.from_user.id or callback.from_user.id == ADMIN_ID):
         delete_account_from_db(acc_id)
-        await callback.answer("Удалён", show_alert=True)
-    await refresh_accounts_menu(callback, state)
-
-# =========================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ КУКОВ VK (ИСПОЛЬЗУЮТСЯ В ЧЕКЕРЕ И ПАРСЕРЕ)
-# =========================================================
-
-def parse_vk_cookies_any(raw_text: str) -> dict:
-    if not raw_text or not raw_text.strip():
-        return {}
-    s = raw_text.strip()
-    # JSON-массив (Cookie-Editor / EditThisCookie)
-    if s.startswith("[") or s.startswith("{"):
-        try:
-            data = json.loads(s)
-            if isinstance(data, list):
-                out = {}
-                for item in data:
-                    if isinstance(item, dict) and item.get("name") and "value" in item:
-                        out[str(item["name"])] = str(item["value"])
-                if out:
-                    return out
-            elif isinstance(data, dict):
-                return {str(k): str(v) for k, v in data.items()}
-        except Exception:
-            pass
-    # Netscape или построчный формат
-    cookies = {}
-    for line in s.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) >= 7:
-            cookies[parts[5].strip()] = parts[6].strip()
-        elif "=" in line and "\t" not in line:
-            for pair in line.split(";"):
-                if "=" in pair:
-                    k, v = pair.split("=", 1)
-                    if k.strip():
-                        cookies[k.strip()] = v.strip()
-    return cookies
-
-
-async def _get_vk_web_token_from_cookies(session: aiohttp.ClientSession) -> tuple[Optional[str], str]:
-    endpoints = [
-        ("POST", "https://login.vk.com/?act=web_token", {"version": "1", "app_id": "6287487"}, "https://vk.com"),
-        ("GET", "https://login.vk.com/?act=web_token&app_id=6287487", None, "https://vk.com"),
-        ("POST", "https://login.vk.ru/?act=web_token", {"version": "1", "app_id": "6287487"}, "https://vk.ru"),
-    ]
-    last_err = "не удалось получить web-токен из кук"
-    for method, url, data, origin in endpoints:
-        try:
-            hdrs = {"Origin": origin, "Referer": f"{origin}/"}
-            req_cm = session.post(url, data=data, headers=hdrs, timeout=15) if method == "POST" else session.get(url, headers=hdrs, timeout=15)
-            async with req_cm as resp:
-                txt = await resp.text()
-                if resp.status == 200:
-                    try:
-                        js = json.loads(txt)
-                        tok = (js.get("data") or {}).get("access_token")
-                        if tok:
-                            return tok, ""
-                        err_info = js.get("error_info") or js.get("error_msg") or (js.get("data") or {}).get("error_info")
-                        if err_info:
-                            last_err = f"куки не авторизованы ({err_info})"
-                        else:
-                            last_err = f"ответ VK без токена ({js.get('type', 'unknown')})"
-                    except Exception:
-                        m = re.search(r'"access_token"\s*:\s*"([^"]+)"', txt)
-                        if m:
-                            return m.group(1), ""
-                        last_err = "невалидный ответ при получении токена из кук"
-                else:
-                    last_err = f"HTTP {resp.status} при проверке кук"
-        except Exception as e:
-            last_err = f"сеть/прокси ({type(e).__name__}: {e})"
-    return None, last_err
-
+        await callback.answer("Аккаунт удалён", show_alert=True)
+    await show_accounts_menu(callback, state)
 
 # =========================================================
 # АДМИН-ПАНЕЛЬ
 # =========================================================
 
-def _build_admin_main() -> tuple[str, InlineKeyboardMarkup]:
+@dp.callback_query(F.data == "menu:admin")
+async def show_admin_panel(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await callback.answer()
     users = get_all_managed_users_detailed()
     manual_cnt = sum(1 for u in users if u[1] == 'approved' and u[5] == 'manual')
     auto_cnt = sum(1 for u in users if u[1] == 'approved' and u[5] == 'auto')
@@ -1673,45 +1646,31 @@ def _build_admin_main() -> tuple[str, InlineKeyboardMarkup]:
     shared_cnt = sum(1 for a in all_pool if a[9])
     total_accs = len(all_pool)
     vk_mode = get_bot_setting("vk_mode", "auto")
+    vk_mode_labels = {
+        "auto": "Авто (Токен -> Куки)",
+        "token": "Только Токен",
+        "cookies": "Только Куки",
+    }
 
     text = (
-        "<b>Админ-панель</b>\n\n"
-        f"Одобрены вручную: <b>{manual_cnt}</b>\n"
-        f"Авто-доступ: <b>{auto_cnt}</b>\n"
-        f"Ожидают / Бан: <b>{pending_cnt}</b>\n"
-        f"Пул аккаунтов: <b>{shared_cnt}/{total_accs}</b>\n"
-        f"Режим VK: <b>{vk_mode}</b>"
+        "<b>⚙️ Панель Главного Администратора</b>\n\n"
+        "<b>Пользователи:</b>\n"
+        f"• Одобрены вручную: <b>{manual_cnt}</b>\n"
+        f"• Авто-доступ (добавили акк): <b>{auto_cnt}</b>\n"
+        f"• Ожидают / Заблокированы: <b>{pending_cnt}</b>\n\n"
+        f"<b>Общий пул аккаунтов:</b> <b>{shared_cnt}</b> активных в пуле (всего в БД: {total_accs})\n"
+        f"<b>Режим VK:</b> {vk_mode_labels.get(vk_mode, vk_mode)}"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"Одобрены вручную ({manual_cnt})", callback_data="admin:users:manual")],
-        [InlineKeyboardButton(text=f"Авто-доступ ({auto_cnt})", callback_data="admin:users:auto")],
-        [InlineKeyboardButton(text=f"Ожидают / Бан ({pending_cnt})", callback_data="admin:users:pending")],
-        [InlineKeyboardButton(text=f"Общий пул ({shared_cnt}/{total_accs})", callback_data="admin:pool")],
-        [InlineKeyboardButton(text="Диагностика (Чекеры)", callback_data="admin:diagnostics")],
-        [InlineKeyboardButton(text="Настройки VK", callback_data="admin:vk_settings")],
-        [InlineKeyboardButton(text="Бэкап БД", callback_data="admin:backup_db")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
+        [InlineKeyboardButton(text=f"👤 Одобрены вручную ({manual_cnt})", callback_data="admin:users:manual")],
+        [InlineKeyboardButton(text=f"🤖 Авто-доступ ({auto_cnt})", callback_data="admin:users:auto")],
+        [InlineKeyboardButton(text=f"⏳ Ожидают / Бан ({pending_cnt})", callback_data="admin:users:pending")],
+        [InlineKeyboardButton(text=f"📱 Общий пул аккаунтов ({shared_cnt}/{total_accs})", callback_data="admin:pool")],
+        [InlineKeyboardButton(text="🛡 Проверить пул (@SpamBot)", callback_data="admin:check_pool")],
+        [InlineKeyboardButton(text="🔵 Настройки VK", callback_data="admin:vk_settings")],
+        [InlineKeyboardButton(text="💾 Скачать бэкап БД", callback_data="admin:backup_db")],
+        [InlineKeyboardButton(text="<< Главное меню", callback_data="menu:main")],
     ])
-    return text, kb
-
-
-@dp.callback_query(F.data == "menu:admin")
-async def show_admin_panel(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    if callback.from_user.id != ADMIN_ID:
-        return
-    await callback.answer()
-    text, kb = _build_admin_main()
-    await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
-
-
-@dp.callback_query(F.data == "admin:back")
-async def admin_back_callback(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    if callback.from_user.id != ADMIN_ID:
-        return
-    await callback.answer()
-    text, kb = _build_admin_main()
     await safe_edit_text(callback.message, text, reply_markup=kb)
 
 
@@ -1728,21 +1687,21 @@ async def show_admin_users_category(callback: types.CallbackQuery):
         title = "Одобрены вручную"
     elif category == "auto":
         filtered = [u for u in users if u[1] == 'approved' and u[5] == 'auto']
-        title = "Авто-доступ"
+        title = "Авто-доступ (добавили аккаунт)"
     else:
         filtered = [u for u in users if u[1] in ('pending', 'blocked')]
-        title = "Ожидают / Заблокированы"
+        title = "Ожидают одобрения / Заблокированы"
 
     for u in filtered:
         uid, status, un, fn, ln, _, acc_cnt = u
         name = " ".join([p for p in [fn, ln] if p]).strip() or f"ID {uid}"
         uname = f"@{un}" if un else "без юза"
-        st_mark = "[BAN]" if status == "blocked" else ("[WAIT]" if status == "pending" else "[OK]")
-        btn_text = f"{st_mark} {name} ({uname}) | {acc_cnt} акк."
+        st_mark = "⛔️ " if status == "blocked" else ("⏳ " if status == "pending" else "✅ ")
+        btn_text = f"{st_mark}{name} ({uname}) [ID:{uid}] • {acc_cnt} акк."
         buttons.append([InlineKeyboardButton(text=btn_text[:60], callback_data=f"adm_user:{uid}")])
 
-    buttons.append([InlineKeyboardButton(text="Назад", callback_data="admin:back")])
-    body = f"<b>{title} ({len(filtered)})</b>" if filtered else f"<b>{title}</b>\n\nСписок пуст."
+    buttons.append([InlineKeyboardButton(text="<< Назад в админку", callback_data="menu:admin")])
+    body = f"<b>{title} ({len(filtered)}):</b>\n\n" + ("Выберите пользователя:" if filtered else "<i>Список пуст.</i>")
     await safe_edit_text(callback.message, body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
@@ -1754,41 +1713,43 @@ async def show_admin_user_card(callback: types.CallbackQuery):
     target_uid = int(callback.data.split(":")[1])
     record = get_managed_user_record(target_uid)
     if not record:
-        await safe_edit_text(callback.message, "Пользователь не найден.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Назад", callback_data="admin:back")]]))
+        await safe_edit_text(callback.message, "Пользователь не найден.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="<< Назад", callback_data="menu:admin")]]))
         return
 
     uid, status, un, fn, ln, src, created = record
     accs = get_user_accounts(target_uid)
-    acc_lines = "\n".join([f"• +{html.escape(a[1])} ({a[7]}) {'[Пул]' if a[8] else '[Личный]'}" for a in accs]) if accs else "Нет аккаунтов"
+    acc_lines = "\n".join([f"• +{html.escape(a[1])} ({a[7]}) {'[Пул]' if a[8] else '[Личный]'}" for a in accs]) if accs else "<i>Нет добавленных аккаунтов</i>"
     full_name = " ".join([p for p in [fn, ln] if p]).strip() or "Без имени"
     uname_disp = f"@{html.escape(un)}" if un else "нет"
 
     text = (
-        f"<b>Пользователь {uid}</b>\n\n"
-        f"Имя: {html.escape(full_name)}\n"
+        f"👤 <b>Карточка пользователя</b>\n\n"
+        f"ID: <code>{uid}</code>\n"
+        f"Имя: <b>{html.escape(full_name)}</b>\n"
         f"Username: {uname_disp}\n"
-        f"Статус: {status.upper()} ({src})\n"
-        f"Дата: {format_datetime(created)}\n\n"
-        f"<b>Аккаунты ({len(accs)}):</b>\n{acc_lines}"
+        f"Статус: <b>{status.upper()}</b>\n"
+        f"Источник доступа: <b>{'Авто (по аккаунту)' if src == 'auto' else 'Вручную'}</b>\n"
+        f"Добавлен: {format_datetime(created)}\n\n"
+        f"<b>Аккаунты пользователя ({len(accs)}):</b>\n{acc_lines}"
     )
     buttons = []
     if accs:
-        buttons.append([InlineKeyboardButton(text="Сбросить аккаунты", callback_data=f"adm_reset_accs:{uid}")])
+        buttons.append([InlineKeyboardButton(text="🗑 Сбросить аккаунты пользователя", callback_data=f"adm_reset_accs:{uid}")])
     if status == "approved":
-        buttons.append([InlineKeyboardButton(text="Заблокировать", callback_data=f"adm_block:{uid}")])
+        buttons.append([InlineKeyboardButton(text="⛔️ Заблокировать доступ", callback_data=f"adm_block:{uid}")])
     else:
-        buttons.append([InlineKeyboardButton(text="Одобрить", callback_data=f"adm_appr:{uid}")])
-    buttons.append([InlineKeyboardButton(text="Назад", callback_data="admin:back")])
+        buttons.append([InlineKeyboardButton(text="✅ Одобрить доступ", callback_data=f"adm_appr:{uid}")])
+    buttons.append([InlineKeyboardButton(text="<< Назад в админку", callback_data="menu:admin")])
     await safe_edit_text(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 @dp.callback_query(F.data.startswith("adm_reset_accs:"))
-async def process_admin_reset_accs(callback: types.CallbackQuery):
+async def process_admin_reset_accs(callback: types.CallbackQuery, state: FSMContext):
     if callback.from_user.id != ADMIN_ID:
         return
     target_uid = int(callback.data.split(":")[1])
     cnt = reset_accounts_for_owner(target_uid)
-    await callback.answer(f"Удалено: {cnt}", show_alert=True)
+    await callback.answer(f"Удалено аккаунтов: {cnt}", show_alert=True)
     await show_admin_user_card(callback)
 
 
@@ -1798,15 +1759,15 @@ async def process_admin_approve(callback: types.CallbackQuery, state: FSMContext
         return
     target_uid = int(callback.data.split(":")[1])
     set_user_access_status(target_uid, "approved", access_source="manual")
-    await callback.answer("Одобрен", show_alert=True)
+    await callback.answer("Доступ одобрен!", show_alert=True)
     try:
-        await bot.send_message(target_uid, "Доступ одобрен. Нажмите /start")
+        await bot.send_message(target_uid, "✅ Администратор одобрил вам доступ! Нажмите /start")
     except Exception:
         pass
     if get_managed_user_record(target_uid):
         await show_admin_user_card(callback)
     else:
-        await admin_back_callback(callback, state)
+        await show_admin_panel(callback, state)
 
 
 @dp.callback_query(F.data.startswith("adm_block:"))
@@ -1815,11 +1776,11 @@ async def process_admin_block(callback: types.CallbackQuery, state: FSMContext):
         return
     target_uid = int(callback.data.split(":")[1])
     set_user_access_status(target_uid, "blocked")
-    await callback.answer("Заблокирован", show_alert=True)
+    await callback.answer("Пользователь заблокирован", show_alert=True)
     if get_managed_user_record(target_uid):
         await show_admin_user_card(callback)
     else:
-        await admin_back_callback(callback, state)
+        await show_admin_panel(callback, state)
 
 
 @dp.callback_query(F.data == "admin:pool")
@@ -1829,7 +1790,7 @@ async def show_admin_pool(callback: types.CallbackQuery):
     await callback.answer()
     rows = get_all_shared_accounts_pool()
     buttons = []
-    lines = [f"<b>Общий пул ({len(rows)})</b>\n"]
+    lines = [f"<b>📱 Общий пул аккаунтов ({len(rows)} шт.):</b>\n"]
     for r in rows[:35]:
         acc_id, owner_id, phone, _, _, fn, ln, un, em, is_sh = r
         owner_rec = get_managed_user_record(owner_id)
@@ -1839,12 +1800,12 @@ async def show_admin_pool(callback: types.CallbackQuery):
             owner_lbl = f"@{owner_rec[2]}" if owner_rec[2] else f"ID:{owner_id}"
         else:
             owner_lbl = f"ID:{owner_id}"
-        sh_mark = "[Пул]" if is_sh else "[Скрыт]"
+        sh_mark = "🟢 Пул" if is_sh else "🔒 Скрыт"
         acc_disp = format_account_display_name(phone, fn, ln, un, em)
-        lines.append(f"• {html.escape(acc_disp)} | {html.escape(owner_lbl)} | {sh_mark}")
-        buttons.append([InlineKeyboardButton(text=f"{sh_mark} +{phone} ({em})", callback_data=f"adm_tgl_sh:{acc_id}")])
+        lines.append(f"• {html.escape(acc_disp)} | Влад: {html.escape(owner_lbl)} | {sh_mark}")
+        buttons.append([InlineKeyboardButton(text=f"{sh_mark}: +{phone} ({em})", callback_data=f"adm_tgl_sh:{acc_id}")])
 
-    buttons.append([InlineKeyboardButton(text="Назад", callback_data="admin:back")])
+    buttons.append([InlineKeyboardButton(text="<< Назад в админку", callback_data="menu:admin")])
     await safe_edit_text(callback.message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
@@ -1854,8 +1815,72 @@ async def toggle_shared_account(callback: types.CallbackQuery):
         return
     acc_id = int(callback.data.split(":")[1])
     new_v = toggle_account_shared_flag(acc_id)
-    await callback.answer(f"Пул: {'Да' if new_v else 'Нет'}", show_alert=True)
+    await callback.answer(f"В общем пуле: {'Да' if new_v else 'Нет'}", show_alert=True)
     await show_admin_pool(callback)
+
+
+@dp.callback_query(F.data == "admin:check_pool")
+async def admin_check_pool_health(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await callback.answer("Запускаю проверку всех аккаунтов...", show_alert=True)
+    status_msg = await callback.message.answer("⏳ <b>Проверка валидности пула аккаунтов...</b>", parse_mode="HTML")
+    rows = get_all_shared_accounts_pool()
+    ok_cnt = spam_cnt = err_cnt = 0
+    report = []
+    for r in rows:
+        acc_id, _, phone, sess, _, fn, ln, un, _, _ = r
+        c = await _connect_telethon_with_fallback(sess)
+        if not c:
+            update_account_status_in_db(acc_id, "[ERR]")
+            err_cnt += 1
+            report.append(f"❌ +{phone} — ошибка коннекта")
+            continue
+        try:
+            if not await asyncio.wait_for(c.is_user_authorized(), timeout=10.0):
+                update_account_status_in_db(acc_id, "[ERR]")
+                err_cnt += 1
+                report.append(f"❌ +{phone} — сессия слетела")
+                continue
+            status_tag = "[OK]"
+            spam_info = "чист"
+            try:
+                await c.send_message("SpamBot", "/start")
+                await asyncio.sleep(1.5)
+                msgs = await c.get_messages("SpamBot", limit=1)
+                if msgs and msgs[0].text:
+                    low_txt = msgs[0].text.lower()
+                    if "no limits" in low_txt or "свободен от каких-либо ограничений" in low_txt:
+                        status_tag = "[OK]"
+                        spam_info = "чист"
+                    else:
+                        status_tag = "[WARN]"
+                        spam_info = "ограничения / спамблок"
+            except Exception:
+                pass
+            update_account_status_in_db(acc_id, status_tag)
+            if status_tag == "[OK]":
+                ok_cnt += 1
+                report.append(f"✅ +{phone} — {spam_info}")
+            else:
+                spam_cnt += 1
+                report.append(f"⚠️ +{phone} — {spam_info}")
+        except Exception as e:
+            update_account_status_in_db(acc_id, "[ERR]")
+            err_cnt += 1
+            report.append(f"❌ +{phone} — {type(e).__name__}")
+        finally:
+            try:
+                await c.disconnect()
+            except Exception:
+                pass
+
+    text = (
+        f"<b>🛡 Проверка пула завершена:</b>\n"
+        f"✅ Живые: <b>{ok_cnt}</b> | ⚠️ Спамблок: <b>{spam_cnt}</b> | ❌ Мёртвые: <b>{err_cnt}</b>\n\n"
+        + "\n".join(report[:40])
+    )
+    await safe_edit_text(status_msg, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
 
 
 @dp.callback_query(F.data == "admin:vk_settings")
@@ -1864,17 +1889,20 @@ async def show_admin_vk_settings(callback: types.CallbackQuery):
         return
     await callback.answer()
     mode = get_bot_setting("vk_mode", "auto")
+    has_token = "Да" if VK_TOKEN else "Нет"
+    has_cookies = "Да" if get_vk_cookies_raw() else "Нет"
     text = (
-        "<b>Настройки VK</b>\n\n"
-        f"VK_TOKEN: {'OK' if VK_TOKEN else 'НЕТ'}\n"
-        f"VK_COOKIES: {'OK' if get_vk_cookies_raw() else 'НЕТ'}\n"
-        f"Режим: <b>{mode}</b>"
+        "<b>🔵 Настройки парсинга VK</b>\n\n"
+        f"VK_TOKEN в переменных: <b>{has_token}</b>\n"
+        f"VK_COOKIES / vk_cookies.txt: <b>{has_cookies}</b>\n"
+        f"Текущий режим: <b>{mode.upper()}</b>\n\n"
+        "Выберите приоритет работы:"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"{'[x] ' if mode == 'auto' else ''}Авто (Токен -> Куки)", callback_data="admin:set_vk:auto")],
-        [InlineKeyboardButton(text=f"{'[x] ' if mode == 'token' else ''}Только Токен", callback_data="admin:set_vk:token")],
-        [InlineKeyboardButton(text=f"{'[x] ' if mode == 'cookies' else ''}Только Куки", callback_data="admin:set_vk:cookies")],
-        [InlineKeyboardButton(text="Назад", callback_data="admin:back")],
+        [InlineKeyboardButton(text=f"{'✅ ' if mode == 'auto' else ''}Авто (Токен -> Куки)", callback_data="admin:set_vk:auto")],
+        [InlineKeyboardButton(text=f"{'✅ ' if mode == 'token' else ''}Только Токен", callback_data="admin:set_vk:token")],
+        [InlineKeyboardButton(text=f"{'✅ ' if mode == 'cookies' else ''}Только Куки", callback_data="admin:set_vk:cookies")],
+        [InlineKeyboardButton(text="<< Назад в админку", callback_data="menu:admin")],
     ])
     await safe_edit_text(callback.message, text, reply_markup=kb)
 
@@ -1893,832 +1921,889 @@ async def admin_backup_db_callback(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_ID:
         return
     if os.path.exists(DB_PATH):
-        await callback.answer()
+        await callback.answer("Отправляю бэкап...")
         await callback.message.answer_document(
             types.FSInputFile(DB_PATH, filename=f"backup_{datetime.now().strftime('%Y%m%d_%H%M')}.db"),
+            caption="💾 Резервная копия базы данных (сессии и пользователи).",
         )
     else:
-        await callback.answer("БД не найдена", show_alert=True)
+        await callback.answer("Файл базы данных не найден", show_alert=True)
 
 # =========================================================
-# ДИАГНОСТИКА И ЧЕКЕРЫ (ПРОКСИ, VK ТОКЕН/КУКИ, YOUTUBE, SPAMBOT)
+# РАССЫЛКА (SPINTAX, МЕДИА, ИСТОРИЯ, РОТАЦИЯ)
 # =========================================================
 
-@dp.callback_query(F.data == "admin:diagnostics")
-async def show_admin_diagnostics(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
+@dp.callback_query(F.data == "menu:mailing")
+async def start_mailing_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
     await callback.answer()
-    proxies_cnt = len(_all_proxy_strings())
-    dead_cnt = len(DEAD_PROXIES_SET)
+    if not await check_access(callback):
+        return
+    accs = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
+    buttons = []
+    if accs or SYSTEM_SESSION_ENV:
+        buttons.append([InlineKeyboardButton(text="🔄 Авто-ротация по всем аккаунтам", callback_data="mail_acc:auto")])
+        for r in accs[:15]:
+            acc_id, phone, _, _, fn, ln, un, em, _, _, _ = r
+            lbl = format_account_display_name(phone, fn, ln, un, em)
+            buttons.append([InlineKeyboardButton(text=lbl[:55], callback_data=f"mail_acc:{acc_id}")])
+    buttons.append([InlineKeyboardButton(text="📜 История рассылок", callback_data="mail:history")])
+    buttons.append([InlineKeyboardButton(text="<< Главное меню", callback_data="menu:main")])
+
+    text = "<b>✉️ Модуль рассылки в ЛС</b>\n\nВыберите аккаунт для запуска или посмотрите историю:"
+    if not accs and not SYSTEM_SESSION_ENV:
+        text = "<b>✉️ Модуль рассылки</b>\n\n<i>Нет доступных аккаунтов. Сначала добавьте аккаунт.</i>"
+    await safe_edit_text(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data == "mail:history")
+async def show_mailing_history(callback: types.CallbackQuery):
+    await callback.answer()
+    rows = get_user_mailings(callback.from_user.id, limit=15)
+    buttons = []
+    lines = ["<b>📜 История ваших рассылок:</b>\n"]
+    if not rows:
+        lines.append("<i>Рассылок ещё не было.</i>")
+    else:
+        for r in rows:
+            m_id, phone, st, total, succ, fail, prev, started, _ = r
+            lines.append(f"• #{m_id} [{st}] {succ}/{total} (ош: {fail}) — {html.escape(prev or '')[:30]}")
+            buttons.append([InlineKeyboardButton(text=f"#{m_id} ({succ}/{total}) • {st}", callback_data=f"mail_item:{m_id}")])
+        buttons.append([InlineKeyboardButton(text="🗑 Очистить историю", callback_data="mail:clear_hist")])
+    buttons.append([InlineKeyboardButton(text="<< Назад", callback_data="menu:mailing")])
+    await safe_edit_text(callback.message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data == "mail:clear_hist")
+async def clear_mailing_hist_cb(callback: types.CallbackQuery):
+    clear_user_mailings(callback.from_user.id)
+    await callback.answer("История очищена", show_alert=True)
+    await show_mailing_history(callback)
+
+
+@dp.callback_query(F.data.startswith("mail_item:"))
+async def show_mailing_item(callback: types.CallbackQuery):
+    await callback.answer()
+    m_id = int(callback.data.split(":")[1])
+    row = get_mailing_by_id(m_id, callback.from_user.id)
+    if not row:
+        await callback.message.edit_text("Запись не найдена.")
+        return
+    _, phone, st, total, succ, fail, _, started, ended, _, cur_idx, _, mail_text, _ = row
     text = (
-        "<b>Диагностика и чекеры</b>\n\n"
-        f"Прокси всего: {proxies_cnt} (отсеяно мёртвых: {dead_cnt})"
+        f"<b>Рассылка #{m_id}</b>\n\n"
+        f"Аккаунт: <b>{html.escape(phone)}</b>\n"
+        f"Статус: <b>{st}</b>\n"
+        f"Прогресс: <b>{cur_idx}/{total}</b> (успешно: {succ}, ошибок: {fail})\n"
+        f"Старт: {format_datetime(started)}\n"
+        f"Конец: {format_datetime(ended)}\n\n"
+        f"<b>Текст:</b>\n<code>{html.escape((mail_text or '')[:300])}</code>"
     )
+    buttons = []
+    if st in ("stopped", "paused", "error") and cur_idx < total:
+        buttons.append([InlineKeyboardButton(text="▶️ Продолжить рассылку", callback_data=f"mail_resume:{m_id}")])
+    buttons.append([InlineKeyboardButton(text="🗑 Удалить запись", callback_data=f"mail_del:{m_id}")])
+    buttons.append([InlineKeyboardButton(text="<< Назад", callback_data="mail:history")])
+    await safe_edit_text(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data.startswith("mail_del:"))
+async def del_mailing_item_cb(callback: types.CallbackQuery):
+    m_id = int(callback.data.split(":")[1])
+    delete_mailing_record(m_id, callback.from_user.id)
+    await callback.answer("Удалено")
+    await show_mailing_history(callback)
+
+
+@dp.callback_query(F.data.startswith("mail_resume:"))
+async def resume_mailing_cb(callback: types.CallbackQuery):
+    m_id = int(callback.data.split(":")[1])
+    row = get_mailing_by_id(m_id, callback.from_user.id)
+    if not row:
+        await callback.answer("Не найдено", show_alert=True)
+        return
+    await callback.answer("Возобновляю рассылку...")
+    _, _, _, _, succ, fail, _, _, _, targets_json, cur_idx, media_json, mail_text, auto_rot = row
+    targets = json.loads(targets_json or "[]")
+    media_files = json.loads(media_json or "[]")
+    asyncio.create_task(
+        run_background_mailing(
+            callback.from_user,
+            mailing_id=m_id,
+            targets=targets,
+            mail_text=mail_text or "",
+            media_files=media_files,
+            selected_acc_id="auto" if auto_rot else None,
+            start_index=cur_idx,
+            init_success=succ,
+            init_failed=fail,
+        )
+    )
+    await callback.message.edit_text(f"▶️ Рассылка #{m_id} возобновлена с позиции {cur_idx}!")
+
+
+@dp.callback_query(F.data.startswith("mail_acc:"))
+async def select_mailing_account(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    acc_choice = callback.data.split(":", 1)[1]
+    await state.update_data(mail_acc_choice=acc_choice)
+    await state.set_state(MailingSG.waiting_for_targets)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="menu:mailing")]])
+    await safe_edit_text(
+        callback.message,
+        "<b>Шаг 1/3: База получателей</b>\n\nОтправьте список <code>@username</code> столбиком или <code>.txt</code> файл:",
+        reply_markup=kb,
+    )
+
+
+@dp.message(MailingSG.waiting_for_targets, F.text | F.document)
+async def process_mailing_targets(message: types.Message, state: FSMContext):
+    raw_lines = []
+    if message.document:
+        if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
+            await message.answer("Отправьте .txt файл")
+            return
+        fp = os.path.join(TEMP_PHOTOS_DIR, f"mail_targets_{message.from_user.id}.txt")
+        if not await download_tg_file(message.document, destination=fp):
+            await message.answer("Не удалось скачать файл.")
+            return
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                raw_lines = f.readlines()
+        finally:
+            if os.path.exists(fp):
+                os.remove(fp)
+    elif message.text:
+        raw_lines = message.text.splitlines()
+
+    targets = []
+    for ln in raw_lines:
+        u = ln.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").split("/")[0].split("?")[0].lstrip("@")
+        if u and not u.lower().endswith("bot"):
+            targets.append(f"@{u}")
+    targets = list(dict.fromkeys(targets))
+    if not targets:
+        await message.answer("Список получателей пуст. Отправьте юзернеймы снова:")
+        return
+
+    await state.update_data(mail_targets=targets)
+    await state.set_state(MailingSG.waiting_for_text)
+    await message.answer(
+        f"✅ Загружено получателей: <b>{len(targets)}</b>\n\n"
+        "<b>Шаг 2/3:</b> Отправьте текст рассылки (поддерживается спинтакс <code>{Привет|Здравствуйте}</code>):",
+        parse_mode="HTML",
+    )
+
+
+@dp.message(MailingSG.waiting_for_text, F.text)
+async def process_mailing_text(message: types.Message, state: FSMContext):
+    await state.update_data(mail_text=message.text)
+    await state.set_state(MailingSG.waiting_for_media)
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Проверить прокси", callback_data="admin:check_proxies")],
-        [InlineKeyboardButton(text="Проверить VK (Токен и Куки)", callback_data="admin:check_vk")],
-        [InlineKeyboardButton(text="Проверить YouTube и сервисы", callback_data="admin:check_yt")],
-        [InlineKeyboardButton(text="Проверить пул (@SpamBot)", callback_data="admin:check_pool")],
-        [InlineKeyboardButton(text="Сбросить список мёртвых прокси", callback_data="admin:reset_dead_proxies")],
-        [InlineKeyboardButton(text="Назад", callback_data="admin:back")],
+        [InlineKeyboardButton(text="➡️ Без медиа (только текст)", callback_data="mail_skip_media")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:mailing")],
     ])
-    await safe_edit_text(callback.message, text, reply_markup=kb)
+    await message.answer(
+        "<b>Шаг 3/3:</b> Отправьте фото/видео/документ для прикрепления к рассылке или нажмите «Без медиа»:",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
-@dp.callback_query(F.data == "admin:reset_dead_proxies")
-async def admin_reset_dead_proxies(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    DEAD_PROXIES_SET.clear()
-    await callback.answer("Список мёртвых прокси очищен", show_alert=True)
-    await show_admin_diagnostics(callback)
-
-
-@dp.callback_query(F.data == "admin:check_proxies")
-async def admin_check_proxies(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
+@dp.callback_query(MailingSG.waiting_for_media, F.data == "mail_skip_media")
+async def skip_mailing_media(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
-    raw_list = _all_proxy_strings()
-    if not raw_list:
-        await callback.message.answer("Прокси не заданы (DEFAULT_PROXY / PROXIES_RAW / proxies.txt пусты).")
+    await state.update_data(mail_media=[])
+    await _show_mailing_confirm(callback.message, state)
+
+
+@dp.message(MailingSG.waiting_for_media, F.photo | F.video | F.document)
+async def process_mailing_media(message: types.Message, state: FSMContext):
+    ts = int(datetime.now().timestamp())
+    if message.photo:
+        dest = os.path.join(TEMP_PHOTOS_DIR, f"mail_media_{message.from_user.id}_{ts}.jpg")
+        ok = await download_tg_file(message.photo[-1], destination=dest)
+    elif message.video:
+        dest = os.path.join(TEMP_PHOTOS_DIR, f"mail_media_{message.from_user.id}_{ts}.mp4")
+        ok = await download_tg_file(message.video, destination=dest)
+    else:
+        ext = os.path.splitext(message.document.file_name or "file.bin")[1]
+        dest = os.path.join(TEMP_PHOTOS_DIR, f"mail_media_{message.from_user.id}_{ts}{ext}")
+        ok = await download_tg_file(message.document, destination=dest)
+
+    if not ok:
+        await message.answer("Не удалось загрузить медиа из Telegram.")
+        return
+    await state.update_data(mail_media=[dest])
+    await _show_mailing_confirm(message, state)
+
+
+async def _show_mailing_confirm(target_msg: types.Message, state: FSMContext):
+    data = await state.get_data()
+    targets = data.get("mail_targets", [])
+    mail_text = data.get("mail_text", "")
+    media = data.get("mail_media", [])
+    acc_choice = data.get("mail_acc_choice", "auto")
+    await state.set_state(MailingSG.confirm)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🚀 Запустить рассылку", callback_data="mail_launch_now")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:mailing")],
+    ])
+    await target_msg.answer(
+        f"<b>Подтверждение рассылки:</b>\n\n"
+        f"Аккаунт: <b>{'Авто-ротация' if acc_choice == 'auto' else f'ID {acc_choice}'}</b>\n"
+        f"Получателей: <b>{len(targets)}</b>\n"
+        f"Медиа: <b>{'Да' if media else 'Нет'}</b>\n\n"
+        f"<b>Превью текста:</b>\n<code>{html.escape(mail_text[:250])}</code>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(MailingSG.confirm, F.data == "mail_launch_now")
+async def launch_mailing_now(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.clear()
+    targets = data.get("mail_targets", [])
+    mail_text = data.get("mail_text", "")
+    media = data.get("mail_media", [])
+    acc_choice = data.get("mail_acc_choice", "auto")
+    auto_rot = 1 if acc_choice == "auto" else 0
+    m_id = create_mailing_record(
+        callback.from_user.id,
+        "Авто-ротация" if auto_rot else f"Acc#{acc_choice}",
+        targets,
+        mail_text,
+        media,
+        auto_rotate=auto_rot,
+    )
+    asyncio.create_task(
+        run_background_mailing(
+            callback.from_user,
+            mailing_id=m_id,
+            targets=targets,
+            mail_text=mail_text,
+            media_files=media,
+            selected_acc_id=acc_choice,
+        )
+    )
+    await callback.message.edit_text(f"🚀 <b>Рассылка #{m_id} запущена в фоне!</b>", parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("stop_mail:"))
+async def stop_mailing_cb(callback: types.CallbackQuery):
+    m_id = int(callback.data.split(":")[1])
+    active_mailing_tasks[m_id] = False
+    await callback.answer("Останавливаю рассылку...", show_alert=True)
+
+
+async def run_background_mailing(
+    actor: types.User,
+    mailing_id: int,
+    targets: List[str],
+    mail_text: str,
+    media_files: List[str],
+    selected_acc_id: Optional[str] = "auto",
+    start_index: int = 0,
+    init_success: int = 0,
+    init_failed: int = 0,
+):
+    user_id = actor.id
+    active_mailing_tasks[mailing_id] = True
+    stop_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⏹ Остановить рассылку", callback_data=f"stop_mail:{mailing_id}")]])
+    status_msg = await bot.send_message(user_id, f"<b>Рассылка #{mailing_id}: подготовка...</b>", reply_markup=stop_kb, parse_mode="HTML")
+
+    pool_rows = get_shared_pool_accounts(preferred_owner_id=user_id)
+    if selected_acc_id and selected_acc_id != "auto":
+        acc_row = get_account_by_id(int(selected_acc_id))
+        accounts = [(acc_row[0], acc_row[2], acc_row[3], acc_row[5], acc_row[6], acc_row[7])] if acc_row else []
+    else:
+        accounts = [(r[0], r[1], r[2], r[4], r[5], r[6]) for r in pool_rows]
+        if not accounts and SYSTEM_SESSION_ENV:
+            accounts = [(0, "Системный", SYSTEM_SESSION_ENV, "System", "", "")]
+
+    if not accounts:
+        finish_mailing_record(mailing_id, init_success, init_failed, "error")
+        await status_msg.edit_text("<b>Ошибка: нет доступных аккаунтов для рассылки.</b>", parse_mode="HTML")
         return
 
-    status_msg = await callback.message.answer(f"Проверка прокси (0/{len(raw_list)})...")
-    lines = []
-    ok_cnt = 0
-    err_cnt = 0
+    acc_idx = 0
+    client = None
+    cur_acc_id = 0
+    cur_phone = ""
 
-    for idx, raw_p in enumerate(raw_list, start=1):
-        parsed = parse_proxy(raw_p)
-        if not parsed:
-            DEAD_PROXIES_SET.add(raw_p)
-            err_cnt += 1
-            lines.append(f"[ERR] {html.escape(raw_p[:40])} — неверный формат")
-            continue
-        p_url = proxy_tuple_to_url(parsed)
-        masked = f"{parsed[0]}://{parsed[1]}:{parsed[2]}"
-        t0 = time.monotonic()
-        try:
-            conn = ProxyConnector.from_url(p_url)
-            async with aiohttp.ClientSession(connector=conn) as sess:
-                async with sess.get("https://api.telegram.org", timeout=8) as resp:
-                    ms = int((time.monotonic() - t0) * 1000)
-                    if resp.status < 500:
-                        DEAD_PROXIES_SET.discard(raw_p)
-                        DEAD_PROXIES_SET.discard(p_url)
-                        ok_cnt += 1
-                        lines.append(f"[OK] {html.escape(masked)} — {ms} ms")
-                    else:
-                        DEAD_PROXIES_SET.add(raw_p)
-                        DEAD_PROXIES_SET.add(p_url)
-                        err_cnt += 1
-                        lines.append(f"[ERR] {html.escape(masked)} — HTTP {resp.status}")
-        except Exception as e:
-            DEAD_PROXIES_SET.add(raw_p)
-            DEAD_PROXIES_SET.add(p_url)
-            err_cnt += 1
-            lines.append(f"[ERR] {html.escape(masked)} — {type(e).__name__}")
-
-        if idx % 5 == 0 or idx == len(raw_list):
+    async def _connect_idx(idx_val: int):
+        a_id, ph, sess, _, _, _ = accounts[idx_val]
+        c = await _connect_telethon_with_fallback(sess)
+        if c:
             try:
-                await safe_edit_text(status_msg, f"Проверка прокси ({idx}/{len(raw_list)})...")
+                if await c.is_user_authorized():
+                    update_account_last_mailed(a_id)
+                    return c, a_id, ph
+                update_account_status_in_db(a_id, "[ERR]")
+                await c.disconnect()
             except Exception:
-                pass
-
-    report = f"<b>Проверка прокси завершена</b>\nЖивые: <b>{ok_cnt}</b> | Мёртвые: <b>{err_cnt}</b>\n\n" + "\n".join(lines[:50])
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await safe_edit_text(status_msg, report, reply_markup=kb)
-
-
-@dp.callback_query(F.data == "admin:check_vk")
-async def admin_check_vk(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    await callback.answer()
-    status_msg = await callback.message.answer("Проверка VK_TOKEN и VK_COOKIES...")
-    proxy_url = get_vk_proxy_url()
-    connector = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    }
-
-    report = ["<b>Проверка VK</b>"]
-    report.append(f"Прокси: <code>{html.escape(proxy_url or 'нет')}</code>\n")
-
-    try:
-        async with aiohttp.ClientSession(connector=connector, headers=headers) as sess:
-            # 1. Проверка VK_TOKEN
-            if not VK_TOKEN:
-                report.append("VK_TOKEN: не задан")
-            else:
-                try:
-                    async with sess.get("https://api.vk.com/method/users.get", params={"user_ids": "1", "access_token": VK_TOKEN, "v": "5.199"}, timeout=12) as resp:
-                        js = await resp.json()
-                        if "response" in js and js["response"]:
-                            report.append("VK_TOKEN: [OK] рабочий")
-                        elif "error" in js:
-                            err = js["error"]
-                            report.append(f"VK_TOKEN: [ERR] код {err.get('error_code')} — {html.escape(str(err.get('error_msg')))}")
-                        else:
-                            report.append("VK_TOKEN: [ERR] пустой ответ API")
-                except Exception as e:
-                    report.append(f"VK_TOKEN: [ERR] {type(e).__name__}: {html.escape(str(e))}")
-
-        # 2. Проверка VK_COOKIES
-        raw_cookies = get_vk_cookies_raw()
-        if not raw_cookies:
-            report.append("VK_COOKIES: не заданы")
-        else:
-            parsed_c = parse_vk_cookies_any(raw_cookies)
-            if not parsed_c:
-                report.append("VK_COOKIES: [ERR] не удалось распарсить куки (нужен формат Netscape, JSON или key=value)")
-            else:
-                has_sid = any(k in parsed_c for k in ("remixsid", "remixnsid", "remixstoken"))
-                connector2 = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
-                async with aiohttp.ClientSession(connector=connector2, headers=headers, cookies=parsed_c) as sess2:
-                    tok, err_c = await _get_vk_web_token_from_cookies(sess2)
-                    if tok:
-                        try:
-                            async with sess2.get("https://api.vk.com/method/users.get", params={"user_ids": "1", "access_token": tok, "v": "5.199"}, timeout=12) as r2:
-                                js2 = await r2.json()
-                                if "response" in js2:
-                                    report.append(f"VK_COOKIES: [OK] авторизованы (кук: {len(parsed_c)}, web-токен получен)")
-                                else:
-                                    err2 = js2.get("error", {})
-                                    report.append(f"VK_COOKIES: [ERR] токен получен, но API вернул код {err2.get('error_code')}: {html.escape(str(err2.get('error_msg')))}")
-                        except Exception as e:
-                            report.append(f"VK_COOKIES: [ERR] ошибка API: {type(e).__name__}")
-                    else:
-                        sid_note = "" if has_sid else " (в куках отсутствует remixsid/remixnsid)"
-                        report.append(f"VK_COOKIES: [ERR] {html.escape(err_c)}{sid_note}")
-    except Exception as e:
-        report.append(f"Ошибка соединения: {type(e).__name__}: {html.escape(str(e))}")
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await safe_edit_text(status_msg, "\n".join(report), reply_markup=kb)
-
-
-@dp.callback_query(F.data == "admin:check_yt")
-async def admin_check_yt_services(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    await callback.answer()
-    status_msg = await callback.message.answer("Проверка YouTube куки и сервисов...")
-    lines = ["<b>Проверка YouTube и сервисов</b>\n"]
-
-    # cookies.txt
-    if not os.path.exists("cookies.txt"):
-        lines.append("YouTube cookies.txt: [ERR] файл отсутствует")
-    else:
-        sz = os.path.getsize("cookies.txt")
-        try:
-            with open("cookies.txt", "r", encoding="utf-8", errors="ignore") as f:
-                c_txt = f.read()
-            has_auth = any(k in c_txt for k in ("SAPISID", "SID", "LOGIN_INFO", "__Secure-3PAPISID"))
-            lines.append(f"YouTube cookies.txt: {'[OK]' if has_auth else '[WARN] нет ключей авторизации'} ({sz} байт)")
-        except Exception as e:
-            lines.append(f"YouTube cookies.txt: [ERR] {e}")
-
-    # POT provider
-    if not POT_PROVIDER_URL:
-        lines.append("POT_PROVIDER_URL: не задан")
-    else:
-        try:
-            async with aiohttp.ClientSession() as s:
-                async with s.get(POT_PROVIDER_URL, timeout=6) as r:
-                    lines.append(f"POT_PROVIDER_URL: [OK] HTTP {r.status}")
-        except Exception as e:
-            lines.append(f"POT_PROVIDER_URL: [ERR] {type(e).__name__}")
-
-    # ffmpeg / ffprobe
-    ff_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
-    fp_ok = bool(_FFPROBE_BIN and (os.path.exists(_FFPROBE_BIN) or shutil.which("ffprobe")))
-    lines.append(f"ffmpeg / ffprobe: {'OK' if ff_ok else 'НЕТ'} / {'OK' if fp_ok else 'НЕТ'}")
-
-    # SYSTEM_SESSION
-    if not SYSTEM_SESSION_ENV:
-        lines.append("SYSTEM_SESSION: не задан")
-    else:
-        c = await _connect_telethon_with_fallback(SYSTEM_SESSION_ENV)
-        if not c:
-            lines.append("SYSTEM_SESSION: [ERR] не удалось подключиться")
-        else:
-            try:
-                auth = await asyncio.wait_for(c.is_user_authorized(), timeout=8.0)
-                lines.append(f"SYSTEM_SESSION: {'[OK] авторизован' if auth else '[ERR] сессия не авторизована'}")
-            except Exception as e:
-                lines.append(f"SYSTEM_SESSION: [ERR] {type(e).__name__}")
-            finally:
                 try:
                     await c.disconnect()
                 except Exception:
                     pass
+        return None, a_id, ph
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await safe_edit_text(status_msg, "\n".join(lines), reply_markup=kb)
+    for try_i in range(len(accounts)):
+        client, cur_acc_id, cur_phone = await _connect_idx(try_i)
+        if client:
+            acc_idx = try_i
+            break
 
-
-@dp.callback_query(F.data == "admin:check_pool")
-async def admin_check_pool_health(callback: types.CallbackQuery):
-    if callback.from_user.id != ADMIN_ID:
-        return
-    await callback.answer()
-    rows = get_all_shared_accounts_pool()
-    if not rows:
-        await callback.message.answer("В пуле нет аккаунтов.")
+    if not client:
+        finish_mailing_record(mailing_id, init_success, init_failed, "error")
+        await status_msg.edit_text("<b>Ошибка подключения к аккаунтам.</b>", parse_mode="HTML")
         return
 
-    status_msg = await callback.message.answer(f"Проверка аккаунтов пула (0/{len(rows)})...")
-    ok_cnt = spam_cnt = err_cnt = 0
-    report = []
-    for idx, r in enumerate(rows, start=1):
-        acc_id, _, phone, sess, _, _, _, _, _, _ = r
-        c = await _connect_telethon_with_fallback(sess)
-        if not c:
-            update_account_status_in_db(acc_id, "[ERR]")
-            err_cnt += 1
-            report.append(f"[ERR] +{phone} — не удалось подключиться")
-            continue
-        try:
-            if not await asyncio.wait_for(c.is_user_authorized(), timeout=10.0):
-                update_account_status_in_db(acc_id, "[ERR]")
-                err_cnt += 1
-                report.append(f"[ERR] +{phone} — сессия не авторизована")
-                continue
-            status_tag = "[OK]"
-            spam_info = "чист"
+    await notify_admin(actor, f"Запуск рассылки #{mailing_id}", target=f"База: {len(targets)} чел.", account_label=cur_phone, acc_id=cur_acc_id)
+
+    success = init_success
+    failed = init_failed
+    sent_on_acc = 0
+    MAX_PER_ACC = 15
+
+    try:
+        for i in range(start_index, len(targets)):
+            if not active_mailing_tasks.get(mailing_id, False):
+                finish_mailing_record(mailing_id, success, failed, "stopped")
+                await status_msg.edit_text(f"⏹ <b>Рассылка #{mailing_id} остановлена.</b>\nОтправлено: {success} | Ошибок: {failed}", parse_mode="HTML")
+                return
+
+            if sent_on_acc >= MAX_PER_ACC and len(accounts) > 1:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                acc_idx = (acc_idx + 1) % len(accounts)
+                client, cur_acc_id, cur_phone = await _connect_idx(acc_idx)
+                sent_on_acc = 0
+                if not client:
+                    break
+
+            target = targets[i].lstrip("@")
+            msg_to_send = apply_spintax(mail_text)
+            valid_media = [m for m in media_files if m and os.path.exists(m)]
             try:
-                await c.send_message("SpamBot", "/start")
-                await asyncio.sleep(1.5)
-                msgs = await c.get_messages("SpamBot", limit=1)
-                if msgs and msgs[0].text:
-                    low_txt = msgs[0].text.lower()
-                    if "no limits" in low_txt or "свободен от каких-либо ограничений" in low_txt:
-                        status_tag = "[OK]"
-                        spam_info = "чист"
+                ent = await client.get_entity(target)
+                if valid_media:
+                    await client.send_file(ent, valid_media[0], caption=msg_to_send)
+                else:
+                    await client.send_message(ent, msg_to_send)
+                success += 1
+                sent_on_acc += 1
+            except (PeerFloodError, FloodWaitError) as fw:
+                update_account_status_in_db(cur_acc_id, "[WARN]")
+                failed += 1
+                if len(accounts) > 1:
+                    sent_on_acc = MAX_PER_ACC
+                else:
+                    wait_s = getattr(fw, "seconds", 30)
+                    if wait_s <= 40:
+                        await asyncio.sleep(wait_s + 2)
                     else:
-                        status_tag = "[WARN]"
-                        spam_info = "ограничения"
+                        break
             except Exception:
-                pass
-            update_account_status_in_db(acc_id, status_tag)
-            if status_tag == "[OK]":
-                ok_cnt += 1
-                report.append(f"[OK] +{phone} — {spam_info}")
-            else:
-                spam_cnt += 1
-                report.append(f"[WARN] +{phone} — {spam_info}")
-        except Exception as e:
-            update_account_status_in_db(acc_id, "[ERR]")
-            err_cnt += 1
-            report.append(f"[ERR] +{phone} — {type(e).__name__}")
-        finally:
-            try:
-                await c.disconnect()
-            except Exception:
-                pass
-        if idx % 3 == 0 or idx == len(rows):
-            try:
-                await safe_edit_text(status_msg, f"Проверка аккаунтов пула ({idx}/{len(rows)})...")
-            except Exception:
-                pass
+                failed += 1
 
-    text = (
-        f"<b>Проверка пула завершена</b>\n"
-        f"OK: {ok_cnt} | Спамблок: {spam_cnt} | Ошибка: {err_cnt}\n\n"
-        + "\n".join(report[:45])
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await safe_edit_text(status_msg, text, reply_markup=kb)
+            update_mailing_progress(mailing_id, success, failed, i + 1, "running", cur_phone)
+            if (i + 1) % 3 == 0 or i == len(targets) - 1:
+                try:
+                    await status_msg.edit_text(
+                        f"<b>✉️ Рассылка #{mailing_id} ({i + 1}/{len(targets)})...</b>\n\n"
+                        f"Аккаунт: <code>{html.escape(cur_phone)}</code>\n"
+                        f"✅ Успешно: <b>{success}</b>\n"
+                        f"❌ Ошибок: <b>{failed}</b>",
+                        reply_markup=stop_kb,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(random.uniform(15.0, 30.0))
+
+        finish_mailing_record(mailing_id, success, failed, "finished")
+        await status_msg.edit_text(
+            f"✅ <b>Рассылка #{mailing_id} завершена!</b>\n\n"
+            f"Успешно: <b>{success}</b>\nОшибок: <b>{failed}</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML",
+        )
+    finally:
+        active_mailing_tasks.pop(mailing_id, None)
+        if client:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
 
 # =========================================================
-# ПАРСИНГ И ЧЕКЕР VK (ССЫЛКИ, ТЕКСТ, .TXT, ОНЛАЙН, ДРУЗЬЯ, ЛС)
+# ПАРСИНГ VK (TOKEN + NETSCAPE COOKIES + АВТОПЕРЕКЛЮЧЕНИЕ)
 # =========================================================
 
-vk_parse_pending_requests: Dict[str, dict] = {}
-
-_VK_SYSTEM_SLUGS = {
-    "friends", "groups", "feed", "im", "music", "audios", "video", "videos",
-    "clips", "wall", "photo", "photos", "settings", "apps", "docs", "market",
-    "search", "login", "restore", "support", "dev", "about", "terms", "privacy",
-    "al_profile.php", "away.php", "share.php", "join", "bookmarks", "notifications",
-}
-
-
-def _format_vk_api_error(err: dict) -> str:
-    if not isinstance(err, dict):
-        return str(err)
-    code = err.get("error_code")
-    msg = (err.get("error_msg") or "").strip()
-    mapping = {
-        4: "Неверный формат запроса к VK (код 4)",
-        5: "Токен или куки VK невалидны / истекли (код 5)",
-        6: "Слишком много запросов в секунду (код 6)",
-        9: "Флуд-контроль VK (код 9)",
-        10: "Внутренняя ошибка сервера VK (код 10)",
-        14: "Требуется капча VK (код 14)",
-        15: f"Доступ запрещён ({msg or 'код 15'})",
-        17: "Требуется подтверждение аккаунта VK (код 17)",
-        18: "Страница удалена или заблокирована (код 18)",
-        27: "Авторизация метода недействительна (код 27)",
-        28: "Ключ приложения недействителен (код 28)",
-        29: "Достигнут дневной лимит запросов метода (код 29)",
-        30: "Профиль закрыт настройками приватности (код 30)",
-        100: "Объект не найден или неверный ID (код 100)",
-        113: "Неверный идентификатор пользователя (код 113)",
-        203: "Доступ к сообществу запрещён (код 203)",
-        212: "Нет доступа к комментариям/стене (код 212)",
-        260: "Доступ к списку участников группы скрыт (код 260)",
-    }
-    if code in mapping:
-        return mapping[code]
-    return f"Ошибка VK (код {code}): {msg}" if code is not None else (msg or "Неизвестная ошибка VK")
-
-
-def _extract_vk_slugs_from_text(raw_text: str) -> List[str]:
-    if not raw_text:
-        return []
-    slugs: List[str] = []
-    seen = set()
-
-    def _add(val: str):
-        v = val.strip().strip("/").split("?")[0].split("#")[0]
-        if not v:
-            return
-        v_low = v.lower()
-        if v_low in _VK_SYSTEM_SLUGS:
-            return
-        if re.match(r'^(video|clip|wall|photo|album|topic)-?\d+_\d+$', v_low):
-            return
-        if v_low not in seen:
-            seen.add(v_low)
-            slugs.append(v)
-
-    # 1. Ищем явные ссылки vk.com/... или vk.ru/...
-    for m in re.finditer(r'(?:https?://)?(?:m\.)?(?:vk\.com|vk\.ru)/([a-zA-Z0-9_.]+)', raw_text, re.IGNORECASE):
-        _add(m.group(1))
-
-    # 2. Построчный разбор (id123, club123, числа, короткие имена без пробелов)
+def parse_netscape_cookies(raw_text: str) -> dict:
+    cookies = {}
     for line in raw_text.splitlines():
-        s = line.strip()
-        if not s:
+        line = line.strip()
+        if not line or line.startswith("#"):
             continue
-        if "vk.com/" in s.lower() or "vk.ru/" in s.lower():
-            continue
-        if re.match(r'^(id|club|public)\d+$', s, re.IGNORECASE):
-            _add(s)
-        elif re.match(r'^\d{4,13}$', s):
-            _add(f"id{s}")
-        elif re.match(r'^[a-zA-Z0-9_.]{3,40}$', s) and "." not in s[-4:]:
-            _add(s)
-        else:
-            for m_id in re.findall(r'\b(id\d{4,13})\b', s, re.IGNORECASE):
-                _add(m_id)
-
-    return slugs
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            cookies[parts[5]] = parts[6]
+        elif len(parts) >= 2 and "=" not in parts[0]:
+            cookies[parts[-2]] = parts[-1]
+    return cookies
 
 
-def _vk_surname_stem(surname: str) -> str:
-    s = (surname or "").strip().lower()
-    suffixes = ['ова', 'ева', 'ина', 'ына', 'ская', 'цкая', 'ая', 'яя', 'ов', 'ев', 'ин', 'ын', 'ский', 'цкий', 'ий', 'ый']
-    for suffix in suffixes:
-        if s.endswith(suffix) and len(s) > len(suffix) + 2:
-            return s[:-len(suffix)]
-    return s
+async def _get_vk_web_token_from_cookies(session: aiohttp.ClientSession) -> Optional[str]:
+    try:
+        async with session.get(
+            "https://login.vk.com/?act=web_token&app_id=6287487",
+            headers={"Origin": "https://vk.com", "Referer": "https://vk.com/"},
+            timeout=15,
+        ) as resp:
+            if resp.status == 200:
+                txt = await resp.text()
+                try:
+                    js = json.loads(txt)
+                    tok = (js.get("data") or {}).get("access_token")
+                    if tok:
+                        return tok
+                except Exception:
+                    m = re.search(r'"access_token"\s*:\s*"([^"]+)"', txt)
+                    if m:
+                        return m.group(1)
+    except Exception as e:
+        print(f"[VK cookie token] {e}")
+    return None
 
 
 async def _vk_api_request(session: aiohttp.ClientSession, method: str, params: dict, token: str) -> dict:
-    p = {**params, "access_token": token, "v": "5.199", "lang": "ru"}
-    t_out = aiohttp.ClientTimeout(total=20)
-    if method == "execute" or len(str(params)) > 1000:
-        async with session.post(f"https://api.vk.com/method/{method}", data=p, timeout=t_out) as resp:
-            return await resp.json()
-    async with session.get(f"https://api.vk.com/method/{method}", params=p, timeout=t_out) as resp:
+    p = {**params, "access_token": token, "v": "5.199"}
+    async with session.get(f"https://api.vk.com/method/{method}", params=p, timeout=20) as resp:
         return await resp.json()
 
 
-async def _obtain_active_vk_token(session_no_cookies: aiohttp.ClientSession, session_with_cookies: aiohttp.ClientSession, cookies_dict: dict) -> tuple[Optional[str], str, str]:
-    mode = get_bot_setting("vk_mode", "auto")
-    token_err = ""
-    cookie_err = ""
-
-    if mode in ("auto", "token"):
-        if not VK_TOKEN:
-            token_err = "VK_TOKEN не задан"
-        else:
-            try:
-                test_res = await _vk_api_request(session_no_cookies, "users.get", {"user_ids": "1"}, VK_TOKEN)
-                if "response" in test_res:
-                    return VK_TOKEN, "VK_TOKEN", ""
-                err = test_res.get("error") or {}
-                token_err = _format_vk_api_error(err)
-                if mode == "token" or err.get("error_code") not in VK_TOKEN_DEAD_CODES:
-                    if mode == "token":
-                        return None, "", token_err
-            except Exception as e:
-                token_err = f"ошибка сети при проверке VK_TOKEN ({type(e).__name__})"
-                if mode == "token":
-                    return None, "", token_err
-
-    if mode in ("auto", "cookies"):
-        if not cookies_dict:
-            cookie_err = "VK_COOKIES не заданы или не распознаны"
-        else:
-            web_tok, c_err = await _get_vk_web_token_from_cookies(session_with_cookies)
-            if web_tok:
-                return web_tok, "VK_COOKIES", ""
-            cookie_err = c_err
-
-    reasons = [r for r in (token_err, cookie_err) if r]
-    return None, "", "; ".join(reasons) if reasons else "нет рабочего доступа к VK API"
+async def _vk_scrape_friends_html(session: aiohttp.ClientSession, target_id: str) -> List[dict]:
+    users = []
+    try:
+        url = f"https://vk.com/friends?id={target_id}" if target_id.isdigit() else f"https://vk.com/{target_id}"
+        async with session.get(url, timeout=20) as resp:
+            html_txt = await resp.text()
+            for m in re.finditer(r'href="/(id\d+|[a-zA-Z0-9_.]+)"[^>]*>([^<]{2,60})</a>', html_txt):
+                slug, name = m.group(1), m.group(2).strip()
+                if slug not in ("friends", "groups", "feed", "im", "al_profile.php") and not slug.startswith("wall"):
+                    users.append({"id": slug, "name": name})
+    except Exception as e:
+        print(f"[VK HTML scrape] {e}")
+    return users
 
 
-async def _vk_fetch_users_details(session: aiohttp.ClientSession, user_ids: List[Union[int, str]], token: str) -> tuple[List[dict], Optional[str]]:
-    fields = "online,last_seen,can_write_private_message,is_closed,deactivated"
-    all_users: List[dict] = []
-    last_err: Optional[str] = None
-    chunk_size = 500
-    for i in range(0, len(user_ids), chunk_size):
-        chunk = user_ids[i:i + chunk_size]
-        ids_str = ",".join(str(x) for x in chunk)
-        try:
-            res = await _vk_api_request(session, "users.get", {"user_ids": ids_str, "fields": fields}, token)
-            if "error" in res:
-                last_err = _format_vk_api_error(res["error"])
-                break
-            items = res.get("response") or []
-            if isinstance(items, list):
-                all_users.extend(items)
-        except Exception as e:
-            last_err = f"сеть/прокси ({type(e).__name__}: {e})"
-            break
-        if i + chunk_size < len(user_ids):
-            await asyncio.sleep(0.35)
-    return all_users, last_err
-
-
-async def _vk_fetch_friends_counts(
-    session: aiohttp.ClientSession,
-    uids: List[int],
-    token: str,
-    status_msg: Optional[types.Message] = None,
-) -> Dict[int, Optional[int]]:
-    counts: Dict[int, Optional[int]] = {}
-    if not uids:
-        return counts
-    execute_supported = True
-    total = len(uids)
-
-    for i in range(0, total, 25):
-        batch = uids[i:i + 25]
-        ids_js = json.dumps(batch)
-        code = (
-            f"var ids={ids_js};var i=0;var out=[];"
-            "while(i<ids.length){"
-            "var r=API.users.get({\"user_ids\":ids[i],\"fields\":\"counters\"});"
-            "if(r&&r.length>0){out.push(r[0]);}"
-            "i=i+1;}return out;"
-        )
-        try:
-            res = await _vk_api_request(session, "execute", {"code": code}, token)
-            if "error" in res:
-                err_code = (res["error"] or {}).get("error_code")
-                if err_code in (3, 5, 12, 13, 15, 28, 29):
-                    execute_supported = False
-                    break
-            elif isinstance(res.get("response"), list):
-                for item in res["response"]:
-                    if isinstance(item, dict) and "id" in item:
-                        c = item.get("counters") or {}
-                        counts[int(item["id"])] = c.get("friends")
-        except Exception:
-            execute_supported = False
-            break
-
-        if status_msg and ((i + 25) % 100 == 0 or i + 25 >= total):
-            try:
-                await safe_edit_text(status_msg, f"Подсчёт друзей: {min(i + 25, total)}/{total}...")
-            except Exception:
-                pass
-        await asyncio.sleep(0.35)
-
-    if not execute_supported:
-        for uid in uids[:150]:
-            if uid in counts:
-                continue
-            try:
-                res = await _vk_api_request(session, "users.get", {"user_ids": str(uid), "fields": "counters"}, token)
-                items = res.get("response") or []
-                if items and isinstance(items, list):
-                    c = items[0].get("counters") or {}
-                    counts[int(uid)] = c.get("friends")
-            except Exception:
-                pass
-            await asyncio.sleep(0.34)
-
-    return counts
-
-
-def _is_vk_online_15m(u: dict, now_ts: float) -> bool:
-    if u.get("deactivated"):
-        return False
-    if bool(u.get("online")):
-        return True
-    last_seen_ts = (u.get("last_seen") or {}).get("time")
-    if last_seen_ts and (now_ts - float(last_seen_ts)) <= 900.0:
-        return True
-    return False
-
-
-def _build_vk_report(
-    users_dicts: List[dict],
-    friends_counts: Dict[int, Optional[int]],
-    errors: List[str],
-    target_header: str = "",
-    target_last_name: str = "",
-) -> tuple[str, dict]:
-    now_ts = time.time()
-    target_stem = _vk_surname_stem(target_last_name) if target_last_name else ""
-
-    online_rows = []
-    open_dm_rows = []
-    closed_dm_rows = []
-    surname_rows = []
-
-    for u in users_dicts:
-        uid = u.get("id")
-        if not uid or u.get("deactivated"):
-            continue
-        fn = (u.get("first_name") or "").strip()
-        ln = (u.get("last_name") or "").strip()
-        name = re.sub(r'\s+', ' ', f"{fn} {ln}".strip()) or f"id{uid}"
-        cnt = friends_counts.get(int(uid))
-        if cnt is None and isinstance(u.get("counters"), dict):
-            cnt = u["counters"].get("friends")
-
-        row_tuple = (int(uid), name, cnt)
-
-        if target_stem and len(target_stem) >= 2 and _vk_surname_stem(ln) == target_stem:
-            surname_rows.append(row_tuple)
-
-        if _is_vk_online_15m(u, now_ts):
-            online_rows.append(row_tuple)
-        elif u.get("can_write_private_message") == 1:
-            open_dm_rows.append(row_tuple)
-        else:
-            closed_dm_rows.append(row_tuple)
-
-    all_rows = online_rows + open_dm_rows + closed_dm_rows + surname_rows
-    if all_rows:
-        max_l = max(len(f"https://vk.com/id{r[0]}") for r in all_rows)
-        max_n = max(len(r[1]) for r in all_rows)
-    else:
-        max_l = 27
-        max_n = 15
-
-    def _fmt_sec(rows: List[tuple]) -> List[str]:
-        if not rows:
-            return ["Нет"]
-        sorted_r = sorted(rows, key=lambda r: (0 if r[2] is not None else 1, r[2] if r[2] is not None else 0))
-        out = []
-        for uid, name, cnt in sorted_r:
-            link = f"https://vk.com/id{uid}"
-            cnt_s = str(cnt) if cnt is not None else "-"
-            out.append(f"{link:<{max_l}} | {name:<{max_n}} | {cnt_s} |")
-        return out
-
-    lines = []
-    if target_header:
-        lines.append(target_header)
-        lines.append("")
-
-    lines.append("Пользователи онлайн в течение последних 15 минут:")
-    lines.extend(_fmt_sec(online_rows))
-
-    lines.append("")
-    lines.append("Пользователи с открытым ЛС:")
-    lines.extend(_fmt_sec(open_dm_rows))
-
-    lines.append("")
-    lines.append("Пользователи с закрытым ЛС:")
-    lines.extend(_fmt_sec(closed_dm_rows))
-
-    if target_stem:
-        lines.append("")
-        lines.append("Однофамильцы:")
-        lines.extend(_fmt_sec(surname_rows))
-
-    if errors:
-        lines.append("")
-        lines.append(f"Ошибки ({len(errors)}):")
-        lines.extend(errors[:100])
-
-    stats = {
-        "total": len(online_rows) + len(open_dm_rows) + len(closed_dm_rows),
-        "online": len(online_rows),
-        "open_dm": len(open_dm_rows),
-        "closed_dm": len(closed_dm_rows),
-        "surname": len(surname_rows),
-    }
-    return "\n".join(lines), stats
-
-
-async def execute_vk_action(
-    actor: types.User,
-    message_target: types.Message,
-    slugs: List[str],
-    action_mode: str,
-    status_msg: types.Message,
-):
-    if not slugs:
-        await safe_edit_text(status_msg, "Причина: не найдено ни одной ссылки или ID VK.")
+@dp.callback_query(F.data == "menu:vk_parse")
+async def start_vk_parse_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
         return
+    await state.set_state(VKParseSG.waiting_for_target)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="menu:main")]])
+    await safe_edit_text(
+        callback.message,
+        "<b>🔵 Парсинг пользователей VK</b>\n\n"
+        "Отправьте ссылку на профиль или группу VK (например: <code>https://vk.com/durov</code> или <code>https://vk.com/club1</code>):",
+        reply_markup=kb,
+    )
 
+
+@dp.message(VKParseSG.waiting_for_target, F.text)
+async def process_vk_parse_target(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        await state.clear()
+        return
+    raw_url = message.text.strip()
+    slug = raw_url.replace("https://vk.com/", "").replace("http://vk.com/", "").replace("vk.com/", "").replace("vk.ru/", "").split("?")[0].strip("/")
+    await state.clear()
+    status_msg = await message.answer(f"⏳ Подключение к VK и анализ <code>{html.escape(slug)}</code>...", parse_mode="HTML")
+
+    mode = get_bot_setting("vk_mode", "auto")
     proxy_url = get_vk_proxy_url()
+    connector = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
+
     raw_cookies = get_vk_cookies_raw()
-    cookies_dict = parse_vk_cookies_any(raw_cookies) if raw_cookies else {}
+    cookies_dict = parse_netscape_cookies(raw_cookies) if raw_cookies else {}
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept-Language": "ru-RU,ru;q=0.9",
     }
 
-    conn_a = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
-    conn_b = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
-
+    users_out = []
+    source_used = ""
     try:
-        async with aiohttp.ClientSession(connector=conn_a, headers=headers) as sess_no_c, \
-                   aiohttp.ClientSession(connector=conn_b, headers=headers, cookies=cookies_dict) as sess_c:
+        async with aiohttp.ClientSession(connector=connector, headers=headers, cookies=cookies_dict) as session:
+            active_token = None
+            if mode in ("auto", "token") and VK_TOKEN:
+                test_res = await _vk_api_request(session, "utils.resolveScreenName", {"screen_name": slug}, VK_TOKEN)
+                err = test_res.get("error")
+                if err and err.get("error_code") in VK_TOKEN_DEAD_CODES:
+                    print(f"[VK] VK_TOKEN dead ({err.get('error_code')}), fallback to cookies...")
+                elif "response" in test_res:
+                    active_token = VK_TOKEN
+                    source_used = "VK_TOKEN"
 
-            active_token, source_used, auth_err = await _obtain_active_vk_token(sess_no_c, sess_c, cookies_dict)
-            if not active_token:
-                await safe_edit_text(status_msg, f"Причина: {html.escape(auth_err)}")
-                return
+            if not active_token and mode in ("auto", "cookies") and cookies_dict:
+                web_tok = await _get_vk_web_token_from_cookies(session)
+                if web_tok:
+                    active_token = web_tok
+                    source_used = "VK_COOKIES (Web Token)"
 
-            api_sess = sess_c if source_used == "VK_COOKIES" else sess_no_c
-            collected_ids: List[Union[int, str]] = []
-            seen_ids = set()
-            errors: List[str] = []
-            main_obj_id = None
-            target_header = ""
-            target_last_name = ""
-
-            if action_mode == "check":
-                await safe_edit_text(status_msg, f"Проверка профилей VK ({len(slugs)})...")
-                clean_inputs = []
-                for sl in slugs:
-                    if sl.lower().startswith("id") and sl[2:].isdigit():
-                        clean_inputs.append(int(sl[2:]))
-                    else:
-                        clean_inputs.append(sl)
-                users_dicts, fetch_err = await _vk_fetch_users_details(api_sess, clean_inputs, active_token)
-                if fetch_err and not users_dicts:
-                    await safe_edit_text(status_msg, f"Причина: {html.escape(fetch_err)}")
-                    return
-                if not users_dicts:
-                    await safe_edit_text(status_msg, "Причина: указанные профили VK не найдены.")
-                    return
-
-                now_ts = time.time()
-                online_uids = [int(u["id"]) for u in users_dicts if u.get("id") and _is_vk_online_15m(u, now_ts)]
-                other_uids = [int(u["id"]) for u in users_dicts if u.get("id") and not u.get("deactivated") and not _is_vk_online_15m(u, now_ts)]
-                target_for_cnt = (online_uids + other_uids)[:1500]
-                f_counts = await _vk_fetch_friends_counts(api_sess, target_for_cnt, active_token, status_msg=status_msg)
-
-                report_txt, stats = _build_vk_report(users_dicts, f_counts, errors)
-                await notify_admin(actor, "Проверка VK", target=f"Профилей: {len(slugs)}", details=f"{source_used} | Онлайн 15м: {stats['online']}, откр.ЛС: {stats['open_dm']}, закр.ЛС: {stats['closed_dm']}")
-                doc = BufferedInputFile(report_txt.encode("utf-8"), filename=f"vk_check_{actor.id}.txt")
-                await message_target.answer_document(doc, caption=f"Онлайн 15м: {stats['online']} | Откр. ЛС: {stats['open_dm']} | Закр. ЛС: {stats['closed_dm']}")
-                try:
-                    await status_msg.delete()
-                except Exception:
-                    pass
-                return
-
-            for s_idx, slug in enumerate(slugs[:30], start=1):
-                if len(slugs) > 1:
-                    try:
-                        await safe_edit_text(status_msg, f"Парсинг VK ({s_idx}/{min(len(slugs), 30)}): <code>{html.escape(slug)}</code>...")
-                    except Exception:
-                        pass
-
-                obj_type = None
-                obj_id = None
-                if slug.lower().startswith("id") and slug[2:].isdigit():
+            if active_token:
+                res_obj = await _vk_api_request(session, "utils.resolveScreenName", {"screen_name": slug}, active_token)
+                obj = res_obj.get("response") or {}
+                obj_type = obj.get("type")
+                obj_id = obj.get("object_id")
+                if not obj_id and slug.startswith("id") and slug[2:].isdigit():
                     obj_type, obj_id = "user", int(slug[2:])
-                elif slug.lower().startswith(("club", "public")) and re.sub(r'\D', '', slug):
+                elif not obj_id and slug.startswith(("club", "public")) and re.sub(r'\D', '', slug):
                     obj_type, obj_id = "group", int(re.sub(r'\D', '', slug))
-                else:
-                    res_obj = await _vk_api_request(api_sess, "utils.resolveScreenName", {"screen_name": slug}, active_token)
-                    if "error" in res_obj:
-                        errors.append(f"{slug}: {_format_vk_api_error(res_obj['error'])}")
-                        continue
-                    obj = res_obj.get("response") or {}
-                    if isinstance(obj, dict) and obj.get("object_id"):
-                        obj_type = obj.get("type")
-                        obj_id = obj.get("object_id")
-                    else:
-                        errors.append(f"{slug}: страница не найдена")
-                        continue
-
-                if main_obj_id is None and obj_id:
-                    main_obj_id = obj_id
 
                 if obj_type == "user" and obj_id:
-                    if len(slugs) == 1 and not target_header:
-                        u_target_res, _ = await _vk_fetch_users_details(api_sess, [obj_id], active_token)
-                        if u_target_res:
-                            tu = u_target_res[0]
-                            tfn = (tu.get("first_name") or "").strip()
-                            tln = (tu.get("last_name") or "").strip()
-                            target_last_name = tln
-                            target_header = f"{tfn} {tln}".strip() + f" https://vk.com/id{obj_id}"
-
-                    fr_res = await _vk_api_request(api_sess, "friends.get", {"user_id": obj_id, "count": 5000}, active_token)
-                    if "error" in fr_res:
-                        errors.append(f"{slug}: {_format_vk_api_error(fr_res['error'])}")
-                        continue
+                    fr_res = await _vk_api_request(session, "friends.get", {"user_id": obj_id, "fields": "domain,city,contacts", "count": 5000}, active_token)
                     items = (fr_res.get("response") or {}).get("items", [])
-                    if not items:
-                        u_check, _ = await _vk_fetch_users_details(api_sess, [obj_id], active_token)
-                        if u_check:
-                            u0 = u_check[0]
-                            if u0.get("deactivated"):
-                                errors.append(f"{slug}: страница удалена или забанена ({u0.get('deactivated')})")
-                            elif u0.get("is_closed"):
-                                errors.append(f"{slug}: профиль закрыт настройками приватности")
-                            else:
-                                errors.append(f"{slug}: список друзей пуст (0 друзей) или скрыт")
-                        else:
-                            errors.append(f"{slug}: список друзей пуст или скрыт")
-                        continue
-                    for uid in items:
-                        if uid not in seen_ids:
-                            seen_ids.add(uid)
-                            collected_ids.append(uid)
-
+                    for it in items:
+                        uid = it.get("id")
+                        name = f"{it.get('first_name', '')} {it.get('last_name', '')}".strip()
+                        dom = it.get("domain") or f"id{uid}"
+                        phone = it.get("mobile_phone") or it.get("home_phone") or ""
+                        users_out.append(f"https://vk.com/{dom} | {name}" + (f" | {phone}" if phone else ""))
                 elif obj_type in ("group", "page") and obj_id:
-                    got_any = False
                     for off in range(0, 5000, 1000):
-                        mem_res = await _vk_api_request(api_sess, "groups.getMembers", {"group_id": obj_id, "count": 1000, "offset": off}, active_token)
-                        if "error" in mem_res:
-                            errors.append(f"{slug}: {_format_vk_api_error(mem_res['error'])}")
-                            break
+                        mem_res = await _vk_api_request(session, "groups.getMembers", {"group_id": obj_id, "fields": "domain,city,contacts", "count": 1000, "offset": off}, active_token)
                         items = (mem_res.get("response") or {}).get("items", [])
                         if not items:
-                            if not got_any:
-                                errors.append(f"{slug}: в сообществе 0 доступных участников")
                             break
-                        got_any = True
-                        for uid in items:
-                            if uid not in seen_ids:
-                                seen_ids.add(uid)
-                                collected_ids.append(uid)
+                        for it in items:
+                            uid = it.get("id")
+                            name = f"{it.get('first_name', '')} {it.get('last_name', '')}".strip()
+                            dom = it.get("domain") or f"id{uid}"
+                            users_out.append(f"https://vk.com/{dom} | {name}")
                         await asyncio.sleep(0.35)
-                else:
-                    errors.append(f"{slug}: неподдерживаемый тип объекта ({obj_type})")
+            elif cookies_dict and mode in ("auto", "cookies"):
+                source_used = "VK_COOKIES (HTML)"
+                scraped = await _vk_scrape_friends_html(session, slug)
+                for it in scraped:
+                    users_out.append(f"https://vk.com/{it['id']} | {it['name']}")
 
-                await asyncio.sleep(0.35)
-
-            if not collected_ids:
-                exact_reason = errors[0] if len(errors) == 1 else ("\n".join(errors[:10]) if errors else "пользователи не найдены")
-                await safe_edit_text(status_msg, f"Причина:\n<code>{html.escape(exact_reason)}</code>")
-                return
-
-            try:
-                await safe_edit_text(status_msg, f"Собрано {len(collected_ids)} ID. Проверка онлайна, ЛС и друзей...")
-            except Exception:
-                pass
-
-            users_dicts, fetch_err = await _vk_fetch_users_details(api_sess, collected_ids, active_token)
-            if fetch_err and not users_dicts:
-                await safe_edit_text(status_msg, f"Причина: {html.escape(fetch_err)}")
-                return
-
-            now_ts = time.time()
-            online_uids = [int(u["id"]) for u in users_dicts if u.get("id") and _is_vk_online_15m(u, now_ts)]
-            other_uids = [int(u["id"]) for u in users_dicts if u.get("id") and not u.get("deactivated") and not _is_vk_online_15m(u, now_ts)]
-            target_for_cnt = (online_uids + other_uids)[:1500]
-            f_counts = await _vk_fetch_friends_counts(api_sess, target_for_cnt, active_token, status_msg=status_msg)
-
-            target_label = slugs[0] if len(slugs) == 1 else f"{len(slugs)} целей"
-            report_txt, stats = _build_vk_report(
-                users_dicts, f_counts, errors,
-                target_header=target_header, target_last_name=target_last_name,
+        if not users_out:
+            await status_msg.edit_text(
+                f"Не удалось получить пользователей VK по <code>{html.escape(slug)}</code>.\n"
+                "Проверьте <code>VK_TOKEN</code> / <code>VK_COOKIES</code> и приватность страницы.",
+                parse_mode="HTML",
             )
-            await notify_admin(actor, "Парсинг VK", target=target_label, details=f"{source_used} | Онлайн 15м: {stats['online']}, откр.ЛС: {stats['open_dm']}, закр.ЛС: {stats['closed_dm']}")
+            return
 
-            fname = f"vkfriends_{main_obj_id or actor.id}.txt" if len(slugs) == 1 else f"vkfriends_batch_{actor.id}.txt"
-            doc = BufferedInputFile(report_txt.encode("utf-8"), filename=fname)
-            await message_target.answer_document(doc, caption=f"Онлайн 15м: {stats['online']} | Откр. ЛС: {stats['open_dm']} | Закр. ЛС: {stats['closed_dm']}")
+        users_out = list(dict.fromkeys(users_out))
+        await notify_admin(message.from_user, "Парсинг VK", target=slug, details=f"Режим: {source_used} | Собрано: {len(users_out)}")
+        doc = BufferedInputFile("\n".join(users_out).encode("utf-8"), filename=f"vk_{slug}.txt")
+        await message.answer_document(doc, caption=f"✅ <b>VK парсинг ({source_used}):</b> собрано <b>{len(users_out)}</b> чел.", parse_mode="HTML")
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+    except Exception as e:
+        await status_msg.edit_text(f"Ошибка VK парсинга: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+
+# =========================================================
+# ИНВАЙТИНГ
+# =========================================================
+
+@dp.callback_query(F.data == "menu:inviting")
+async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+    pool_accounts = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
+    has_system_acc = bool(SYSTEM_SESSION_ENV)
+    if not pool_accounts and not has_system_acc:
+        await callback.message.answer(
+            "<b>Для инвайтинга нужен хотя бы 1 аккаунт в пуле.</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML",
+        )
+        return
+    await state.set_state(InvitingSG.waiting_for_target_chat)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Модуль Инвайтинга в Канал/Группу</b>\n\n"
+        "Отправьте ссылку или юзернейм целевой группы/Канала:",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(InvitingSG.waiting_for_target_chat, F.text)
+async def process_inviting_target_chat(message: types.Message, state: FSMContext):
+    target_chat = message.text.strip()
+    await state.update_data(target_chat=target_chat)
+    await state.set_state(InvitingSG.waiting_for_users_list)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await message.answer(
+        "<b>Отправьте список юзеров для инвайтинга:</b>\n\nЮзернеймы столбиком или .txt файл.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(InvitingSG.waiting_for_users_list, F.text | F.document)
+async def process_inviting_users_input(message: types.Message, state: FSMContext):
+    users_raw = []
+    if message.document:
+        if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
+            await message.answer("Пожалуйста, отправьте .txt файл")
+            return
+        file_path = os.path.join(TEMP_PHOTOS_DIR, f"invite_users_{message.from_user.id}.txt")
+        download_ok = await download_tg_file(message.document, destination=file_path)
+        if not download_ok:
+            await message.answer("Не удалось загрузить файл из Telegram.")
+            return
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                users_raw = f.readlines()
+        except Exception as e:
+            await message.answer(f"Ошибка чтения: {html.escape(str(e))}")
+            await state.clear()
+            return
+        finally:
+            if os.path.exists(file_path):
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
+    elif message.text:
+        users_raw = message.text.strip().split("\n")
+    cleaned_users = []
+    for line in users_raw:
+        u = line.strip()
+        if u:
+            if not u.startswith("@"):
+                u = f"@{u}"
+            cleaned_users.append(u)
+    cleaned_users = list(dict.fromkeys(cleaned_users))
+    if not cleaned_users:
+        await message.answer("Список пуст. Введите снова:")
+        return
+    data = await state.get_data()
+    target_chat = data.get("target_chat")
+    await state.update_data(cleaned_users=cleaned_users)
+    await state.set_state(InvitingSG.confirm)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Запустить Инвайтинг", callback_data="start_inviting_now")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")],
+    ])
+    await message.answer(
+        f"<b>Подтверждение:</b>\n\nЦелевой чат: <code>{html.escape(target_chat)}</code>\nУчастников: <b>{len(cleaned_users)}</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(InvitingSG.confirm, F.data == "start_inviting_now")
+async def process_start_inviting(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    target_chat = data.get("target_chat")
+    cleaned_users = data.get("cleaned_users", [])
+    asyncio.create_task(run_background_inviting(callback.from_user, target_chat, cleaned_users))
+    await state.clear()
+    await callback.message.edit_text(
+        "<b>Инвайтинг запущен в фоновом режиме!</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        parse_mode="HTML",
+    )
+
+
+async def run_background_inviting(actor: Union[types.User, int], target_chat_raw: str, users_list: List[str]):
+    user_id = actor if isinstance(actor, int) else actor.id
+    pool_rows = get_shared_pool_accounts(preferred_owner_id=user_id)
+    accounts = [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in pool_rows]
+    if not accounts and SYSTEM_SESSION_ENV:
+        accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")]
+    if not accounts:
+        return
+    status_msg = await bot.send_message(user_id, "<b>Подготовка...</b>", parse_mode="HTML")
+    success_count = not_found_count = privacy_restricted_count = already_participant_count = failed_count = 0
+    account_idx = 0
+
+    async def get_working_client(acc_tuple):
+        acc_id, phone, session_str, _, _, _, _, _ = acc_tuple
+        c = await _connect_telethon_with_fallback(session_str)
+        if c:
             try:
-                await status_msg.delete()
+                if await c.is_user_authorized():
+                    update_account_last_used(acc_id)
+                    return c, phone, acc_id
+                await c.disconnect()
+            except Exception:
+                try:
+                    await c.disconnect()
+                except Exception:
+                    pass
+        return None, phone, acc_id
+
+    client = None
+    phone = ""
+    acc_id = 0
+    for idx_try, acc_try in enumerate(accounts):
+        client, phone, acc_id = await get_working_client(acc_try)
+        if client:
+            account_idx = idx_try
+            break
+
+    if not client:
+        await status_msg.edit_text("<b>Ошибка подключения аккаунтов.</b>", parse_mode="HTML")
+        return
+
+    await notify_admin(
+        actor,
+        "Запуск инвайтинга",
+        target=target_chat_raw,
+        account_label=phone,
+        details=f"База: {len(users_list)} чел.",
+        acc_id=acc_id,
+    )
+
+    target_entity = None
+    try:
+        clean_target = target_chat_raw.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").split("/")[0].split("?")[0]
+        if "+" in target_chat_raw or "joinchat/" in target_chat_raw:
+            invite_hash = target_chat_raw.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in target_chat_raw else target_chat_raw.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
+            res = await client(ImportChatInviteRequest(invite_hash))
+            target_entity = res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
+        else:
+            try:
+                res = await client(ResolveUsernameRequest(clean_target))
+                if getattr(res, 'chats', None):
+                    target_entity = res.chats[0]
             except Exception:
                 pass
-
+            if not target_entity:
+                target_entity = await client.get_entity(clean_target)
+            try:
+                await client(JoinChannelRequest(channel=target_entity))
+            except Exception:
+                pass
     except Exception as e:
-        await safe_edit_text(status_msg, f"Причина: {type(e).__name__}: {html.escape(str(e))}")
+        await status_msg.edit_text(f"<b>Ошибка:</b>\n<code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        if client:
+            await client.disconnect()
+        return
+
+    invites_per_account = 0
+    MAX_INVITES_PER_ACC = 8
+    for u_idx, raw_user_str in enumerate(users_list):
+        if invites_per_account >= MAX_INVITES_PER_ACC:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+            account_idx = (account_idx + 1) % len(accounts)
+            current_acc = accounts[account_idx]
+            client, phone, acc_id = await get_working_client(current_acc)
+            invites_per_account = 0
+            if not client:
+                break
+            try:
+                await client(JoinChannelRequest(channel=target_entity))
+            except Exception:
+                pass
+        clean_user = raw_user_str.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").split("/")[0].split("?")[0]
+        if not clean_user:
+            continue
+        u_entity = None
+        try:
+            res_u = await client(ResolveUsernameRequest(clean_user))
+            if getattr(res_u, 'users', None) and len(res_u.users) > 0:
+                u_entity = res_u.users[0]
+        except Exception:
+            pass
+        if not u_entity:
+            try:
+                u_entity = await client.get_entity(clean_user)
+            except Exception:
+                pass
+        if not u_entity and len(accounts) > 1:
+            for alt_acc in accounts:
+                if alt_acc[0] == acc_id:
+                    continue
+                alt_client, _, _ = await get_working_client(alt_acc)
+                if alt_client:
+                    try:
+                        res_alt = await alt_client(ResolveUsernameRequest(clean_user))
+                        if getattr(res_alt, 'users', None) and len(res_alt.users) > 0:
+                            u_entity = res_alt.users[0]
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            await alt_client.disconnect()
+                        except Exception:
+                            pass
+                if u_entity:
+                    break
+        if not u_entity:
+            not_found_count += 1
+            continue
+        try:
+            if getattr(target_entity, 'broadcast', False) or getattr(target_entity, 'megagroup', False):
+                await client(InviteToChannelRequest(channel=target_entity, users=[u_entity]))
+            else:
+                await client(AddChatUserRequest(chat_id=target_entity.id, user_id=u_entity, fwd_limit=10))
+            success_count += 1
+            invites_per_account += 1
+        except UserPrivacyRestrictedError:
+            privacy_restricted_count += 1
+        except UserAlreadyParticipantError:
+            already_participant_count += 1
+        except (UserNotMutualContactError, UserChannelsTooMuchError):
+            failed_count += 1
+        except (PeerFloodError, FloodWaitError):
+            update_account_status_in_db(acc_id, "[WARN]")
+            invites_per_account = MAX_INVITES_PER_ACC
+            failed_count += 1
+        except Exception as e:
+            print(f"Ошибка инвайта {clean_user}: {e}")
+            failed_count += 1
+        if (u_idx + 1) % 3 == 0 or u_idx == len(users_list) - 1:
+            try:
+                await status_msg.edit_text(
+                    f"<b>Инвайтинг ({u_idx + 1}/{len(users_list)})...</b>\n\n"
+                    f"Успешно: <b>{success_count}</b>\n"
+                    f"Скрыты/Не найдены: <b>{not_found_count}</b>\n"
+                    f"Privacy: <b>{privacy_restricted_count}</b>\n"
+                    f"Уже в чате: <b>{already_participant_count}</b>\n"
+                    f"Ошибки: <b>{failed_count}</b>",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+        await asyncio.sleep(random.uniform(12.0, 22.0))
+    if client:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    await status_msg.edit_text(
+        f"<b>Инвайтинг завершен!</b>\n\n"
+        f"Успешно: <b>{success_count}</b>\n"
+        f"Скрыты/Не найдены: <b>{not_found_count}</b>\n"
+        f"Privacy: <b>{privacy_restricted_count}</b>\n"
+        f"Уже в чате: <b>{already_participant_count}</b>\n"
+        f"Ошибки: <b>{failed_count}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        parse_mode="HTML",
+    )
 
 
 # =========================================================
@@ -2733,7 +2818,7 @@ async def phone_search_cmd(callback: types.CallbackQuery, state: FSMContext):
         return
     await state.set_state(PhoneSearchSG.waiting_for_phones)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer("<b>Поиск по номерам</b>\n\nОтправьте номера столбиком или .txt файл:", reply_markup=kb, parse_mode="HTML")
+    await callback.message.answer("Отправьте номера телефонов в столбик или .txt файл.", reply_markup=kb, parse_mode="HTML")
 
 
 async def execute_phone_search_process(actor: Union[types.User, int], raw_content: str, status_msg: types.Message):
@@ -2748,7 +2833,7 @@ async def execute_phone_search_process(actor: Union[types.User, int], raw_conten
         if digits and digits not in unique_clean_phones:
             unique_clean_phones.append(digits)
     if not unique_clean_phones:
-        await status_msg.edit_text("Причина: номера телефонов не обнаружены.")
+        await status_msg.edit_text("<b>Номера не обнаружены.</b>", parse_mode="HTML")
         return
 
     pool_entries = []
@@ -2763,8 +2848,9 @@ async def execute_phone_search_process(actor: Union[types.User, int], raw_conten
 
     if not pool_entries:
         await status_msg.edit_text(
-            "Причина: нет доступных аккаунтов в пуле.",
+            "<b>Нет доступных аккаунтов.</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML",
         )
         return
 
@@ -2826,7 +2912,8 @@ async def execute_phone_search_process(actor: Union[types.User, int], raw_conten
                 for u in users_list:
                     if not u:
                         continue
-                    u_phone_clean = normalize_phone_number(getattr(u, 'phone', '') or '')
+                    u_phone = getattr(u, 'phone', '') or ''
+                    u_phone_clean = normalize_phone_number(u_phone)
                     if u_phone_clean and u_phone_clean in chunk:
                         found_user_objects.append((u_phone_clean, u))
                 user_inputs = []
@@ -2863,7 +2950,8 @@ async def execute_phone_search_process(actor: Union[types.User, int], raw_conten
                 still_unresolved.extend(chunk)
                 await asyncio.sleep(2)
                 break
-            except Exception:
+            except Exception as e:
+                print(f"Ошибка импорта контактов: {e}")
                 still_unresolved.extend(chunk)
             await asyncio.sleep(random.uniform(1.2, 2.0))
         unresolved_phones = still_unresolved
@@ -2877,7 +2965,7 @@ async def execute_phone_search_process(actor: Union[types.User, int], raw_conten
         "Поиск по номерам",
         target=f"Номеров: {len(unique_clean_phones)}",
         account_label=", ".join(used_accounts_labels[:3]) if used_accounts_labels else "Нет",
-        details=f"Найдено: {len(found_usernames)} из {len(unique_clean_phones)}",
+        details=f"Найдено профилей: {len(found_usernames)} из {len(unique_clean_phones)}",
         acc_id=last_acc_id,
     )
 
@@ -2895,7 +2983,7 @@ async def execute_phone_search_process(actor: Union[types.User, int], raw_conten
             result_lines.append(line_str)
     output_text = "\n".join(result_lines)
     doc = BufferedInputFile(output_text.encode("utf-8"), filename=f"phone_results_{user_id}.txt")
-    await status_msg.answer_document(doc, caption=f"Найдено: {len(found_usernames)} из {len(unique_clean_phones)}")
+    await status_msg.answer_document(doc)
     try:
         await status_msg.delete()
     except Exception:
@@ -2910,11 +2998,12 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     raw_text = ""
     if message.document:
         if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
-            await message.answer("Отправьте .txt файл.")
+            await message.answer("Отправьте .txt файл")
             return
         file_path = os.path.join(TEMP_PHOTOS_DIR, f"phones_in_{message.from_user.id}.txt")
-        if not await download_tg_file(message.document, destination=file_path):
-            await message.answer("Причина: не удалось загрузить файл из Telegram.")
+        download_ok = await download_tg_file(message.document, destination=file_path)
+        if not download_ok:
+            await message.answer("Не удалось загрузить файл из Telegram.")
             return
         try:
             with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -2927,663 +3016,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     status_msg = await message.answer("Поиск...")
     await state.clear()
     await execute_phone_search_process(message.from_user, raw_text, status_msg)
-
-
-# =========================================================
-# МАССЛУКИНГ СТОРИС
-# =========================================================
-
-@dp.callback_query(F.data == "menu:masslooking")
-async def start_masslooking_flow(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    if not await check_access(callback):
-        return
-    pool_accounts = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
-    if not pool_accounts and not SYSTEM_SESSION_ENV:
-        await callback.message.answer(
-            "Причина: нет доступных аккаунтов в пуле.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        )
-        return
-    await state.set_state(MasslookingSG.waiting_for_targets)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer("<b>Масслукинг историй</b>\n\nОтправьте список @username или ссылок столбиком:", reply_markup=kb, parse_mode="HTML")
-
-
-async def run_masslooking_process(actor: types.User, message_target: types.Message, targets: List[str], status_msg: types.Message):
-    client, should_disconnect, acc_info = await get_parser_client_with_info(actor.id)
-    if not client:
-        await status_msg.edit_text("Причина: нет рабочего аккаунта в пуле.")
-        return
-    acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
-    acc_id = acc_info.get('id') if acc_info else None
-    viewed_count = 0
-    users_with_stories = 0
-    try:
-        for idx, username in enumerate(targets):
-            try:
-                user_entity = await client.get_entity(username)
-                if GetPeerStoriesRequest and ReadStoriesRequest:
-                    stories_res = await client(GetPeerStoriesRequest(peer=user_entity))
-                    stories_obj = getattr(stories_res, 'stories', None)
-                    stories_list = getattr(stories_obj, 'stories', []) if stories_obj else []
-                    if stories_list:
-                        max_id = max([s.id for s in stories_list if hasattr(s, 'id')])
-                        await client(ReadStoriesRequest(peer=user_entity, max_id=max_id))
-                        viewed_count += len(stories_list)
-                        users_with_stories += 1
-                await asyncio.sleep(random.uniform(2.0, 4.0))
-            except Exception:
-                pass
-            if (idx + 1) % 5 == 0 or idx == len(targets) - 1:
-                try:
-                    await safe_edit_text(
-                        status_msg,
-                        f"<b>Масслукинг ({idx + 1}/{len(targets)})</b>\n"
-                        f"С историями: {users_with_stories} | Просмотрено: {viewed_count}",
-                    )
-                except Exception:
-                    pass
-        await notify_admin(
-            actor,
-            "Масслукинг сторис",
-            target=f"Юзеров: {len(targets)}",
-            account_label=acc_label,
-            details=f"С историями: {users_with_stories}, просмотрено: {viewed_count}",
-            acc_id=acc_id,
-        )
-        await safe_edit_text(
-            status_msg,
-            f"<b>Масслукинг завершен</b>\n\nПроверено: {len(targets)}\nС историями: {users_with_stories}\nПросмотрено: {viewed_count}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        )
-    finally:
-        if should_disconnect:
-            await client.disconnect()
-
-
-@dp.message(MasslookingSG.waiting_for_targets, F.text)
-async def process_masslooking_targets(message: types.Message, state: FSMContext):
-    raw_lines = message.text.strip().split("\n")
-    targets = [line.strip().replace("https://t.me/", "").lstrip("@") for line in raw_lines if line.strip()]
-    targets = list(dict.fromkeys(targets))
-    if not targets:
-        await message.answer("Список пуст.")
-        return
-    await state.clear()
-    status_msg = await message.answer(f"Масслукинг: {len(targets)} чел...")
-    asyncio.create_task(run_masslooking_process(message.from_user, message, targets, status_msg))
-
-# =========================================================
-# ВСПОМОГАТЕЛЬНЫЙ ФОРМАТТЕР ПРИЧИН ОШИБОК TELEGRAM
-# =========================================================
-
-def _format_tg_err_reason(e: Exception) -> str:
-    msg = str(e) or type(e).__name__
-    low = msg.lower()
-    if isinstance(e, (InviteHashInvalidError, InviteHashExpiredError)):
-        return "недействительная или истекшая инвайт-ссылка"
-    if isinstance(e, PeerFloodError) or "peerflood" in low:
-        return "спамблок на аккаунте (PeerFlood)"
-    if isinstance(e, FloodWaitError) or "flood" in low:
-        sec = getattr(e, "seconds", None)
-        return f"FloodWait {sec} сек" if sec else "ограничение флуда Telegram"
-    if isinstance(e, ChatAdminRequiredError) or "chat_admin_required" in low:
-        return "нет прав администратора в чате/канале"
-    if isinstance(e, ChatWriteForbiddenError) or "chat_write_forbidden" in low:
-        return "запрещено писать/добавлять в этот чат"
-    if isinstance(e, ChannelPrivateError) or "channel is private" in low:
-        return "приватный канал или аккаунт заблокирован в нём"
-    if isinstance(e, UserBannedInChannelError):
-        return "аккаунт заблокирован в этом чате"
-    if "no user has" in low or "username not occupied" in low or "cannot find any entity" in low:
-        return "канал/пользователь с таким юзернеймом не найден"
-    if "nobody" in low or "privacy" in low:
-        return "ограничено настройками приватности"
-    return f"{type(e).__name__}: {msg[:120]}"
-
-
-# =========================================================
-# УЛУЧШЕННЫЙ ИНВАЙТИНГ
-# =========================================================
-
-inviting_pending_configs: Dict[str, dict] = {}
-
-
-@dp.callback_query(F.data == "menu:inviting")
-async def start_inviting_flow(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    if not await check_access(callback):
-        return
-    pool_accounts = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
-    if not pool_accounts and not SYSTEM_SESSION_ENV:
-        await callback.message.answer(
-            "Причина: нет доступных аккаунтов в пуле.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        )
-        return
-    await state.set_state(InvitingSG.waiting_for_target_chat)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await callback.message.answer(
-        "<b>Инвайтинг</b>\n\nОтправьте ссылку или @username целевой группы/канала:",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-
-
-@dp.message(InvitingSG.waiting_for_target_chat, F.text)
-async def process_inviting_target_chat(message: types.Message, state: FSMContext):
-    target_chat = message.text.strip()
-    data = await state.get_data()
-    preloaded_users = data.get("preloaded_users")
-    await state.update_data(target_chat=target_chat)
-    if preloaded_users:
-        await _show_inviting_confirm(message, state, target_chat, preloaded_users)
-        return
-    await state.set_state(InvitingSG.waiting_for_users_list)
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    await message.answer("Отправьте список @username столбиком или .txt файл:", reply_markup=kb)
-
-
-@dp.message(InvitingSG.waiting_for_users_list, F.text | F.document)
-async def process_inviting_users_input(message: types.Message, state: FSMContext):
-    users_raw = []
-    if message.document:
-        if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
-            await message.answer("Отправьте .txt файл.")
-            return
-        file_path = os.path.join(TEMP_PHOTOS_DIR, f"invite_users_{message.from_user.id}.txt")
-        if not await download_tg_file(message.document, destination=file_path):
-            await message.answer("Причина: не удалось загрузить файл из Telegram.")
-            return
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                users_raw = f.readlines()
-        except Exception as e:
-            await message.answer(f"Причина: {html.escape(str(e))}")
-            await state.clear()
-            return
-        finally:
-            if os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except Exception:
-                    pass
-    elif message.text:
-        users_raw = message.text.strip().split("\n")
-
-    cleaned_users = []
-    for line in users_raw:
-        u = line.strip().split("|")[0].strip()
-        if not u:
-            continue
-        if u.lower().startswith("id:"):
-            cleaned_users.append(u)
-            continue
-        u_clean = u.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").split("/")[0].split("?")[0].lstrip("@")
-        if u_clean and not u_clean.lower().endswith("bot"):
-            cleaned_users.append(f"@{u_clean}")
-
-    cleaned_users = list(dict.fromkeys(cleaned_users))
-    if not cleaned_users:
-        await message.answer("Список пуст. Отправьте заново:")
-        return
-
-    data = await state.get_data()
-    target_chat = data.get("target_chat")
-    await _show_inviting_confirm(message, state, target_chat, cleaned_users)
-
-
-async def _show_inviting_confirm(message: types.Message, state: FSMContext, target_chat: str, cleaned_users: List[str]):
-    cfg_key = f"ic_{message.from_user.id}_{int(time.time()) % 1000000}"
-    inviting_pending_configs[cfg_key] = {
-        "target_chat": target_chat,
-        "users_list": cleaned_users,
-        "delay": "15-25",
-        "acc_limit": 8,
-    }
-    await state.clear()
-    text, kb = _render_inviting_confirm(cfg_key)
-    await message.answer(text, reply_markup=kb, parse_mode="HTML")
-
-
-def _render_inviting_confirm(cfg_key: str) -> tuple[str, InlineKeyboardMarkup]:
-    cfg = inviting_pending_configs.get(cfg_key)
-    if not cfg:
-        return "Запрос устарел.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    d = cfg["delay"]
-    lim = cfg["acc_limit"]
-    text = (
-        f"<b>Подтверждение инвайтинга</b>\n\n"
-        f"Цель: <code>{html.escape(cfg['target_chat'])}</code>\n"
-        f"База: <b>{len(cfg['users_list'])}</b>\n"
-        f"Задержка: <b>{d} сек</b> | Лимит на акк: <b>{lim}</b>"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=f"{'[x] ' if d == '15-25' else ''}15-25с", callback_data=f"inv_set:{cfg_key}:d:15-25"),
-            InlineKeyboardButton(text=f"{'[x] ' if d == '30-60' else ''}30-60с", callback_data=f"inv_set:{cfg_key}:d:30-60"),
-            InlineKeyboardButton(text=f"{'[x] ' if d == '60-120' else ''}60-120с", callback_data=f"inv_set:{cfg_key}:d:60-120"),
-        ],
-        [
-            InlineKeyboardButton(text=f"{'[x] ' if lim == 5 else ''}5/акк", callback_data=f"inv_set:{cfg_key}:l:5"),
-            InlineKeyboardButton(text=f"{'[x] ' if lim == 8 else ''}8/акк", callback_data=f"inv_set:{cfg_key}:l:8"),
-            InlineKeyboardButton(text=f"{'[x] ' if lim == 15 else ''}15/акк", callback_data=f"inv_set:{cfg_key}:l:15"),
-        ],
-        [InlineKeyboardButton(text="Запустить", callback_data=f"inv_go:{cfg_key}")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-    ])
-    return text, kb
-
-
-@dp.callback_query(F.data.startswith("inv_set:"))
-async def inviting_config_set(callback: types.CallbackQuery):
-    await callback.answer()
-    _, cfg_key, kind, val = callback.data.split(":")
-    cfg = inviting_pending_configs.get(cfg_key)
-    if not cfg:
-        return
-    if kind == "d":
-        cfg["delay"] = val
-    elif kind == "l":
-        cfg["acc_limit"] = int(val)
-    text, kb = _render_inviting_confirm(cfg_key)
-    await safe_edit_text(callback.message, text, reply_markup=kb)
-
-
-@dp.callback_query(F.data.startswith("inv_go:"))
-async def process_start_inviting(callback: types.CallbackQuery):
-    await callback.answer()
-    cfg_key = callback.data.split(":", 1)[1]
-    cfg = inviting_pending_configs.pop(cfg_key, None)
-    if not cfg:
-        await safe_edit_text(callback.message, "Запрос устарел.")
-        return
-    d_parts = [int(x) for x in cfg["delay"].split("-")]
-    await safe_edit_text(callback.message, "Инвайтинг запущен в фоне.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
-    asyncio.create_task(
-        run_background_inviting(
-            callback.from_user,
-            cfg["target_chat"],
-            cfg["users_list"],
-            delay_min=float(d_parts[0]),
-            delay_max=float(d_parts[1]),
-            max_per_acc=cfg["acc_limit"],
-        )
-    )
-
-
-@dp.callback_query(F.data.startswith("inv_stop:"))
-async def stop_inviting_cb(callback: types.CallbackQuery):
-    t_key = callback.data.split(":", 1)[1]
-    active_inviting_tasks[t_key] = False
-    p_state = paused_inviting_states.pop(t_key, None)
-    await callback.answer("Остановлено")
-    if p_state:
-        await _send_inviting_finish_reports(
-            p_state["user_id"],
-            p_state["status_msg"],
-            p_state["users_list"][p_state["idx"]:],
-            p_state["privacy_users"],
-            p_state["stats"],
-            reason="остановлено пользователем",
-        )
-
-
-@dp.callback_query(F.data.startswith("inv_cont:"))
-async def continue_inviting_with_acc_cb(callback: types.CallbackQuery):
-    await callback.answer()
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        return
-    _, t_key, chosen_acc_id_s = parts
-    p_state = paused_inviting_states.pop(t_key, None)
-    if not p_state:
-        await safe_edit_text(callback.message, "Задача устарела или уже завершена.")
-        return
-    await safe_edit_text(callback.message, "Продолжаю инвайтинг с выбранного аккаунта...")
-    asyncio.create_task(
-        run_background_inviting(
-            callback.from_user,
-            p_state["target_chat"],
-            p_state["users_list"],
-            delay_min=p_state["delay_min"],
-            delay_max=p_state["delay_max"],
-            max_per_acc=p_state["acc_limit"],
-            start_idx=p_state["idx"],
-            forced_acc_id=int(chosen_acc_id_s),
-            init_stats=p_state["stats"],
-            init_privacy=p_state["privacy_users"],
-            tried_acc_ids=p_state["tried_acc_ids"],
-        )
-    )
-
-
-async def _send_inviting_finish_reports(
-    user_id: int,
-    status_msg: types.Message,
-    remaining_users: List[str],
-    privacy_users: List[str],
-    stats: dict,
-    reason: str = "завершен",
-):
-    summary = (
-        f"<b>Инвайтинг ({reason})</b>\n\n"
-        f"Успешно: <b>{stats['success']}</b>\n"
-        f"Не найдены: <b>{stats['not_found']}</b>\n"
-        f"Приватность: <b>{stats['privacy']}</b>\n"
-        f"Уже в чате / истории: <b>{stats['already']}</b>\n"
-        f"Ошибки: <b>{stats['failed']}</b>"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    try:
-        await safe_edit_text(status_msg, summary, reply_markup=kb)
-    except Exception:
-        await bot.send_message(user_id, summary, reply_markup=kb, parse_mode="HTML")
-
-    if remaining_users:
-        doc_rem = BufferedInputFile("\n".join(remaining_users).encode("utf-8"), filename=f"invite_remaining_{user_id}.txt")
-        await bot.send_document(user_id, doc_rem, caption=f"Остаток базы (не обработаны): {len(remaining_users)}")
-    if privacy_users:
-        doc_priv = BufferedInputFile("\n".join(privacy_users).encode("utf-8"), filename=f"invite_privacy_{user_id}.txt")
-        await bot.send_document(user_id, doc_priv, caption=f"Скрыты приватностью (для ЛС/сторис): {len(privacy_users)}")
-
-
-async def run_background_inviting(
-    actor: Union[types.User, int],
-    target_chat_raw: str,
-    users_list: List[str],
-    delay_min: float = 15.0,
-    delay_max: float = 25.0,
-    max_per_acc: int = 8,
-    start_idx: int = 0,
-    forced_acc_id: Optional[int] = None,
-    init_stats: Optional[dict] = None,
-    init_privacy: Optional[List[str]] = None,
-    tried_acc_ids: Optional[set] = None,
-):
-    user_id = actor if isinstance(actor, int) else actor.id
-    t_key = f"{user_id}_{int(time.time()) % 1000000}"
-    active_inviting_tasks[t_key] = True
-    stop_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Остановить", callback_data=f"inv_stop:{t_key}")]])
-
-    pool_rows = get_shared_pool_accounts(preferred_owner_id=user_id)
-    accounts = [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in pool_rows]
-    if not accounts and SYSTEM_SESSION_ENV:
-        accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")]
-    if not accounts:
-        await bot.send_message(user_id, "Причина: нет доступных аккаунтов в пуле.")
-        return
-
-    if forced_acc_id is not None:
-        accounts = sorted(accounts, key=lambda a: 0 if a[0] == forced_acc_id else 1)
-
-    tried_ids = set(tried_acc_ids or set())
-    stats = dict(init_stats or {"success": 0, "not_found": 0, "privacy": 0, "already": 0, "failed": 0})
-    privacy_users = list(init_privacy or [])
-
-    status_msg = await bot.send_message(user_id, "Подготовка инвайтинга...", reply_markup=stop_kb)
-
-    async def get_working_client(acc_tuple):
-        a_id, ph, sess, _, _, _, _, _ = acc_tuple
-        c = await _connect_telethon_with_fallback(sess)
-        if c:
-            try:
-                if await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
-                    update_account_last_used(a_id)
-                    return c, ph, a_id
-                update_account_status_in_db(a_id, "[ERR]")
-                await c.disconnect()
-            except Exception:
-                try:
-                    await c.disconnect()
-                except Exception:
-                    pass
-        return None, ph, a_id
-
-    client = None
-    phone = ""
-    acc_id = 0
-    account_idx = 0
-    for idx_try, acc_try in enumerate(accounts):
-        if forced_acc_id is None and acc_try[0] in tried_ids:
-            continue
-        client, phone, acc_id = await get_working_client(acc_try)
-        if client:
-            account_idx = idx_try
-            break
-
-    if not client:
-        await safe_edit_text(status_msg, "Причина: ни один аккаунт пула не подключился.")
-        return
-
-    if start_idx == 0:
-        await notify_admin(actor, "Запуск инвайтинга", target=target_chat_raw, account_label=phone, details=f"База: {len(users_list)}", acc_id=acc_id)
-
-    # Предпроверка цели
-    target_entity = None
-    clean_target = target_chat_raw.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").split("/")[0].split("?")[0]
-    try:
-        if "+" in target_chat_raw or "joinchat/" in target_chat_raw:
-            invite_hash = target_chat_raw.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in target_chat_raw else target_chat_raw.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
-            try:
-                res = await client(ImportChatInviteRequest(invite_hash))
-                target_entity = res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
-            except UserAlreadyParticipantError:
-                chk = await client(CheckChatInviteRequest(invite_hash))
-                target_entity = getattr(chk, 'chat', None)
-        else:
-            try:
-                res = await client(ResolveUsernameRequest(clean_target))
-                if getattr(res, 'chats', None):
-                    target_entity = res.chats[0]
-            except Exception:
-                pass
-            if not target_entity:
-                target_entity = await client.get_entity(clean_target)
-            try:
-                await client(JoinChannelRequest(channel=target_entity))
-            except Exception:
-                pass
-    except Exception as e:
-        await safe_edit_text(status_msg, f"Причина: {_format_tg_err_reason(e)}")
-        await client.disconnect()
-        return
-
-    # Предпроверка ограничений канала / прав и авто-вычитание текущих участников
-    chat_key = f"id:{getattr(target_entity, 'id', clean_target)}"
-    is_broadcast_channel = bool(getattr(target_entity, 'broadcast', False) and not getattr(target_entity, 'megagroup', False))
-    existing_participants = set()
-
-    if isinstance(target_entity, Channel):
-        try:
-            full_ch = await client(GetFullChannelRequest(target_entity))
-            subs_cnt = int(getattr(full_ch.full_chat, 'participants_count', 0) or 0)
-            if is_broadcast_channel and subs_cnt >= 200:
-                await safe_edit_text(
-                    status_msg,
-                    f"Причина: в канал с {subs_cnt} подписчиками инвайтинг невозможен (лимит Telegram для каналов — 200 чел.).",
-                )
-                await client.disconnect()
-                return
-        except Exception:
-            pass
-
-    if start_idx == 0:
-        # Авто-вычитание текущих участников (если список открыт) + история
-        try:
-            async for p in client.iter_participants(target_entity, limit=5000):
-                p_un = getattr(p, 'username', None)
-                if p_un:
-                    existing_participants.add(f"@{p_un.lower()}")
-                existing_participants.add(f"id:{p.id}")
-        except Exception:
-            pass
-        history_set = get_invited_users_for_chat(chat_key)
-        skip_set = existing_participants | history_set
-        if skip_set:
-            filtered = []
-            for u in users_list:
-                u_low = u.lower()
-                if u_low in skip_set or (u_low.startswith("id:") and u_low in skip_set):
-                    stats["already"] += 1
-                else:
-                    filtered.append(u)
-            users_list = filtered
-            if not users_list:
-                await _send_inviting_finish_reports(user_id, status_msg, [], privacy_users, stats, reason="все уже в чате/истории")
-                await client.disconnect()
-                return
-
-    invites_per_account = 0
-    for u_idx in range(start_idx, len(users_list)):
-        if not active_inviting_tasks.get(t_key, False):
-            await client.disconnect()
-            await _send_inviting_finish_reports(user_id, status_msg, users_list[u_idx:], privacy_users, stats, reason="остановлено")
-            return
-
-        if invites_per_account >= max_per_acc and len(accounts) > 1:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            found_next = False
-            for step in range(1, len(accounts)):
-                cand_idx = (account_idx + step) % len(accounts)
-                if accounts[cand_idx][0] in tried_ids:
-                    continue
-                c_next, ph_next, id_next = await get_working_client(accounts[cand_idx])
-                if c_next:
-                    account_idx, client, phone, acc_id = cand_idx, c_next, ph_next, id_next
-                    invites_per_account = 0
-                    found_next = True
-                    try:
-                        await client(JoinChannelRequest(channel=target_entity))
-                    except Exception:
-                        pass
-                    break
-            if not found_next:
-                break
-
-        raw_user_str = users_list[u_idx]
-        u_entity = None
-        if raw_user_str.lower().startswith("id:") and raw_user_str[3:].isdigit():
-            try:
-                u_entity = await client.get_entity(PeerUser(int(raw_user_str[3:])))
-            except Exception:
-                pass
-        else:
-            clean_user = raw_user_str.strip().lstrip("@")
-            try:
-                res_u = await client(ResolveUsernameRequest(clean_user))
-                if getattr(res_u, 'users', None):
-                    u_entity = res_u.users[0]
-            except Exception:
-                pass
-            if not u_entity:
-                try:
-                    u_entity = await client.get_entity(clean_user)
-                except Exception:
-                    pass
-
-        if not u_entity:
-            stats["not_found"] += 1
-            continue
-
-        try:
-            if getattr(target_entity, 'broadcast', False) or getattr(target_entity, 'megagroup', False):
-                await client(InviteToChannelRequest(channel=target_entity, users=[u_entity]))
-            else:
-                await client(AddChatUserRequest(chat_id=target_entity.id, user_id=u_entity, fwd_limit=10))
-            stats["success"] += 1
-            invites_per_account += 1
-            mark_invited_user(chat_key, raw_user_str)
-
-        except UserPrivacyRestrictedError:
-            stats["privacy"] += 1
-            privacy_users.append(raw_user_str)
-            mark_invited_user(chat_key, raw_user_str)
-
-        except UserAlreadyParticipantError:
-            stats["already"] += 1
-            mark_invited_user(chat_key, raw_user_str)
-
-        except (ChatAdminRequiredError, ChatWriteForbiddenError, ChannelPrivateError) as perm_err:
-            await client.disconnect()
-            await _send_inviting_finish_reports(
-                user_id,
-                status_msg,
-                users_list[u_idx:],
-                privacy_users,
-                stats,
-                reason=f"остановлено ({_format_tg_err_reason(perm_err)})",
-            )
-            return
-
-        except (PeerFloodError, FloodWaitError) as fl_err:
-            update_account_status_in_db(acc_id, "[WARN]")
-            tried_ids.add(acc_id)
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-
-            # Пауза и кнопки выбора аккаунта для продолжения
-            other_accs = [a for a in accounts if a[0] not in tried_ids and a[7] != "[ERR]"]
-            paused_inviting_states[t_key] = {
-                "user_id": user_id,
-                "status_msg": status_msg,
-                "target_chat": target_chat_raw,
-                "users_list": users_list,
-                "idx": u_idx,
-                "delay_min": delay_min,
-                "delay_max": delay_max,
-                "acc_limit": max_per_acc,
-                "stats": stats,
-                "privacy_users": privacy_users,
-                "tried_acc_ids": tried_ids,
-            }
-            btns = []
-            for oa in other_accs[:10]:
-                btns.append([InlineKeyboardButton(text=f"Продолжить с +{oa[1]}", callback_data=f"inv_cont:{t_key}:{oa[0]}")])
-            btns.append([InlineKeyboardButton(text="Остановить и выгрузить", callback_data=f"inv_stop:{t_key}")])
-
-            pause_txt = (
-                f"<b>Пауза инвайтинга ({u_idx}/{len(users_list)})</b>\n\n"
-                f"Причина: {_format_tg_err_reason(fl_err)} на аккаунте +{phone}\n"
-                f"Успешно: {stats['success']} | Privacy: {stats['privacy']}\n\n"
-                + ("Выберите аккаунт для продолжения:" if other_accs else "Других свободных аккаунтов нет.")
-            )
-            await safe_edit_text(status_msg, pause_txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
-            return
-
-        except (UserNotMutualContactError, UserChannelsTooMuchError):
-            stats["failed"] += 1
-        except Exception:
-            stats["failed"] += 1
-
-        if (u_idx + 1) % 3 == 0 or u_idx == len(users_list) - 1:
-            try:
-                await safe_edit_text(
-                    status_msg,
-                    f"<b>Инвайтинг ({u_idx + 1}/{len(users_list)})</b>\n"
-                    f"Аккаунт: +{phone}\n"
-                    f"Успешно: {stats['success']} | Privacy: {stats['privacy']} | Уже: {stats['already']} | Ош: {stats['failed']}",
-                    reply_markup=stop_kb,
-                )
-            except Exception:
-                pass
-        await asyncio.sleep(random.uniform(delay_min, delay_max))
-
-    if client:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-    active_inviting_tasks.pop(t_key, None)
-    await _send_inviting_finish_reports(user_id, status_msg, [], privacy_users, stats, reason="завершен")
 
 
 # =========================================================
@@ -3603,7 +3035,8 @@ async def ask_channel(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(CommentsCollectSG.waiting_for_link)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Сбор комментариев</b>\n\nОтправьте ссылку на канал, чат, пост или @username:",
+        "<b>Сбор комментаторов / каналов и подарков:</b>\n\n"
+        "Отправьте ссылку на канал, чат, конкретный пост (<code>t.me/канал/123</code>) или профиль (<code>@username</code>):",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -3638,29 +3071,6 @@ def _extract_tg_target(raw_text: str) -> str:
     return _parse_tg_link(raw_text)["username"]
 
 
-async def show_comments_mode_prompt(message_target: types.Message, actor_id: int, raw_text: str):
-    parsed = _parse_tg_link(raw_text)
-    clean_username = parsed["username"]
-    if not parsed["is_invite"] and clean_username and re.search(r'[а-яА-ЯёЁ]', clean_username):
-        await message_target.answer(f"Причина: в юзернейме <code>{html.escape(clean_username)}</code> есть кириллица.", parse_mode="HTML")
-        return
-
-    req_key = f"cm_{actor_id}_{int(time.time()) % 1000000}"
-    comments_pending_requests[req_key] = parsed
-    range_mode = "post" if parsed["post_id"] else "all"
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Быстрый сбор (только юзеры)", callback_data=f"comments_mode:{req_key}:fast:{range_mode}")],
-        [InlineKeyboardButton(text="Сбор + каналы, Био и Живые", callback_data=f"comments_mode:{req_key}:channels:{range_mode}")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-    ])
-    await message_target.answer(
-        f"Цель: <code>{html.escape(raw_text)}</code>\nВыберите режим:",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-
-
 @dp.message(CommentsCollectSG.waiting_for_link, F.text)
 async def process_comments_link_input(message: types.Message, state: FSMContext):
     if not await check_access(message):
@@ -3677,10 +3087,37 @@ async def process_comments_link_input(message: types.Message, state: FSMContext)
         or text.startswith("+")
         or re.match(r'^[a-zA-Z0-9_]{4,32}$', text)
     ):
-        await message.answer("Некорректная ссылка. Попробуйте снова:")
+        await message.answer("Некорректная ссылка. Попробуйте снова.")
         return
+
+    parsed = _parse_tg_link(text)
+    clean_username = parsed["username"]
+    if not parsed["is_invite"] and clean_username and re.search(r'[а-яА-ЯёЁ]', clean_username):
+        await message.answer(
+            f"<b>Ошибка в ссылке:</b> в юзернейме <code>{html.escape(clean_username)}</code> есть русские буквы (кириллица).\n"
+            "Юзернеймы в Telegram бывают только на латинице.",
+            parse_mode="HTML",
+        )
+        return
+
     await state.clear()
-    await show_comments_mode_prompt(message, message.from_user.id, text)
+    req_key = f"cm_{message.from_user.id}_{int(datetime.now().timestamp())}"
+    comments_pending_requests[req_key] = parsed
+    range_mode = "post" if parsed["post_id"] else "all"
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Быстрый сбор (только юзеры)", callback_data=f"comments_mode:{req_key}:fast:{range_mode}")],
+        [InlineKeyboardButton(text="Сбор + каналы, Био и Живые", callback_data=f"comments_mode:{req_key}:channels:{range_mode}")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")],
+    ])
+    await message.answer(
+        f"<b>Цель:</b> <code>{html.escape(text)}</code>\n\n"
+        "Выберите режим сбора:\n"
+        "• <b>Быстрый сбор</b> — только юзеры (живые и неактивные, без ботов и удалённых).\n"
+        "• <b>Сбор + каналы, Био и Живые</b> — проверяет живых на канал в профиле, ссылки в Био и открытость комментариев.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
 @dp.callback_query(F.data.startswith("comments_mode:"))
@@ -3694,7 +3131,7 @@ async def process_comments_mode_choice(callback: types.CallbackQuery):
     _, req_key, mode, range_mode = parts
     parsed = comments_pending_requests.pop(req_key, None)
     if not parsed:
-        await safe_edit_text(callback.message, "Запрос устарел.")
+        await callback.message.edit_text("Запрос устарел. Отправьте ссылку заново.")
         return
     status_msg = await callback.message.edit_text("Запуск сбора...")
     asyncio.create_task(run_comments_collection(callback.message, callback.from_user, parsed, status_msg, mode=mode, range_mode=range_mode))
@@ -3705,9 +3142,9 @@ async def stop_comments_collection_callback(callback: types.CallbackQuery):
     task_key = callback.data.split(":", 1)[1]
     if task_key in active_comments_tasks:
         active_comments_tasks[task_key] = False
-        await callback.answer("Останавливаю и выгружаю...", show_alert=True)
+        await callback.answer("Останавливаю и выгружаю собранное...", show_alert=True)
     else:
-        await callback.answer("Уже завершено", show_alert=True)
+        await callback.answer("Задача уже завершена", show_alert=True)
 
 
 async def _resolve_entity_on_client(client: TelegramClient, parsed: dict):
@@ -3740,6 +3177,7 @@ async def _resolve_entity_on_client(client: TelegramClient, parsed: dict):
             return res.users[0]
     except Exception as e:
         last_err = e
+        print(f"[ResolveUsernameRequest '{clean_username}'] {type(e).__name__}: {e}")
 
     for variant in (clean_username, f"@{clean_username}", text):
         try:
@@ -3763,7 +3201,10 @@ def _is_user_alive(u: User) -> tuple[bool, bool]:
         was_online = getattr(st, 'was_online', None)
         if was_online:
             try:
-                days_ago = (datetime.now(was_online.tzinfo) - was_online).total_seconds() / 86400.0 if was_online.tzinfo else (datetime.utcnow() - was_online).total_seconds() / 86400.0
+                if was_online.tzinfo is not None:
+                    days_ago = (datetime.now(was_online.tzinfo) - was_online).total_seconds() / 86400.0
+                else:
+                    days_ago = (datetime.utcnow() - was_online).total_seconds() / 86400.0
                 return (days_ago <= 14.0), is_pro
             except Exception:
                 return False, is_pro
@@ -3788,7 +3229,10 @@ def _extract_bio_refs(about_text: str, own_username: Optional[str] = None) -> tu
     if not about_text:
         return [], []
     own_low = (own_username or "").strip().lstrip("@").lower()
-    slugs, seen_slugs, invites_or_other, seen_other = [], set(), [], set()
+    slugs = []
+    seen_slugs = set()
+    invites_or_other = []
+    seen_other = set()
 
     for m in re.finditer(r'(?:https?://)?(?:t\.me|telegram\.me)/(\+[a-zA-Z0-9_-]+)', about_text, re.IGNORECASE):
         inv = f"https://t.me/{m.group(1)}"
@@ -3813,10 +3257,21 @@ def _extract_bio_refs(about_text: str, own_username: Optional[str] = None) -> tu
     return slugs, invites_or_other
 
 
-async def _inspect_channel_cached(client: TelegramClient, ch_target, ch_cache: Dict[str, dict]) -> Optional[dict]:
-    cache_key = f"id:{ch_target.id}" if isinstance(ch_target, Channel) else (f"id:{ch_target}" if isinstance(ch_target, int) else f"slug:{str(ch_target).lower()}")
+async def _inspect_channel_cached(
+    client: TelegramClient,
+    ch_target,
+    ch_cache: Dict[str, dict],
+) -> Optional[dict]:
+    if isinstance(ch_target, Channel):
+        cache_key = f"id:{ch_target.id}"
+    elif isinstance(ch_target, int):
+        cache_key = f"id:{ch_target}"
+    else:
+        cache_key = f"slug:{str(ch_target).lower()}"
+
     if cache_key in ch_cache:
         return ch_cache[cache_key]
+
     try:
         full_ch = await client(GetFullChannelRequest(ch_target))
         chats = getattr(full_ch, 'chats', []) or []
@@ -3830,7 +3285,13 @@ async def _inspect_channel_cached(client: TelegramClient, ch_target, ch_cache: D
         ch_link = f"https://t.me/{ch_un}" if ch_un else f"https://t.me/c/{ch_id}"
         linked_id = getattr(full_ch.full_chat, 'linked_chat_id', None)
         subs = int(getattr(full_ch.full_chat, 'participants_count', 0) or 0)
-        info = {"id": ch_id, "link": ch_link, "title": ch_title, "comments_open": bool(linked_id), "subs": subs}
+        info = {
+            "id": ch_id,
+            "link": ch_link,
+            "title": ch_title,
+            "comments_open": bool(linked_id),
+            "subs": subs,
+        }
         ch_cache[cache_key] = info
         ch_cache[f"id:{ch_id}"] = info
         if ch_un:
@@ -3857,10 +3318,18 @@ async def _scan_users_and_channels(
     users_list = list(alive_users.values())
     total_u = len(users_list)
     active_comments_tasks[task_key] = True
-    stop_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_comments:{task_key}")]])
+    stop_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_comments:{task_key}")]
+    ])
 
-    open_rows, closed_rows, bio_contacts = [], [], []
-    seen_user_ch_pairs, ch_cache, bio_slug_cache = set(), {}, {}
+    open_rows = []
+    closed_rows = []
+    bio_contacts = []
+    seen_user_ch_pairs = set()
+
+    ch_cache: Dict[str, dict] = {}
+    bio_slug_cache: Dict[str, tuple] = {}
+
     checked_count = 0
     tried_acc_ids = {acc_id}
     last_ui_ts = asyncio.get_event_loop().time()
@@ -3887,7 +3356,12 @@ async def _scan_users_and_channels(
             pass
 
     try:
-        await safe_edit_text(status_msg, f"Проверка профилей и Био (0/{total_u})...", reply_markup=stop_kb)
+        await status_msg.edit_text(
+            f"Живых пользователей к проверке: <b>{total_u}</b>\n"
+            f"Запуск проверки каналов в профилях и Био (0/{total_u})...",
+            reply_markup=stop_kb,
+            parse_mode="HTML",
+        )
     except Exception:
         pass
 
@@ -3907,7 +3381,17 @@ async def _scan_users_and_channels(
             p_ch_id = getattr(full_u, 'personal_channel_id', None) if full_u else None
             if p_ch_id:
                 ch_obj = next((c for c in getattr(full_res, 'chats', []) if getattr(c, 'id', None) == p_ch_id), None)
-                ch_info = await _inspect_channel_cached(parser_client, ch_obj or p_ch_id, ch_cache)
+                ch_target = ch_obj if ch_obj else p_ch_id
+                ch_info = await _inspect_channel_cached(parser_client, ch_target, ch_cache)
+                if not ch_info and ch_obj:
+                    ch_un = getattr(ch_obj, 'username', None)
+                    ch_info = {
+                        "id": p_ch_id,
+                        "link": f"https://t.me/{ch_un}" if ch_un else f"https://t.me/c/{p_ch_id}",
+                        "title": re.sub(r'\s+', ' ', (getattr(ch_obj, 'title', '') or '')).strip(),
+                        "comments_open": False,
+                        "subs": 0,
+                    }
                 if ch_info:
                     pair_key = (u_disp, ch_info["link"])
                     if pair_key not in seen_user_ch_pairs:
@@ -3933,7 +3417,10 @@ async def _scan_users_and_channels(
                             b_users = getattr(res_b, 'users', []) or []
                             if b_chats and isinstance(b_chats[0], Channel):
                                 ch_info = await _inspect_channel_cached(parser_client, b_chats[0], ch_cache)
-                                bio_slug_cache[s_low] = ("channel", ch_info) if ch_info else ("contact", f"https://t.me/{slug}")
+                                if ch_info:
+                                    bio_slug_cache[s_low] = ("channel", ch_info)
+                                else:
+                                    bio_slug_cache[s_low] = ("contact", f"https://t.me/{slug}")
                             elif b_users:
                                 bio_slug_cache[s_low] = ("contact", f"@{slug}")
                             else:
@@ -3977,16 +3464,18 @@ async def _scan_users_and_channels(
             last_ui_ts = now_ts
             pct = int((checked_count / total_u) * 100) if total_u > 0 else 0
             try:
-                await safe_edit_text(
-                    status_msg,
-                    f"<b>Проверка профилей и Био</b>\n\n"
-                    f"Проверено: {checked_count}/{total_u} ({pct}%)\n"
-                    f"Каналы (откр. комм): {len(open_rows)} | (закр): {len(closed_rows)}\n"
-                    f"Из Био: {len(bio_contacts)}",
+                await status_msg.edit_text(
+                    f"<b>Проверка профилей и Био...</b>\n\n"
+                    f"Проверено живых: <b>{checked_count} / {total_u}</b> ({pct}%)\n"
+                    f"Каналов (комм. открыты): <b>{len(open_rows)}</b>\n"
+                    f"Каналов (комм. закрыты): <b>{len(closed_rows)}</b>\n"
+                    f"Контактов из Био: <b>{len(bio_contacts)}</b>",
                     reply_markup=stop_kb,
+                    parse_mode="HTML",
                 )
             except Exception:
                 pass
+
         await asyncio.sleep(random.uniform(0.35, 0.6))
 
     active_comments_tasks.pop(task_key, None)
@@ -4006,7 +3495,10 @@ def _format_aligned_channel_rows(rows: List[tuple]) -> List[str]:
     max_l = max(len(r[1]) for r in str_rows)
     max_s = max(len(r[2]) for r in str_rows)
     max_t = max(len(r[3]) for r in str_rows)
-    return [f"{u_disp:<{max_u}} | {ch_link:<{max_l}} | {subs_s:<{max_s}} | {src_tag:<{max_t}} | {title_s}" for u_disp, ch_link, subs_s, src_tag, title_s in str_rows]
+    out = []
+    for u_disp, ch_link, subs_s, src_tag, title_s in str_rows:
+        out.append(f"{u_disp:<{max_u}} | {ch_link:<{max_l}} | {subs_s:<{max_s}} | {src_tag:<{max_t}} | {title_s}")
+    return out
 
 
 def _format_aligned_pair_rows(rows: List[tuple]) -> List[str]:
@@ -4098,14 +3590,15 @@ async def run_comments_collection(
     range_mode: str = "all",
 ):
     text = parsed["raw"]
+    clean_username = parsed["username"]
     post_id = parsed.get("post_id")
 
     parser_client, should_disconnect, acc_info = await get_parser_client_with_info(actor.id)
     if not parser_client:
-        await safe_edit_text(
-            status_msg,
-            "Причина: нет доступных аккаунтов в общем пуле.",
+        await status_msg.edit_text(
+            "<b>Ошибка подключения: нет доступных аккаунтов в общем пуле.</b>",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML",
         )
         return
 
@@ -4119,10 +3612,10 @@ async def run_comments_collection(
         try:
             channel = await _resolve_entity_on_client(parser_client, parsed)
         except (InviteHashInvalidError, InviteHashExpiredError):
-            await safe_edit_text(status_msg, "Причина: недействительная или истекшая ссылка-приглашение.")
+            await status_msg.edit_text("Недействительная или истекшая ссылка-приглашение.")
             return
         except Exception as e:
-            resolve_errors.append(_format_tg_err_reason(e))
+            resolve_errors.append(f"{acc_label}: {type(e).__name__}: {e}")
 
         if not channel and not parsed.get("is_invite"):
             tried_ids = {acc_id}
@@ -4159,16 +3652,21 @@ async def run_comments_collection(
                         channel = alt_ent
                         break
                 except Exception as e:
-                    resolve_errors.append(_format_tg_err_reason(e))
+                    resolve_errors.append(f"{alt_phone}: {type(e).__name__}: {e}")
                 try:
                     await alt_client.disconnect()
                 except Exception:
                     pass
 
         if not channel:
-            err_detail = resolve_errors[-1] if resolve_errors else "цель не найдена"
-            await notify_admin(actor, "Ошибка сбора комментариев", target=text, account_label=acc_label, details=err_detail, acc_id=acc_id)
-            await safe_edit_text(status_msg, f"Причина: {html.escape(err_detail)}")
+            err_detail = resolve_errors[-1] if resolve_errors else "Цель не найдена"
+            await notify_admin(actor, "Ошибка поиска канала/профиля", target=text, account_label=acc_label, details=err_detail, acc_id=acc_id)
+            await status_msg.edit_text(
+                f"<b>Не удалось открыть:</b> <code>{html.escape(clean_username or text)}</code>\n\n"
+                f"Причина: <code>{html.escape(err_detail)}</code>\n"
+                "<i>Проверьте, что юзернейм публичный и написан без опечаток (либо отправьте инвайт-ссылку t.me/+...).</i>",
+                parse_mode="HTML",
+            )
             return
 
         alive_users: Dict[int, User] = {}
@@ -4194,7 +3692,7 @@ async def run_comments_collection(
                     inactive_users[sender_obj.id] = sender_obj
 
         if isinstance(channel, User):
-            await safe_edit_text(status_msg, "Сбор дарителей подарков...")
+            await status_msg.edit_text("Сканирование дарителей подарков...")
             try:
                 if GetSavedStarGiftsRequest:
                     input_peer = await parser_client.get_input_entity(channel)
@@ -4219,12 +3717,12 @@ async def run_comments_collection(
                             break
                         await asyncio.sleep(0.5)
             except Exception as e:
-                print(f"[StarGifts] {e}")
+                print(f"Ошибка получения подарков: {e}")
 
             total_all = len(alive_users) + len(inactive_users)
             if total_all == 0:
-                await notify_admin(actor, "Сбор дарителей подарков", target=text, account_label=acc_label, details="0 подарков", acc_id=acc_id)
-                await safe_edit_text(status_msg, "Причина: открытых подарков у профиля нет.")
+                await notify_admin(actor, "Сбор дарителей подарков", target=text, account_label=acc_label, details="Подарки не найдены (0)", acc_id=acc_id)
+                await status_msg.edit_text("У этого профиля нет открытых подарков.")
                 return
 
             open_rows, closed_rows, bio_contacts, checked_cnt = [], [], [], 0
@@ -4238,7 +3736,7 @@ async def run_comments_collection(
                 "Сбор дарителей подарков",
                 target=text,
                 account_label=acc_label,
-                details=f"Всего: {total_all} (живых: {len(alive_users)})",
+                details=f"Всего: {total_all} (живых: {len(alive_users)})" + (f" | Каналы откр: {len(open_rows)}, закр: {len(closed_rows)}" if mode == "channels" else ""),
                 acc_id=acc_id,
             )
             content = _format_comments_report(
@@ -4247,24 +3745,24 @@ async def run_comments_collection(
                 checked_count=checked_cnt, mode=mode,
             )
             doc = BufferedInputFile(content.encode("utf-8"), filename=f"gifts_{channel.id}.txt")
-            caption = f"Дарители: {total_all} | Живые: {len(alive_users)}"
+            caption = f"<b>Дарители подарков ({total_all} | живых: {len(alive_users)}):</b>"
             if mode == "channels":
-                caption += f"\nКомменты откр: {len(open_rows)} | закр: {len(closed_rows)}"
-            await message_target.answer_document(doc, caption=caption)
+                caption += f"\nКомменты открыты: <b>{len(open_rows)}</b> | закрыты: <b>{len(closed_rows)}</b>"
+            await message_target.answer_document(doc, caption=caption, parse_mode="HTML")
             try:
                 await status_msg.delete()
             except Exception:
                 pass
             return
 
-        await safe_edit_text(status_msg, "Сбор аудитории...")
+        await status_msg.edit_text("Вступаю и собираю аудиторию...")
         try:
             await parser_client(JoinChannelRequest(channel=channel))
         except Exception:
             pass
 
         if range_mode == "post" and post_id:
-            await safe_edit_text(status_msg, f"Сбор комментариев под постом #{post_id}...")
+            await status_msg.edit_text(f"Сбор комментаторов под постом #{post_id}...")
             try:
                 async for comment in parser_client.iter_messages(channel, reply_to=post_id, limit=2000):
                     if comment and comment.sender:
@@ -4314,8 +3812,8 @@ async def run_comments_collection(
         target_desc = f"{text} ({ch_title})" if ch_title else text
 
         if total_all == 0 and not sender_channels:
-            await notify_admin(actor, "Сбор комментариев", target=target_desc, account_label=acc_label, details="0 участников", acc_id=acc_id)
-            await safe_edit_text(status_msg, "Причина: комментарии закрыты или участников не найдено.")
+            await notify_admin(actor, "Сбор комментариев", target=target_desc, account_label=acc_label, details="Участники не найдены (0)", acc_id=acc_id)
+            await status_msg.edit_text("Участники или комментаторы не найдены.")
             return
 
         open_rows, closed_rows, bio_contacts, checked_cnt = [], [], [], 0
@@ -4324,13 +3822,13 @@ async def run_comments_collection(
                 parser_client, should_disconnect, acc_id, acc_label, actor.id, alive_users, sender_channels, status_msg, task_key
             )
 
-        range_label = "пост" if range_mode == "post" else "весь чат"
+        range_label = "конкретный пост" if range_mode == "post" else "весь чат"
         await notify_admin(
             actor,
             f"Сбор комментариев ({range_label})",
             target=target_desc,
             account_label=acc_label,
-            details=f"Всего: {total_all} (живых: {len(alive_users)})",
+            details=f"Всего: {total_all} (живых: {len(alive_users)})" + (f" | Каналы откр: {len(open_rows)}, закр: {len(closed_rows)}" if mode == "channels" else ""),
             acc_id=acc_id,
         )
 
@@ -4341,19 +3839,25 @@ async def run_comments_collection(
             checked_count=checked_cnt, mode=mode,
         )
         doc = BufferedInputFile(content.encode("utf-8"), filename=f"comments_{actor.id}.txt")
-        caption = f"Готово ({range_label})\nВсего: {total_all} | Живых: {len(alive_users)} | Неакт: {len(inactive_users)}"
+        caption = f"<b>Готово ({range_label})!</b>\nВсего: <b>{total_all}</b> | Живых: <b>{len(alive_users)}</b> | Неактивных: <b>{len(inactive_users)}</b>"
         if mode == "channels":
-            caption += f"\nКаналы (откр. комм): {len(open_rows)} | (закр): {len(closed_rows)}"
-        await message_target.answer_document(doc, caption=caption)
+            caption += f"\nКаналы (комменты открыты): <b>{len(open_rows)}</b>\nКаналы (комменты закрыты): <b>{len(closed_rows)}</b>"
+        await message_target.answer_document(doc, caption=caption, parse_mode="HTML")
         try:
             await status_msg.delete()
         except Exception:
             pass
     except Exception as e:
-        reason = _format_tg_err_reason(e)
-        await notify_admin(actor, "Ошибка сбора комментариев", target=text, account_label=acc_label, details=reason, acc_id=acc_id)
+        await notify_admin(
+            actor,
+            "Ошибка сбора комментариев",
+            target=text,
+            account_label=acc_label,
+            details=str(e),
+            acc_id=acc_id,
+        )
         try:
-            await safe_edit_text(status_msg, f"Причина: {html.escape(reason)}")
+            await status_msg.edit_text(f"Ошибка: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
         except Exception:
             pass
     finally:
@@ -4365,8 +3869,98 @@ async def run_comments_collection(
                 pass
 
 # =========================================================
-# БЫСТРЫЙ ПАРАЛЛЕЛЬНЫЙ ПОИСК КАНАЛОВ И ЧАТОВ + ПАРСИНГ ССЫЛОК
+# МАССЛУКИНГ СТОРИС
 # =========================================================
+
+@dp.callback_query(F.data == "menu:masslooking")
+async def start_masslooking_flow(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+    pool_accounts = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
+    if not pool_accounts and not SYSTEM_SESSION_ENV:
+        await callback.message.answer(
+            "Нет доступных аккаунтов в пуле.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        )
+        return
+    await state.set_state(MasslookingSG.waiting_for_targets)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Масслукинг историй</b>\n\nОтправьте список @username или ссылок столбиком:",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(MasslookingSG.waiting_for_targets, F.text)
+async def process_masslooking_targets(message: types.Message, state: FSMContext):
+    raw_lines = message.text.strip().split("\n")
+    targets = [line.strip().replace("https://t.me/", "").lstrip("@") for line in raw_lines if line.strip()]
+    targets = list(dict.fromkeys(targets))
+    if not targets:
+        await message.answer("Список пуст.")
+        return
+    await state.clear()
+    status_msg = await message.answer(f"Запуск масслукинга для {len(targets)} пользователей...")
+    client, should_disconnect, acc_info = await get_parser_client_with_info(message.from_user.id)
+    if not client:
+        await status_msg.edit_text("Ошибка: нет доступного аккаунта в общем пуле.")
+        return
+    acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
+    acc_id = acc_info.get('id') if acc_info else None
+    viewed_count = 0
+    users_with_stories = 0
+    try:
+        for idx, username in enumerate(targets):
+            try:
+                user_entity = await client.get_entity(username)
+                if GetPeerStoriesRequest and ReadStoriesRequest:
+                    stories_res = await client(GetPeerStoriesRequest(peer=user_entity))
+                    stories_obj = getattr(stories_res, 'stories', None)
+                    stories_list = getattr(stories_obj, 'stories', []) if stories_obj else []
+                    if stories_list:
+                        max_id = max([s.id for s in stories_list if hasattr(s, 'id')])
+                        await client(ReadStoriesRequest(peer=user_entity, max_id=max_id))
+                        viewed_count += len(stories_list)
+                        users_with_stories += 1
+                await asyncio.sleep(random.uniform(2.0, 4.0))
+            except Exception:
+                pass
+            if (idx + 1) % 5 == 0 or idx == len(targets) - 1:
+                try:
+                    await status_msg.edit_text(
+                        f"<b>Масслукинг ({idx + 1}/{len(targets)})...</b>\n\n"
+                        f"С историями: <b>{users_with_stories}</b>\n"
+                        f"Просмотрено: <b>{viewed_count}</b>",
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+        await notify_admin(
+            message.from_user,
+            "Масслукинг сторис",
+            target=f"Юзеров: {len(targets)}",
+            account_label=acc_label,
+            details=f"С историями: {users_with_stories}, просмотрено: {viewed_count}",
+            acc_id=acc_id,
+        )
+        await status_msg.edit_text(
+            f"<b>Масслукинг завершен!</b>\n\nПроверено: <b>{len(targets)}</b>\nС историями: <b>{users_with_stories}</b>\nПросмотрено: <b>{viewed_count}</b>",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+            parse_mode="HTML",
+        )
+    finally:
+        if should_disconnect:
+            await client.disconnect()
+
+
+# =========================================================
+# ПОИСК КАНАЛОВ И ЧАТОВ ПО ГОРОДУ / БАЗЕ КЛЮЧЕЙ + ПАРСИНГ ССЫЛОК
+# =========================================================
+
+from telethon.tl.functions.contacts import SearchRequest as TgContactsSearchRequest
 
 tg_search_pending_inputs: Dict[str, str] = {}
 tg_search_sessions: Dict[str, dict] = {}
@@ -4598,109 +4192,126 @@ def _load_all_search_pool_entries(preferred_owner_id: int) -> List[tuple]:
                     CASE WHEN owner_id = ? THEN 0 ELSE 1 END,
                     id DESC
             """, (preferred_owner_id,))
-            for r in cursor.fetchall():
+            rows = cursor.fetchall()
+            for r in rows:
                 acc_id, phone, sess, fn, ln, un, em, _ = r
                 if sess and sess not in seen_sessions:
                     seen_sessions.add(sess)
-                    entries.append((acc_id, format_account_display_name(phone, fn, ln, un, em), sess))
-    except Exception:
-        pass
+                    lbl = format_account_display_name(phone, fn, ln, un, em)
+                    entries.append((acc_id, lbl, sess))
+    except Exception as e:
+        print(f"[search_pool] DB read error: {e}")
+
     if SYSTEM_SESSION_ENV and SYSTEM_SESSION_ENV not in seen_sessions:
         entries.append((0, "Системный аккаунт", SYSTEM_SESSION_ENV))
     return entries
 
 
-class _AsyncMultiAccountPool:
-    """Потокобезопасный пул для параллельных воркеров поиска каналов."""
-
+class _SearchPoolRotator:
     def __init__(self, entries: List[tuple]):
         self.entries = entries
-        self.lock = asyncio.Lock()
-        self.in_use_ids = set()
-        self.dead_ids = set()
+        self.idx = -1
+        self.client: Optional[TelegramClient] = None
+        self.acc_id: Optional[int] = None
+        self.acc_label: str = ""
+        self.queries_on_current = 0
         self.cooldown_until: Dict[int, float] = {}
-        self.rr_cursor = 0
-        self.used_labels: List[str] = []
+        self.dead_ids = set()
 
-    async def acquire_client(self, exclude_ids: Optional[set] = None) -> tuple[Optional[TelegramClient], Optional[int], str, float]:
-        """Возвращает (client, acc_id, label, min_wait_sec)."""
-        exclude_ids = exclude_ids or set()
-        for _ in range(len(self.entries)):
-            cand = None
-            min_wait = -1.0
-            async with self.lock:
-                now = time.monotonic()
-                n = len(self.entries)
-                for step in range(n):
-                    idx = (self.rr_cursor + step) % n
-                    acc_id, label, sess = self.entries[idx]
-                    if acc_id in self.dead_ids or acc_id in self.in_use_ids or acc_id in exclude_ids:
-                        continue
-                    cd = self.cooldown_until.get(acc_id, 0.0)
-                    if cd > now:
-                        rem = cd - now
-                        if min_wait < 0 or rem < min_wait:
-                            min_wait = rem
-                        continue
-                    self.in_use_ids.add(acc_id)
-                    self.rr_cursor = (idx + 1) % n
-                    cand = (acc_id, label, sess)
-                    break
-
-            if not cand:
-                return None, None, "", min_wait
-
-            acc_id, label, sess = cand
-            c = None
-            try:
-                c = await asyncio.wait_for(_connect_telethon_with_fallback(sess), timeout=14.0)
-                if c and await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
-                    update_account_last_used(acc_id)
-                    async with self.lock:
-                        if label not in self.used_labels:
-                            self.used_labels.append(label)
-                    return c, acc_id, label, 0.0
+    async def _connect_entry(self, entry: tuple) -> Optional[TelegramClient]:
+        acc_id, _, sess = entry
+        try:
+            client = await asyncio.wait_for(_connect_telethon_with_fallback(sess), timeout=18.0)
+        except Exception:
+            client = None
+        if not client:
+            return None
+        try:
+            authorized = await asyncio.wait_for(client.is_user_authorized(), timeout=10.0)
+            if not authorized:
                 if acc_id > 0:
                     update_account_status_in_db(acc_id, "[ERR]")
-                async with self.lock:
-                    self.dead_ids.add(acc_id)
-                    self.in_use_ids.discard(acc_id)
-                if c:
-                    await c.disconnect()
-            except Exception:
-                async with self.lock:
-                    self.cooldown_until[acc_id] = time.monotonic() + 25.0
-                    self.in_use_ids.discard(acc_id)
-                if c:
-                    try:
-                        await c.disconnect()
-                    except Exception:
-                        pass
-
-        return None, None, "", -1.0
-
-    async def release_client(self, client: Optional[TelegramClient], acc_id: Optional[int], cooldown_sec: float = 0.0, dead: bool = False):
-        if client:
+                self.dead_ids.add(acc_id)
+                await client.disconnect()
+                return None
+            if acc_id > 0:
+                update_account_last_used(acc_id)
+            return client
+        except Exception:
             try:
                 await client.disconnect()
             except Exception:
                 pass
-        if acc_id is not None:
-            async with self.lock:
-                self.in_use_ids.discard(acc_id)
-                if dead:
-                    self.dead_ids.add(acc_id)
-                    if acc_id > 0:
-                        update_account_status_in_db(acc_id, "[ERR]")
-                elif cooldown_sec > 0:
-                    self.cooldown_until[acc_id] = time.monotonic() + cooldown_sec
+            return None
 
-    async def stats(self) -> tuple[int, int]:
-        async with self.lock:
-            now = time.monotonic()
-            alive = [e for e in self.entries if e[0] not in self.dead_ids]
-            ready = [e for e in alive if self.cooldown_until.get(e[0], 0.0) <= now]
-            return len(ready), len(alive)
+    async def close_current(self):
+        if self.client:
+            try:
+                await self.client.disconnect()
+            except Exception:
+                pass
+            self.client = None
+
+    def mark_current_cooldown(self, seconds: int):
+        if self.acc_id is not None:
+            now = asyncio.get_event_loop().time()
+            self.cooldown_until[self.acc_id] = now + max(5, seconds)
+
+    def mark_current_dead(self):
+        if self.acc_id is not None:
+            self.dead_ids.add(self.acc_id)
+            if self.acc_id > 0:
+                update_account_status_in_db(self.acc_id, "[ERR]")
+
+    def active_pool_stats(self) -> tuple[int, int]:
+        now = asyncio.get_event_loop().time()
+        alive = [e for e in self.entries if e[0] not in self.dead_ids]
+        ready = [e for e in alive if self.cooldown_until.get(e[0], 0.0) <= now]
+        return len(ready), len(alive)
+
+    async def ensure_client(self, force_rotate: bool = False, max_wait_sec: float = 45.0) -> tuple[Optional[TelegramClient], float]:
+        now = asyncio.get_event_loop().time()
+        if not force_rotate and self.client is not None:
+            if self.acc_id not in self.dead_ids and self.cooldown_until.get(self.acc_id, 0.0) <= now:
+                return self.client, 0.0
+
+        await self.close_current()
+        if not self.entries:
+            return None, -1.0
+
+        n = len(self.entries)
+        for attempt_round in range(2):
+            now = asyncio.get_event_loop().time()
+            min_wait = None
+            for step in range(1, n + 1):
+                cand_idx = (self.idx + step) % n
+                entry = self.entries[cand_idx]
+                acc_id, label, _ = entry
+                if acc_id in self.dead_ids:
+                    continue
+                cd = self.cooldown_until.get(acc_id, 0.0)
+                if cd > now:
+                    rem = cd - now
+                    if min_wait is None or rem < min_wait:
+                        min_wait = rem
+                    continue
+
+                c = await self._connect_entry(entry)
+                if c:
+                    self.idx = cand_idx
+                    self.client = c
+                    self.acc_id = acc_id
+                    self.acc_label = label
+                    self.queries_on_current = 0
+                    return c, 0.0
+                else:
+                    self.cooldown_until[acc_id] = now + 30.0
+
+            if min_wait is not None and min_wait <= max_wait_sec and attempt_round == 0:
+                return None, min_wait
+            break
+
+        return None, -1.0
 
 
 def _filter_tg_search_items(items: List[dict], flt: str) -> List[dict]:
@@ -4710,15 +4321,16 @@ def _filter_tg_search_items(items: List[dict], flt: str) -> List[dict]:
         return [x for x in items if x["is_chat"]]
     if flt == "open_comments":
         return [x for x in items if (not x["is_chat"]) and x["comments_open"]]
-    if flt == "closed_comments":
-        return [x for x in items if (not x["is_chat"]) and (not x["comments_open"])]
     return items
 
 
 def _render_tg_search_page(search_key: str, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
     sess = tg_search_sessions.get(search_key)
     if not sess:
-        return "Результаты поиска устарели.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+        return (
+            "Результаты поиска устарели. Выполните поиск заново.",
+            InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
+        )
 
     all_items = sess["items"]
     flt = sess.get("filter", "all")
@@ -4736,75 +4348,74 @@ def _render_tg_search_page(search_key: str, page: int = 0) -> tuple[str, InlineK
     cnt_ch = sum(1 for x in all_items if not x["is_chat"])
     cnt_chat = sum(1 for x in all_items if x["is_chat"])
     cnt_open = sum(1 for x in all_items if (not x["is_chat"]) and x["comments_open"])
-    cnt_closed = sum(1 for x in all_items if (not x["is_chat"]) and (not x["comments_open"]))
+    parsed_links_cnt = len(sess.get("all_parsed_pub_links", [])) + len(sess.get("all_parsed_invites", []))
 
     flt_titles = {
         "all": "Все",
-        "open_comments": "Откр. комм",
-        "closed_comments": "Закр. комм",
-        "channels": "Каналы",
-        "chats": "Чаты",
+        "channels": "Только каналы",
+        "chats": "Только чаты",
+        "open_comments": "С открытыми комментариями",
     }
 
     lines = [
-        f"<b>Поиск: {html.escape(sess['query'])}</b>",
-        f"Фильтр: {flt_titles.get(flt, 'Все')} | Найдено: {total} | Стр. {page + 1}/{total_pages}\n",
+        f"<b>Поиск:</b> <code>{html.escape(sess['query'])}</code>",
+        f"Фильтр: <b>{flt_titles.get(flt, 'Все')}</b> | Найдено: <b>{total}</b> | Стр. <b>{page + 1}/{total_pages}</b>",
+        f"Спарсено доп. ссылок из постов/био: <b>{parsed_links_cnt}</b>\n",
     ]
 
     if not slice_items:
-        lines.append("По этому фильтру ничего нет.")
+        lines.append("<i>По этому фильтру ничего не найдено.</i>")
     else:
         for idx, item in enumerate(slice_items, start=page * per_page + 1):
             kind = "Чат" if item["is_chat"] else "Канал"
             subs_s = f"{item['subs']:,}".replace(",", " ") if item["subs"] else "0"
-            comm_s = "чат" if item["is_chat"] else ("откр. комм" if item["comments_open"] else "закр. комм")
-            title_esc = html.escape((item["title"] or item["username"])[:55])
-            lines.append(f"{idx}. <a href=\"{item['link']}\">{title_esc}</a>\n    {kind} | {subs_s} | {comm_s}")
+            comm_s = "Чат" if item["is_chat"] else ("Комм: Откр." if item["comments_open"] else "Комм: Закр.")
+            title_esc = html.escape((item["title"] or item["username"])[:60])
+            link = item["link"]
+            contact_part = f" | {html.escape(item['contacts'])}" if item["contacts"] else ""
+            lines.append(
+                f"{idx}. <a href=\"{link}\"><b>{title_esc}</b></a>\n"
+                f"    {kind} | {subs_s} подп. | {comm_s}{contact_part}"
+            )
 
     nav_row = []
     if page > 0:
-        nav_row.append(InlineKeyboardButton(text="Назад", callback_data=f"tg_s_page:{search_key}:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text="<< Назад", callback_data=f"tg_s_page:{search_key}:{page - 1}"))
     nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="tg_s_noop"))
     if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton(text="Вперед", callback_data=f"tg_s_page:{search_key}:{page + 1}"))
+        nav_row.append(InlineKeyboardButton(text="Вперед >>", callback_data=f"tg_s_page:{search_key}:{page + 1}"))
 
     kb_rows = []
     if total > per_page:
         kb_rows.append(nav_row)
 
     kb_rows.append([
-        InlineKeyboardButton(text=f"{'[x] ' if flt == 'all' else ''}Все ({cnt_all})", callback_data=f"tg_s_filt:{search_key}:all"),
-        InlineKeyboardButton(text=f"{'[x] ' if flt == 'open_comments' else ''}Откр. комм ({cnt_open})", callback_data=f"tg_s_filt:{search_key}:open_comments"),
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'all' else ''}Все ({cnt_all})", callback_data=f"tg_s_filt:{search_key}:all"),
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'channels' else ''}Каналы ({cnt_ch})", callback_data=f"tg_s_filt:{search_key}:channels"),
     ])
     kb_rows.append([
-        InlineKeyboardButton(text=f"{'[x] ' if flt == 'closed_comments' else ''}Закр. комм ({cnt_closed})", callback_data=f"tg_s_filt:{search_key}:closed_comments"),
-        InlineKeyboardButton(text=f"{'[x] ' if flt == 'chats' else ''}Чаты ({cnt_chat})", callback_data=f"tg_s_filt:{search_key}:chats"),
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'chats' else ''}Чаты ({cnt_chat})", callback_data=f"tg_s_filt:{search_key}:chats"),
+        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'open_comments' else ''}Откр. комм ({cnt_open})", callback_data=f"tg_s_filt:{search_key}:open_comments"),
     ])
     kb_rows.append([
-        InlineKeyboardButton(text=f"{'[x] ' if flt == 'channels' else ''}Все каналы ({cnt_ch})", callback_data=f"tg_s_filt:{search_key}:channels"),
-    ])
-    kb_rows.append([
-        InlineKeyboardButton(text="Скачать .txt", callback_data=f"tg_s_txt:{search_key}"),
-        InlineKeyboardButton(text="Только ссылки .txt", callback_data=f"tg_s_links:{search_key}"),
+        InlineKeyboardButton(text="📥 Скачать .txt (всё)", callback_data=f"tg_s_txt:{search_key}"),
+        InlineKeyboardButton(text="Новый поиск", callback_data="menu:tg_search"),
     ])
     kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
 
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
-def _build_tg_search_txt(sess: dict, flt: str = "all", links_only: bool = False) -> str:
+def _build_tg_search_txt(sess: dict, flt: str = "all") -> str:
     filtered = _filter_tg_search_items(sess["items"], flt)
-    if links_only:
-        return "\n".join(x["link"] for x in filtered)
-
     pub_links = sess.get("all_parsed_pub_links", [])
     inv_links = sess.get("all_parsed_invites", [])
     mentions = sess.get("all_parsed_mentions", [])
     source_pairs = sess.get("source_link_pairs", [])
 
     out_lines = [
-        f"Запрос: {sess['query']} | Фильтр: {flt} | Найдено: {len(filtered)}",
-        f"Спарсено из постов и био: ссылок={len(pub_links)}, инвайтов={len(inv_links)}, контактов={len(mentions)}",
+        f"Поиск по запросу: {sess['query']} | Фильтр: {flt} | Найдено каналов/чатов: {len(filtered)}",
+        f"Доп. ссылок из постов и описаний: публичных={len(pub_links)}, инвайтов={len(inv_links)}, контактов={len(mentions)}",
         "",
     ]
 
@@ -4829,28 +4440,28 @@ def _build_tg_search_txt(sess: dict, flt: str = "all", links_only: bool = False)
             out_lines.append(f"{l:<{max_l}} | {k:<{max_k}} | {s:<{max_s}} | {c:<{max_c}} | {ct:<{max_ct}} | {t}")
 
         out_lines.append("")
-        out_lines.append(f"Ссылки ({len(filtered)}):")
+        out_lines.append(f"Только ссылки на найденные каналы/чаты ({len(filtered)}):")
         for x in filtered:
             out_lines.append(x["link"])
 
     if pub_links:
         out_lines.append("")
-        out_lines.append(f"Ссылки из постов и био ({len(pub_links)}):")
+        out_lines.append(f"Все ссылки t.me/..., спарсенные из постов и био каналов ({len(pub_links)}):")
         out_lines.extend(pub_links)
 
     if inv_links:
         out_lines.append("")
-        out_lines.append(f"Инвайт-ссылки из постов и био ({len(inv_links)}):")
+        out_lines.append(f"Приватные инвайт-ссылки из постов и био ({len(inv_links)}):")
         out_lines.extend(inv_links)
 
     if mentions:
         out_lines.append("")
-        out_lines.append(f"Контакты @username из постов и био ({len(mentions)}):")
+        out_lines.append(f"Упоминания и контакты @username из постов и био ({len(mentions)}):")
         out_lines.extend(mentions)
 
     if source_pairs:
         out_lines.append("")
-        out_lines.append(f"Источник -> ссылка ({len(source_pairs)}):")
+        out_lines.append(f"Привязка (откуда спарсена ссылка) ({len(source_pairs)}):")
         max_src = max(len(p[0]) for p in source_pairs)
         for src_link, found_ref in source_pairs:
             out_lines.append(f"{src_link:<{max_src}} -> {found_ref}")
@@ -4867,7 +4478,9 @@ async def start_tg_channel_search(callback: types.CallbackQuery, state: FSMConte
     await state.set_state(ChannelSearchSG.waiting_for_keyword)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>Поиск каналов и чатов</b>\n\nВведите город (или несколько через запятую) либо ключевое слово:",
+        "<b>🔍 Поиск каналов и чатов Telegram</b>\n\n"
+        "Введите <b>город</b> (или несколько через запятую, например: <code>Брянск</code> или <code>Брянск, Курск</code>) "
+        "либо любое ключевое слово:",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -4880,18 +4493,25 @@ async def process_tg_search_keyword(message: types.Message, state: FSMContext):
         return
     keyword = message.text.strip()
     if len(keyword) < 2:
-        await message.answer("Минимум 2 символа:")
+        await message.answer("Введите слово длиной хотя бы 2 символа:")
         return
     await state.clear()
 
-    req_key = f"sp_{message.from_user.id}_{int(time.time()) % 1000000}"
+    req_key = f"sp_{message.from_user.id}_{int(datetime.now().timestamp())}"
     tg_search_pending_inputs[req_key] = keyword
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Быстрый поиск", callback_data=f"tg_s_start:{req_key}:fast")],
-        [InlineKeyboardButton(text=f"Глубокий поиск ({len(CITY_SEARCH_KEYWORDS)} ключей)", callback_data=f"tg_s_start:{req_key}:deep")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
+        [InlineKeyboardButton(text="⚡ Быстрый поиск (~30 ключей)", callback_data=f"tg_s_start:{req_key}:fast")],
+        [InlineKeyboardButton(text=f"🔥 Глубокий поиск ({len(CITY_SEARCH_KEYWORDS)} ключей)", callback_data=f"tg_s_start:{req_key}:deep")],
+        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")],
     ])
-    await message.answer(f"Запрос: <code>{html.escape(keyword)}</code>", reply_markup=kb, parse_mode="HTML")
+    await message.answer(
+        f"<b>Запрос:</b> <code>{html.escape(keyword)}</code>\n\n"
+        "Выберите режим поиска:\n"
+        "• <b>Быстрый</b> — основные городские форматы + рекомендации + парсинг ссылок из постов.\n"
+        f"• <b>Глубокий</b> — прогон по всей базе ({len(CITY_SEARCH_KEYWORDS)} ключей: новости, чп, подслушано, ищу тебя, чс, барахолка, авто, мемы и т.д.) с автоматической ротацией всех аккаунтов из базы + парсингом всех ссылок из постов и био.",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
 @dp.callback_query(F.data.startswith("tg_s_start:"))
@@ -4905,9 +4525,12 @@ async def start_tg_search_mode_callback(callback: types.CallbackQuery):
     _, req_key, mode = parts
     keyword = tg_search_pending_inputs.pop(req_key, None)
     if not keyword:
-        await safe_edit_text(callback.message, "Запрос устарел.")
+        await callback.message.edit_text("Запрос устарел. Нажмите «Поиск каналов/чатов» заново.")
         return
-    status_msg = await callback.message.edit_text(f"Поиск: <code>{html.escape(keyword)}</code>...", parse_mode="HTML")
+    status_msg = await callback.message.edit_text(
+        f"Подготовка пула аккаунтов и запуск поиска ({'глубокий' if mode == 'deep' else 'быстрый'}) по запросу <code>{html.escape(keyword)}</code>...",
+        parse_mode="HTML",
+    )
     asyncio.create_task(run_tg_keyword_search(callback.message, callback.from_user, keyword, status_msg, mode=mode))
 
 
@@ -4916,7 +4539,7 @@ async def stop_tg_channel_search_callback(callback: types.CallbackQuery):
     task_key = callback.data.split(":", 1)[1]
     if task_key in active_tg_search_tasks:
         active_tg_search_tasks[task_key] = False
-        await callback.answer("Останавливаю и выгружаю...", show_alert=True)
+        await callback.answer("Останавливаю и выгружаю всё найденное...", show_alert=True)
     else:
         await callback.answer("Поиск уже завершён")
 
@@ -4933,7 +4556,10 @@ async def tg_search_page_callback(callback: types.CallbackQuery):
     await callback.answer()
     _, search_key, page_s = callback.data.split(":")
     text, kb = _render_tg_search_page(search_key, int(page_s))
-    await safe_edit_text(callback.message, text, reply_markup=kb, disable_web_page_preview=True)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except TelegramBadRequest:
+        pass
 
 
 @dp.callback_query(F.data.startswith("tg_s_filt:"))
@@ -4946,7 +4572,10 @@ async def tg_search_filter_callback(callback: types.CallbackQuery):
     if sess:
         sess["filter"] = flt
     text, kb = _render_tg_search_page(search_key, 0)
-    await safe_edit_text(callback.message, text, reply_markup=kb, disable_web_page_preview=True)
+    try:
+        await callback.message.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+    except TelegramBadRequest:
+        pass
 
 
 @dp.callback_query(F.data.startswith("tg_s_txt:"))
@@ -4956,32 +4585,18 @@ async def tg_search_export_txt_callback(callback: types.CallbackQuery):
     await callback.answer()
     search_key = callback.data.split(":", 1)[1]
     sess = tg_search_sessions.get(search_key)
-    if not sess:
-        await callback.answer("Устарело", show_alert=True)
+    if not sess or (not sess["items"] and not sess.get("all_parsed_pub_links")):
+        await callback.answer("Нет данных для выгрузки", show_alert=True)
         return
-    flt = sess.get("filter", "all")
-    txt_data = _build_tg_search_txt(sess, flt=flt, links_only=False)
-    doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"search_{flt}_{search_key}.txt")
-    await callback.message.answer_document(doc, caption=f"Выгрузка ({flt})")
 
-
-@dp.callback_query(F.data.startswith("tg_s_links:"))
-async def tg_search_export_links_callback(callback: types.CallbackQuery):
-    if not await check_access(callback):
-        return
-    await callback.answer()
-    search_key = callback.data.split(":", 1)[1]
-    sess = tg_search_sessions.get(search_key)
-    if not sess:
-        await callback.answer("Устарело", show_alert=True)
-        return
     flt = sess.get("filter", "all")
-    txt_data = _build_tg_search_txt(sess, flt=flt, links_only=True)
-    if not txt_data.strip():
-        await callback.answer("По фильтру пусто", show_alert=True)
-        return
-    doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"links_{flt}_{search_key}.txt")
-    await callback.message.answer_document(doc, caption=f"Только ссылки ({flt})")
+    txt_data = _build_tg_search_txt(sess, flt=flt)
+    doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"search_{search_key}.txt")
+    await callback.message.answer_document(
+        doc,
+        caption=f"Выгрузка по запросу <b>{html.escape(sess['query'])}</b>",
+        parse_mode="HTML",
+    )
 
 
 async def run_tg_keyword_search(
@@ -4993,298 +4608,310 @@ async def run_tg_keyword_search(
 ):
     entries = _load_all_search_pool_entries(actor.id)
     if not entries:
-        await safe_edit_text(status_msg, "Причина: нет рабочих аккаунтов в базе.")
+        await status_msg.edit_text("<b>Ошибка: нет ни одного аккаунта в базе.</b>", parse_mode="HTML")
         return
 
-    pool = _AsyncMultiAccountPool(entries)
-    search_key = f"s_{actor.id}_{int(time.time()) % 100000}"
+    rotator = _SearchPoolRotator(entries)
+    search_key = f"s_{actor.id}_{int(datetime.now().timestamp())}"
     active_tg_search_tasks[search_key] = True
     stop_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_tg_search:{search_key}")]
+        [InlineKeyboardButton(text="⏹ Стоп и выгрузить найденное", callback_data=f"stop_tg_search:{search_key}")]
     ])
 
     queries = _build_search_queries(keyword, mode=mode)
-    q_queue: asyncio.Queue = asyncio.Queue()
-    for q in queries:
-        q_queue.put_nowait(q)
-
     found_chats: Dict[int, Channel] = {}
-    chats_lock = asyncio.Lock()
-    progress_info = {"done": 0, "last_err": ""}
-    last_ui_ts = [time.monotonic()]
+    used_acc_labels: List[str] = []
+    last_acc_id: Optional[int] = None
+    last_acc_label: str = "Нет"
 
-    async def stage1_worker():
-        client = None
-        acc_id = None
-        queries_on_acc = 0
+    ROTATE_EVERY_QUERIES = 12
+    EMPTY_STREAK_ROTATE = 10
+
+    try:
         empty_streak = 0
-        try:
-            while active_tg_search_tasks.get(search_key, False) and not q_queue.empty():
-                if client is None or (queries_on_acc >= 14 and len(entries) > 1):
-                    if client is not None:
-                        await pool.release_client(client, acc_id)
-                        client = None
-                        acc_id = None
-                    client, acc_id, _, wait_sec = await pool.acquire_client()
-                    if not client:
-                        if wait_sec > 0 and wait_sec <= 35.0:
-                            await asyncio.sleep(min(wait_sec + 1.0, 36.0))
-                            continue
-                        break
-                    queries_on_acc = 0
-                    empty_streak = 0
+        q_idx = 0
+        last_ui_ts = asyncio.get_event_loop().time()
 
-                try:
-                    sub_q = q_queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
+        while q_idx < len(queries):
+            if not active_tg_search_tasks.get(search_key, False):
+                break
 
-                try:
-                    res = await asyncio.wait_for(client(TgContactsSearchRequest(q=sub_q, limit=100)), timeout=10.0)
-                    queries_on_acc += 1
-                    res_chats = getattr(res, "chats", None) or []
-                    added = 0
-                    async with chats_lock:
-                        for ch in res_chats:
-                            if isinstance(ch, (Channel, Chat)) and _get_entity_username(ch):
-                                if ch.id not in found_chats:
-                                    found_chats[ch.id] = ch
-                                    added += 1
-                        progress_info["done"] += 1
-
-                    empty_streak = 0 if (added > 0 or res_chats) else (empty_streak + 1)
-                    if empty_streak >= 8 and len(entries) > 1:
-                        ready_cnt, _ = await pool.stats()
-                        if ready_cnt > 0:
-                            await pool.release_client(client, acc_id, cooldown_sec=20.0)
-                            client = None
-                            acc_id = None
-                    q_queue.task_done()
-                    await asyncio.sleep(0.35 if len(entries) > 1 else 0.75)
-
-                except FloodWaitError as fw:
-                    progress_info["last_err"] = f"FloodWait {fw.seconds}с"
-                    q_queue.put_nowait(sub_q)
-                    q_queue.task_done()
-                    await pool.release_client(client, acc_id, cooldown_sec=fw.seconds + 2)
-                    client = None
-                    acc_id = None
-                except (AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError) as auth_err:
-                    progress_info["last_err"] = type(auth_err).__name__
-                    q_queue.put_nowait(sub_q)
-                    q_queue.task_done()
-                    await pool.release_client(client, acc_id, dead=True)
-                    client = None
-                    acc_id = None
-                except Exception as e:
-                    progress_info["last_err"] = type(e).__name__
-                    async with chats_lock:
-                        progress_info["done"] += 1
-                    q_queue.task_done()
-                    await asyncio.sleep(0.3)
-
-                now_t = time.monotonic()
-                if now_t - last_ui_ts[0] >= 2.5:
-                    last_ui_ts[0] = now_t
-                    ready_cnt, alive_cnt = await pool.stats()
+            force_rot = (rotator.queries_on_current >= ROTATE_EVERY_QUERIES and len(entries) > 1)
+            client, wait_sec = await rotator.ensure_client(force_rotate=force_rot, max_wait_sec=45.0)
+            if not client:
+                if wait_sec > 0:
                     try:
-                        await safe_edit_text(
-                            status_msg,
-                            f"<b>Этап 1/3: Поиск «{html.escape(keyword)}»</b>\n"
-                            f"Запросов: {progress_info['done']}/{len(queries)} | Найдено: {len(found_chats)}\n"
-                            f"Аккаунтов свободно: {ready_cnt}/{alive_cnt}",
+                        await status_msg.edit_text(
+                            f"<b>Этап 1/3: Ожидание отката лимитов Telegram ({int(wait_sec)} сек)...</b>\n"
+                            f"Найдено каналов/чатов: <b>{len(found_chats)}</b>",
                             reply_markup=stop_kb,
+                            parse_mode="HTML",
                         )
                     except Exception:
                         pass
-        finally:
-            if client:
-                await pool.release_client(client, acc_id)
+                    await asyncio.sleep(min(wait_sec + 1.0, 46.0))
+                    continue
+                else:
+                    break
 
-    try:
-        num_s1 = min(len(entries), 5)
-        await asyncio.gather(*[stage1_worker() for _ in range(num_s1)])
+            if rotator.acc_label and rotator.acc_label not in used_acc_labels:
+                used_acc_labels.append(rotator.acc_label)
+            last_acc_id = rotator.acc_id
+            last_acc_label = rotator.acc_label
 
-        # Этап 2: Похожие каналы
+            sub_q = queries[q_idx]
+            try:
+                res = await asyncio.wait_for(client(TgContactsSearchRequest(q=sub_q, limit=100)), timeout=15.0)
+                rotator.queries_on_current += 1
+                added_here = 0
+                for ch in (getattr(res, "chats", None) or []):
+                    if isinstance(ch, (Channel, Chat)):
+                        un = _get_entity_username(ch)
+                        if un and ch.id not in found_chats:
+                            found_chats[ch.id] = ch
+                            added_here += 1
+
+                if added_here == 0 and not (getattr(res, "chats", None) or []):
+                    empty_streak += 1
+                else:
+                    empty_streak = 0
+
+                if empty_streak >= EMPTY_STREAK_ROTATE and len(entries) > 1:
+                    ready_cnt, _ = rotator.active_pool_stats()
+                    if ready_cnt > 1:
+                        empty_streak = 0
+                        rotator.mark_current_cooldown(15)
+                        rotator.queries_on_current = ROTATE_EVERY_QUERIES
+
+                q_idx += 1
+
+            except FloodWaitError as fw:
+                print(f"[Search FloodWait] {rotator.acc_label}: {fw.seconds}s on '{sub_q}'")
+                rotator.mark_current_cooldown(fw.seconds)
+                if len(entries) == 1 and fw.seconds <= 30:
+                    await asyncio.sleep(fw.seconds + 1)
+                continue
+            except (AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError) as auth_err:
+                print(f"[Search DeadAcc] {rotator.acc_label}: {auth_err}")
+                rotator.mark_current_dead()
+                continue
+            except Exception as e:
+                print(f"[SearchRequest '{sub_q}' on {rotator.acc_label}] {type(e).__name__}: {e}")
+                rotator.mark_current_cooldown(10)
+                q_idx += 1
+
+            now_ts = asyncio.get_event_loop().time()
+            if now_ts - last_ui_ts >= 3.0 or q_idx == len(queries):
+                last_ui_ts = now_ts
+                ready_cnt, alive_cnt = rotator.active_pool_stats()
+                try:
+                    await status_msg.edit_text(
+                        f"<b>Этап 1/3: Глобальный поиск «{html.escape(keyword)}»</b>\n\n"
+                        f"Запросов: <b>{q_idx} / {len(queries)}</b>\n"
+                        f"Найдено каналов/чатов: <b>{len(found_chats)}</b>\n"
+                        f"Аккаунт: <code>{html.escape(rotator.acc_label)}</code>\n"
+                        f"Свободно акков: <b>{ready_cnt}/{alive_cnt}</b>",
+                        reply_markup=stop_kb,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+
+            await asyncio.sleep(random.uniform(0.65, 1.15) if len(entries) > 1 else random.uniform(1.1, 1.6))
+
         if GetChannelRecommendationsRequest and active_tg_search_tasks.get(search_key, False) and found_chats:
             city_tokens = [c.strip().lower() for c in re.split(r'[,\n;]+', keyword) if c.strip()]
-            seed_channels = [ch for ch in found_chats.values() if isinstance(ch, Channel) and getattr(ch, "broadcast", False)]
+            seed_channels = [
+                ch for ch in found_chats.values()
+                if isinstance(ch, Channel) and getattr(ch, "broadcast", False)
+            ]
             seed_channels.sort(key=lambda c: getattr(c, "participants_count", 0) or 0, reverse=True)
-            c_rec, id_rec, _, _ = await pool.acquire_client()
-            if c_rec:
+            for seed_ch in seed_channels[:25]:
+                if not active_tg_search_tasks.get(search_key, False):
+                    break
+                client, _ = await rotator.ensure_client(force_rotate=False, max_wait_sec=15.0)
+                if not client:
+                    break
                 try:
-                    for seed_ch in seed_channels[:25]:
-                        if not active_tg_search_tasks.get(search_key, False):
-                            break
-                        try:
-                            rec_res = await asyncio.wait_for(c_rec(GetChannelRecommendationsRequest(channel=seed_ch)), timeout=8.0)
-                            for r_ch in getattr(rec_res, "chats", []) or []:
-                                if isinstance(r_ch, (Channel, Chat)) and _get_entity_username(r_ch):
-                                    t_low = (getattr(r_ch, "title", "") or "").lower()
-                                    u_low = _get_entity_username(r_ch).lower()
-                                    matches = any(
-                                        (ct[:4] in t_low or _translit_ru_to_lat(ct)[:4] in u_low or _translit_ru_to_lat(ct)[:4] in t_low)
-                                        for ct in city_tokens if len(ct) >= 3
-                                    )
-                                    if matches or not city_tokens:
-                                        found_chats.setdefault(r_ch.id, r_ch)
-                            await asyncio.sleep(0.25)
-                        except FloodWaitError:
-                            break
-                        except Exception:
-                            pass
-                finally:
-                    await pool.release_client(c_rec, id_rec)
+                    rec_res = await asyncio.wait_for(client(GetChannelRecommendationsRequest(channel=seed_ch)), timeout=12.0)
+                    for r_ch in getattr(rec_res, "chats", []) or []:
+                        if isinstance(r_ch, (Channel, Chat)):
+                            r_un = _get_entity_username(r_ch)
+                            if not r_un:
+                                continue
+                            t_low = (getattr(r_ch, "title", "") or "").lower()
+                            u_low = r_un.lower()
+                            matches_city = any(
+                                (ct[:4] in t_low or _translit_ru_to_lat(ct)[:4] in u_low or _translit_ru_to_lat(ct)[:4] in t_low)
+                                for ct in city_tokens if len(ct) >= 3
+                            )
+                            if matches_city or len(city_tokens) == 0:
+                                found_chats.setdefault(r_ch.id, r_ch)
+                    await asyncio.sleep(0.45)
+                except FloodWaitError as fw:
+                    rotator.mark_current_cooldown(fw.seconds)
+                except Exception:
+                    pass
 
         if not found_chats:
-            reason = progress_info["last_err"] or "каналы не найдены или все аккаунты в лимите поиска"
-            await notify_admin(actor, "Поиск каналов", target=keyword, details=f"0 найдено ({reason})")
-            await safe_edit_text(status_msg, f"Причина: {html.escape(reason)}.")
+            await notify_admin(
+                actor,
+                "Поиск каналов/чатов",
+                target=keyword,
+                account_label=", ".join(used_acc_labels[:3]) or last_acc_label,
+                details="Ничего не найдено (0)",
+                acc_id=last_acc_id,
+            )
+            await status_msg.edit_text(
+                f"По запросу <b>{html.escape(keyword)}</b> публичных каналов/чатов не найдено.\n"
+                "<i>Проверьте, что в базе есть живые аккаунты и рабочие прокси.</i>",
+                parse_mode="HTML",
+            )
             return
 
-        # Этап 3: Параллельный парсинг подписчиков, комментов и ссылок из постов/био
-        candidates_sorted = sorted(found_chats.values(), key=lambda c: getattr(c, "participants_count", 0) or 0, reverse=True)
-        MAX_INSPECT = 120
+        candidates_sorted = sorted(
+            found_chats.values(),
+            key=lambda c: getattr(c, "participants_count", 0) or 0,
+            reverse=True,
+        )
+        MAX_INSPECT = 150
         to_inspect = candidates_sorted[:MAX_INSPECT]
         rest_channels = candidates_sorted[MAX_INSPECT:]
 
-        insp_queue: asyncio.Queue = asyncio.Queue()
-        for ch in to_inspect:
-            insp_queue.put_nowait(ch)
-
-        items_map: Dict[int, dict] = {}
+        items: List[dict] = []
         all_pub_links: List[str] = []
         all_invites: List[str] = []
         all_mentions: List[str] = []
         seen_pub_set, seen_inv_set, seen_men_set = set(), set(), set()
         source_link_pairs: List[tuple] = []
         seen_pairs = set()
-        insp_lock = asyncio.Lock()
-        insp_done = [0]
 
-        async def _collect_links(src_link: str, pub_l: List[str], inv_l: List[str], men_l: List[str]):
-            async with insp_lock:
-                for u in pub_l:
-                    if u.lower() not in seen_pub_set:
-                        seen_pub_set.add(u.lower())
-                        all_pub_links.append(u)
-                    if (src_link, u) not in seen_pairs:
-                        seen_pairs.add((src_link, u))
-                        source_link_pairs.append((src_link, u))
-                for inv in inv_l:
-                    if inv not in seen_inv_set:
-                        seen_inv_set.add(inv)
-                        all_invites.append(inv)
-                    if (src_link, inv) not in seen_pairs:
-                        seen_pairs.add((src_link, inv))
-                        source_link_pairs.append((src_link, inv))
-                for mn in men_l:
-                    if mn.lower() not in seen_men_set:
-                        seen_men_set.add(mn.lower())
-                        all_mentions.append(mn)
-                    if (src_link, mn) not in seen_pairs:
-                        seen_pairs.add((src_link, mn))
-                        source_link_pairs.append((src_link, mn))
+        def _collect_links(src_channel_link: str, pub_l: List[str], inv_l: List[str], men_l: List[str]):
+            for u in pub_l:
+                u_low = u.lower()
+                if u_low not in seen_pub_set:
+                    seen_pub_set.add(u_low)
+                    all_pub_links.append(u)
+                if (src_channel_link, u) not in seen_pairs:
+                    seen_pairs.add((src_channel_link, u))
+                    source_link_pairs.append((src_channel_link, u))
+            for inv in inv_l:
+                if inv not in seen_inv_set:
+                    seen_inv_set.add(inv)
+                    all_invites.append(inv)
+                if (src_channel_link, inv) not in seen_pairs:
+                    seen_pairs.add((src_channel_link, inv))
+                    source_link_pairs.append((src_channel_link, inv))
+            for mn in men_l:
+                mn_low = mn.lower()
+                if mn_low not in seen_men_set:
+                    seen_men_set.add(mn_low)
+                    all_mentions.append(mn)
+                if (src_channel_link, mn) not in seen_pairs:
+                    seen_pairs.add((src_channel_link, mn))
+                    source_link_pairs.append((src_channel_link, mn))
 
-        async def stage3_worker():
-            client = None
-            acc_id = None
-            cnt_on_acc = 0
-            try:
-                while active_tg_search_tasks.get(search_key, False) and not insp_queue.empty():
-                    if client is None or (cnt_on_acc >= 20 and len(entries) > 1):
-                        if client is not None:
-                            await pool.release_client(client, acc_id)
-                            client = None
-                            acc_id = None
-                        client, acc_id, _, _ = await pool.acquire_client()
-                        if not client:
-                            break
-                        cnt_on_acc = 0
+        last_ui_ts = asyncio.get_event_loop().time()
+        for c_idx, ch in enumerate(to_inspect):
+            un = _get_entity_username(ch)
+            ch_link = f"https://t.me/{un}"
+            is_chat = not bool(getattr(ch, "broadcast", False))
+            subs = int(getattr(ch, "participants_count", 0) or 0)
+            comments_open = False
+            contacts_str = ""
+            title = re.sub(r'\s+', ' ', getattr(ch, "title", "") or un).strip()
+
+            if not active_tg_search_tasks.get(search_key, False):
+                for rem_ch in candidates_sorted[c_idx:]:
+                    rem_un = _get_entity_username(rem_ch)
+                    if not rem_un:
+                        continue
+                    items.append({
+                        "id": rem_ch.id,
+                        "title": re.sub(r'\s+', ' ', getattr(rem_ch, "title", "") or rem_un).strip(),
+                        "username": rem_un,
+                        "link": f"https://t.me/{rem_un}",
+                        "subs": int(getattr(rem_ch, "participants_count", 0) or 0),
+                        "is_chat": not bool(getattr(rem_ch, "broadcast", False)),
+                        "comments_open": False,
+                        "contacts": "",
+                    })
+                break
+
+            client, _ = await rotator.ensure_client(force_rotate=(c_idx > 0 and c_idx % 20 == 0 and len(entries) > 1), max_wait_sec=20.0)
+            if client:
+                try:
+                    if isinstance(ch, Channel):
+                        full_res = await asyncio.wait_for(client(GetFullChannelRequest(ch)), timeout=10.0)
+                        full_chat = full_res.full_chat
+                        subs = int(getattr(full_chat, "participants_count", 0) or subs)
+                        comments_open = bool(getattr(full_chat, "linked_chat_id", None))
+                        about = getattr(full_chat, "about", "") or ""
+                        if about:
+                            p_l, i_l, m_l = _extract_links_from_text_blob(about, own_username=un)
+                            _collect_links(ch_link, p_l, i_l, m_l)
+                            c_list = m_l[:2] + p_l[:2] + i_l[:1]
+                            contacts_str = ", ".join(c_list[:3])
 
                     try:
-                        ch = insp_queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-
-                    un = _get_entity_username(ch)
-                    ch_link = f"https://t.me/{un}"
-                    is_chat = not bool(getattr(ch, "broadcast", False))
-                    subs = int(getattr(ch, "participants_count", 0) or 0)
-                    comments_open = False
-                    contacts_str = ""
-                    title = re.sub(r'\s+', ' ', getattr(ch, "title", "") or un).strip()
-
-                    try:
-                        if isinstance(ch, Channel):
-                            full_res = await asyncio.wait_for(client(GetFullChannelRequest(ch)), timeout=8.0)
-                            full_chat = full_res.full_chat
-                            subs = int(getattr(full_chat, "participants_count", 0) or subs)
-                            comments_open = bool(getattr(full_chat, "linked_chat_id", None))
-                            about = getattr(full_chat, "about", "") or ""
-                            if about:
-                                p_l, i_l, m_l = _extract_links_from_text_blob(about, own_username=un)
-                                await _collect_links(ch_link, p_l, i_l, m_l)
-                                contacts_str = ", ".join((m_l[:2] + p_l[:2] + i_l[:1])[:3])
-                        async for msg_item in client.iter_messages(ch, limit=10):
+                        async for msg_item in client.iter_messages(ch, limit=20):
                             if not active_tg_search_tasks.get(search_key, False):
                                 break
                             p_l, i_l, m_l = _extract_links_from_tg_message(msg_item, own_username=un)
-                            await _collect_links(ch_link, p_l, i_l, m_l)
-                        cnt_on_acc += 1
-                    except FloodWaitError as fw:
-                        await pool.release_client(client, acc_id, cooldown_sec=fw.seconds + 2)
-                        client = None
-                        acc_id = None
+                            _collect_links(ch_link, p_l, i_l, m_l)
+                    except FloodWaitError as fw_m:
+                        rotator.mark_current_cooldown(fw_m.seconds)
                     except Exception:
                         pass
 
-                    async with insp_lock:
-                        items_map[ch.id] = {
-                            "id": ch.id, "title": title, "username": un, "link": ch_link,
-                            "subs": subs, "is_chat": is_chat, "comments_open": comments_open, "contacts": contacts_str,
-                        }
-                        insp_done[0] += 1
-                    insp_queue.task_done()
+                except FloodWaitError as fw:
+                    rotator.mark_current_cooldown(fw.seconds)
+                except Exception:
+                    pass
 
-                    now_t = time.monotonic()
-                    if now_t - last_ui_ts[0] >= 2.5:
-                        last_ui_ts[0] = now_t
-                        try:
-                            await safe_edit_text(
-                                status_msg,
-                                f"<b>Этап 3/3: Анализ и парсинг ссылок</b>\n"
-                                f"Каналы: {insp_done[0]}/{len(to_inspect)} | Ссылок: {len(all_pub_links) + len(all_invites)}",
-                                reply_markup=stop_kb,
-                            )
-                        except Exception:
-                            pass
-                    await asyncio.sleep(0.15)
-            finally:
-                if client:
-                    await pool.release_client(client, acc_id)
+            items.append({
+                "id": ch.id,
+                "title": title,
+                "username": un,
+                "link": ch_link,
+                "subs": subs,
+                "is_chat": is_chat,
+                "comments_open": comments_open,
+                "contacts": contacts_str,
+            })
 
-        num_s3 = min(len(entries), 4)
-        await asyncio.gather(*[stage3_worker() for _ in range(num_s3)])
+            now_ts = asyncio.get_event_loop().time()
+            if now_ts - last_ui_ts >= 2.5 or c_idx == len(to_inspect) - 1:
+                last_ui_ts = now_ts
+                try:
+                    await status_msg.edit_text(
+                        f"<b>Этап 3/3: Парсинг подписчиков и всех ссылок из постов...</b>\n\n"
+                        f"Обработано каналов: <b>{c_idx + 1} / {len(to_inspect)}</b> (всего найдено: {len(candidates_sorted)})\n"
+                        f"Спарсено ссылок (t.me / инвайты): <b>{len(all_pub_links) + len(all_invites)}</b>",
+                        reply_markup=stop_kb,
+                        parse_mode="HTML",
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(0.25)
 
-        # Если остановили или остались необработанные — добавляем с базовыми метаданными
-        for ch in candidates_sorted:
-            if ch.id not in items_map:
-                rem_un = _get_entity_username(ch)
+        if active_tg_search_tasks.get(search_key, False):
+            for rem_ch in rest_channels:
+                rem_un = _get_entity_username(rem_ch)
                 if not rem_un:
                     continue
-                items_map[ch.id] = {
-                    "id": ch.id,
-                    "title": re.sub(r'\s+', ' ', getattr(ch, "title", "") or rem_un).strip(),
+                items.append({
+                    "id": rem_ch.id,
+                    "title": re.sub(r'\s+', ' ', getattr(rem_ch, "title", "") or rem_un).strip(),
                     "username": rem_un,
                     "link": f"https://t.me/{rem_un}",
-                    "subs": int(getattr(ch, "participants_count", 0) or 0),
-                    "is_chat": not bool(getattr(ch, "broadcast", False)),
+                    "subs": int(getattr(rem_ch, "participants_count", 0) or 0),
+                    "is_chat": not bool(getattr(rem_ch, "broadcast", False)),
                     "comments_open": False,
                     "contacts": "",
-                }
+                })
 
-        items = sorted(items_map.values(), key=lambda x: x["subs"], reverse=True)
+        items.sort(key=lambda x: x["subs"], reverse=True)
         tg_search_sessions[search_key] = {
             "query": keyword,
             "owner_id": actor.id,
@@ -5299,609 +4926,39 @@ async def run_tg_keyword_search(
 
         await notify_admin(
             actor,
-            "Поиск каналов",
+            "Поиск каналов/чатов",
             target=f"{keyword} ({mode})",
-            account_label=", ".join(pool.used_labels[:3]) or "-",
-            details=f"Найдено: {len(items)} | Ссылок из постов/био: {len(all_pub_links) + len(all_invites)}",
+            account_label=", ".join(used_acc_labels[:3]) if used_acc_labels else last_acc_label,
+            details=f"Каналов/чатов: {len(items)} | Ссылок из постов/био: {len(all_pub_links) + len(all_invites)}",
+            acc_id=last_acc_id,
         )
 
         text, kb = _render_tg_search_page(search_key, 0)
-        await safe_edit_text(status_msg, text, reply_markup=kb, disable_web_page_preview=True)
+        await status_msg.edit_text(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+
+        txt_data = _build_tg_search_txt(tg_search_sessions[search_key], flt="all")
+        doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"channels_links_{search_key}.txt")
+        await message_target.answer_document(
+            doc,
+            caption=(
+                f"<b>Полная выгрузка по запросу «{html.escape(keyword)}»</b>\n"
+                f"Каналов/чатов: <b>{len(items)}</b>\n"
+                f"Ссылок из постов/био: <b>{len(all_pub_links)}</b> | Инвайтов: <b>{len(all_invites)}</b> | Контактов: <b>{len(all_mentions)}</b>"
+            ),
+            parse_mode="HTML",
+        )
 
     except Exception as e:
-        reason = _format_tg_err_reason(e)
-        await notify_admin(actor, "Ошибка поиска каналов", target=keyword, details=reason)
-        await safe_edit_text(status_msg, f"Причина: {html.escape(reason)}")
+        await notify_admin(actor, "Ошибка поиска каналов/чатов", target=keyword, account_label=last_acc_label, details=str(e), acc_id=last_acc_id)
+        try:
+            await status_msg.edit_text(f"Ошибка поиска: <code>{html.escape(str(e))}</code>", parse_mode="HTML")
+        except Exception:
+            pass
     finally:
         active_tg_search_tasks.pop(search_key, None)
-
+        await rotator.close_current()
 
 # =========================================================
-# РАССЫЛКА (В ЛС ИЛИ В КОММЕНТАРИИ КАНАЛОВ БЕЗ ВСТУПЛЕНИЯ)
-# =========================================================
-
-mailing_pending_configs: Dict[str, dict] = {}
-
-
-@dp.callback_query(F.data == "menu:mailing")
-async def start_mailing_menu(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.answer()
-    if not await check_access(callback):
-        return
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="В ЛС", callback_data="mail_type:dm")],
-        [InlineKeyboardButton(text="В комментарии каналов", callback_data="mail_type:channels")],
-        [InlineKeyboardButton(text="История рассылок", callback_data="mail:history")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-    ])
-    await callback.message.answer("<b>Рассылка</b>\n\nВыберите режим:", reply_markup=kb, parse_mode="HTML")
-
-
-@dp.callback_query(F.data.startswith("mail_type:"))
-async def select_mailing_type(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer()
-    m_mode = callback.data.split(":")[1]
-    accs = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
-    if not accs and not SYSTEM_SESSION_ENV:
-        await safe_edit_text(callback.message, "Причина: нет доступных аккаунтов в пуле.")
-        return
-    await state.update_data(mail_mode=m_mode)
-    buttons = []
-    for r in accs[:20]:
-        acc_id, phone, _, _, fn, ln, un, em, _, _, _ = r
-        lbl = format_account_display_name(phone, fn, ln, un, em)
-        buttons.append([InlineKeyboardButton(text=lbl[:55], callback_data=f"mail_acc:{acc_id}")])
-    if SYSTEM_SESSION_ENV:
-        buttons.append([InlineKeyboardButton(text="Системный аккаунт", callback_data="mail_acc:0")])
-    buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
-
-    title = "Рассылка в ЛС" if m_mode == "dm" else "Рассылка в комментарии каналов"
-    await safe_edit_text(callback.message, f"<b>{title}</b>\n\nВыберите аккаунт для старта:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-
-
-@dp.callback_query(F.data.startswith("mail_acc:"))
-async def select_mailing_account(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer()
-    acc_id = int(callback.data.split(":")[1])
-    data = await state.get_data()
-    m_mode = data.get("mail_mode", "dm")
-    preloaded = data.get("preloaded_targets")
-    await state.update_data(mail_acc_id=acc_id)
-    if preloaded:
-        await state.update_data(mail_targets=preloaded)
-        await state.set_state(MailingSG.waiting_for_text)
-        await safe_edit_text(callback.message, f"Загружено целей: {len(preloaded)}\n\nОтправьте текст (поддерживается {{спинтакс}}):")
-        return
-    await state.set_state(MailingSG.waiting_for_targets)
-    hint = "список @username или ссылок на ЛС" if m_mode == "dm" else "список ссылок на каналы (или .txt файл)"
-    await safe_edit_text(callback.message, f"Отправьте {hint}:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
-
-
-@dp.message(MailingSG.waiting_for_targets, F.text | F.document)
-async def process_mailing_targets(message: types.Message, state: FSMContext):
-    raw_lines = []
-    if message.document:
-        if not (message.document.file_name and message.document.file_name.lower().endswith(('.txt', '.csv'))):
-            await message.answer("Отправьте .txt файл.")
-            return
-        fp = os.path.join(TEMP_PHOTOS_DIR, f"mail_t_{message.from_user.id}.txt")
-        if not await download_tg_file(message.document, destination=fp):
-            await message.answer("Причина: не удалось загрузить файл из Telegram.")
-            return
-        try:
-            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                raw_lines = f.readlines()
-        finally:
-            if os.path.exists(fp):
-                os.remove(fp)
-    elif message.text:
-        raw_lines = message.text.splitlines()
-
-    data = await state.get_data()
-    m_mode = data.get("mail_mode", "dm")
-    targets = []
-    for ln in raw_lines:
-        raw_s = ln.strip().split("|")[0].strip()
-        if not raw_s:
-            continue
-        if m_mode == "channels":
-            if "+" in raw_s or "joinchat/" in raw_s:
-                continue
-            slug = re.sub(r'^https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/', '', raw_s, flags=re.IGNORECASE)
-            slug = re.sub(r'^(t\.me|telegram\.me|telegram\.dog)/', '', slug, flags=re.IGNORECASE)
-            slug = slug.split("/")[0].split("?")[0].lstrip("@").strip()
-            if slug and len(slug) >= 4:
-                targets.append(slug)
-        else:
-            slug = raw_s.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").split("/")[0].split("?")[0].lstrip("@")
-            if slug and not slug.lower().endswith("bot"):
-                targets.append(f"@{slug}")
-
-    targets = list(dict.fromkeys(targets))
-    if not targets:
-        await message.answer("Список пуст. Отправьте корректные ссылки/@username:")
-        return
-
-    await state.update_data(mail_targets=targets)
-    await state.set_state(MailingSG.waiting_for_text)
-    await message.answer(f"Целей: {len(targets)}\n\nОтправьте текст сообщения (поддерживается {{спинтакс}}):")
-
-
-@dp.message(MailingSG.waiting_for_text, F.text)
-async def process_mailing_text(message: types.Message, state: FSMContext):
-    await state.update_data(mail_text=message.text)
-    await state.set_state(MailingSG.waiting_for_media)
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="Без медиа", callback_data="mail_skip_media")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-    ])
-    await message.answer("Отправьте медиа (фото/видео/файл) или нажмите «Без медиа»:", reply_markup=kb)
-
-
-@dp.callback_query(MailingSG.waiting_for_media, F.data == "mail_skip_media")
-async def skip_mailing_media(callback: types.CallbackQuery, state: FSMContext):
-    await callback.answer()
-    await state.update_data(mail_media=[])
-    await _show_mailing_confirm(callback.message, callback.from_user.id, state)
-
-
-@dp.message(MailingSG.waiting_for_media, F.photo | F.video | F.document)
-async def process_mailing_media(message: types.Message, state: FSMContext):
-    ts = int(time.time())
-    if message.photo:
-        dest = os.path.join(TEMP_PHOTOS_DIR, f"mm_{message.from_user.id}_{ts}.jpg")
-        ok = await download_tg_file(message.photo[-1], destination=dest)
-    elif message.video:
-        dest = os.path.join(TEMP_PHOTOS_DIR, f"mm_{message.from_user.id}_{ts}.mp4")
-        ok = await download_tg_file(message.video, destination=dest)
-    else:
-        ext = os.path.splitext(message.document.file_name or "file.bin")[1]
-        dest = os.path.join(TEMP_PHOTOS_DIR, f"mm_{message.from_user.id}_{ts}{ext}")
-        ok = await download_tg_file(message.document, destination=dest)
-
-    if not ok:
-        await message.answer("Причина: не удалось загрузить медиа из Telegram.")
-        return
-    await state.update_data(mail_media=[dest])
-    await _show_mailing_confirm(message, message.from_user.id, state)
-
-
-async def _show_mailing_confirm(target_msg: types.Message, user_id: int, state: FSMContext):
-    data = await state.get_data()
-    cfg_key = f"mc_{user_id}_{int(time.time()) % 1000000}"
-    mailing_pending_configs[cfg_key] = {
-        "mode": data.get("mail_mode", "dm"),
-        "acc_id": int(data.get("mail_acc_id", 0)),
-        "targets": data.get("mail_targets", []),
-        "text": data.get("mail_text", ""),
-        "media": data.get("mail_media", []),
-        "delay": "20-35",
-        "skip_dup": True,
-    }
-    await state.clear()
-    txt, kb = _render_mailing_confirm(cfg_key)
-    await target_msg.answer(txt, reply_markup=kb, parse_mode="HTML")
-
-
-def _render_mailing_confirm(cfg_key: str) -> tuple[str, InlineKeyboardMarkup]:
-    cfg = mailing_pending_configs.get(cfg_key)
-    if not cfg:
-        return "Запрос устарел.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
-    d = cfg["delay"]
-    sd = cfg["skip_dup"]
-    m_lbl = "ЛС" if cfg["mode"] == "dm" else "Комментарии каналов (без вступления)"
-    acc_row = get_account_by_id(cfg["acc_id"]) if cfg["acc_id"] > 0 else None
-    acc_lbl = f"+{acc_row[2]}" if acc_row else "Системный"
-
-    text = (
-        f"<b>Подтверждение рассылки</b>\n\n"
-        f"Режим: <b>{m_lbl}</b>\n"
-        f"Аккаунт: <b>{acc_lbl}</b>\n"
-        f"Целей: <b>{len(cfg['targets'])}</b> | Медиа: {'Да' if cfg['media'] else 'Нет'}\n"
-        f"Задержка: <b>{d} сек</b> | Пропуск повторов: <b>{'Да' if sd else 'Нет'}</b>\n\n"
-        f"<code>{html.escape(cfg['text'][:220])}</code>"
-    )
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text=f"{'[x] ' if d == '15-25' else ''}15-25с", callback_data=f"mail_cfg:{cfg_key}:d:15-25"),
-            InlineKeyboardButton(text=f"{'[x] ' if d == '20-35' else ''}20-35с", callback_data=f"mail_cfg:{cfg_key}:d:20-35"),
-            InlineKeyboardButton(text=f"{'[x] ' if d == '45-80' else ''}45-80с", callback_data=f"mail_cfg:{cfg_key}:d:45-80"),
-        ],
-        [
-            InlineKeyboardButton(text=f"Пропуск повторов: {'Вкл' if sd else 'Выкл'}", callback_data=f"mail_cfg:{cfg_key}:dup:1"),
-        ],
-        [InlineKeyboardButton(text="Запустить", callback_data=f"mail_go:{cfg_key}")],
-        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-    ])
-    return text, kb
-
-
-@dp.callback_query(F.data.startswith("mail_cfg:"))
-async def mailing_cfg_toggle(callback: types.CallbackQuery):
-    await callback.answer()
-    _, cfg_key, kind, val = callback.data.split(":")
-    cfg = mailing_pending_configs.get(cfg_key)
-    if not cfg:
-        return
-    if kind == "d":
-        cfg["delay"] = val
-    elif kind == "dup":
-        cfg["skip_dup"] = not cfg["skip_dup"]
-    txt, kb = _render_mailing_confirm(cfg_key)
-    await safe_edit_text(callback.message, txt, reply_markup=kb)
-
-
-@dp.callback_query(F.data.startswith("mail_go:"))
-async def mailing_launch_cb(callback: types.CallbackQuery):
-    await callback.answer()
-    cfg_key = callback.data.split(":", 1)[1]
-    cfg = mailing_pending_configs.pop(cfg_key, None)
-    if not cfg:
-        await safe_edit_text(callback.message, "Запрос устарел.")
-        return
-
-    acc_row = get_account_by_id(cfg["acc_id"]) if cfg["acc_id"] > 0 else None
-    acc_phone = f"+{acc_row[2]}" if acc_row else "Системный"
-    m_id = create_mailing_record(
-        callback.from_user.id, acc_phone, cfg["targets"], cfg["text"], cfg["media"],
-        auto_rotate=0, mail_mode=cfg["mode"],
-    )
-    d_parts = [float(x) for x in cfg["delay"].split("-")]
-    await safe_edit_text(callback.message, f"Рассылка #{m_id} запущена.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
-    asyncio.create_task(
-        run_background_mailing(
-            callback.from_user,
-            mailing_id=m_id,
-            targets=cfg["targets"],
-            mail_text=cfg["text"],
-            media_files=cfg["media"],
-            acc_id=cfg["acc_id"],
-            mail_mode=cfg["mode"],
-            delay_min=d_parts[0],
-            delay_max=d_parts[1],
-            skip_dup=cfg["skip_dup"],
-        )
-    )
-
-
-@dp.callback_query(F.data == "mail:history")
-async def show_mailing_history(callback: types.CallbackQuery):
-    await callback.answer()
-    rows = get_user_mailings(callback.from_user.id, limit=15)
-    buttons = []
-    lines = ["<b>История рассылок</b>\n"]
-    if not rows:
-        lines.append("История пуста.")
-    else:
-        for r in rows:
-            m_id, phone, st, total, succ, fail, prev, started, _, m_mode = r
-            m_lbl = "Комменты" if m_mode == "channels" else "ЛС"
-            lines.append(f"• #{m_id} [{m_lbl} | {st}] {succ}/{total} (ош: {fail})")
-            buttons.append([InlineKeyboardButton(text=f"#{m_id} {m_lbl} ({succ}/{total}) [{st}]", callback_data=f"mail_item:{m_id}")])
-        buttons.append([InlineKeyboardButton(text="Очистить историю", callback_data="mail:clear_hist")])
-    buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
-    await safe_edit_text(callback.message, "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-
-
-@dp.callback_query(F.data == "mail:clear_hist")
-async def clear_mailing_hist_cb(callback: types.CallbackQuery):
-    clear_user_mailings(callback.from_user.id)
-    await callback.answer("Очищено", show_alert=True)
-    await show_mailing_history(callback)
-
-
-@dp.callback_query(F.data.startswith("mail_item:"))
-async def show_mailing_item(callback: types.CallbackQuery):
-    await callback.answer()
-    m_id = int(callback.data.split(":")[1])
-    row = get_mailing_by_id(m_id, callback.from_user.id)
-    if not row:
-        await safe_edit_text(callback.message, "Не найдено.")
-        return
-    _, phone, st, total, succ, fail, _, started, ended, _, cur_idx, _, mail_text, _, m_mode = row
-    text = (
-        f"<b>Рассылка #{m_id}</b>\n\n"
-        f"Режим: {'Комментарии' if m_mode == 'channels' else 'ЛС'}\n"
-        f"Аккаунт: {html.escape(phone)} | Статус: {st}\n"
-        f"Прогресс: {cur_idx}/{total} (успешно: {succ}, ошибок: {fail})\n"
-        f"Старт: {format_datetime(started)}\n\n"
-        f"<code>{html.escape((mail_text or '')[:250])}</code>"
-    )
-    buttons = []
-    if st in ("stopped", "paused", "error") and cur_idx < total:
-        # Предлагаем выбрать аккаунт для продолжения
-        accs = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
-        for a in accs[:6]:
-            buttons.append([InlineKeyboardButton(text=f"Продолжить с +{a[1]}", callback_data=f"mail_cont:{m_id}:{a[0]}")])
-    buttons.append([InlineKeyboardButton(text="Удалить", callback_data=f"mail_del:{m_id}")])
-    buttons.append([InlineKeyboardButton(text="Назад", callback_data="mail:history")])
-    await safe_edit_text(callback.message, text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-
-
-@dp.callback_query(F.data.startswith("mail_del:"))
-async def del_mailing_item_cb(callback: types.CallbackQuery):
-    m_id = int(callback.data.split(":")[1])
-    delete_mailing_record(m_id, callback.from_user.id)
-    await callback.answer("Удалено")
-    await show_mailing_history(callback)
-
-
-@dp.callback_query(F.data.startswith("stop_mail:"))
-async def stop_mailing_cb(callback: types.CallbackQuery):
-    m_id = int(callback.data.split(":")[1])
-    active_mailing_tasks[m_id] = False
-    await callback.answer("Останавливаю...")
-
-
-@dp.callback_query(F.data.startswith("mail_stop_fin:"))
-async def stop_paused_mailing_cb(callback: types.CallbackQuery):
-    m_id = int(callback.data.split(":")[1])
-    await callback.answer("Остановлено")
-    p_state = paused_mailing_states.pop(m_id, None)
-    if p_state:
-        finish_mailing_record(m_id, p_state["success"], p_state["failed"], "stopped")
-        rem = p_state["targets"][p_state["idx"]:]
-        await safe_edit_text(
-            callback.message,
-            f"<b>Рассылка #{m_id} остановлена</b>\nУспешно: {p_state['success']} | Ошибок: {p_state['failed']} | Остаток: {len(rem)}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        )
-        if rem:
-            doc = BufferedInputFile("\n".join(rem).encode("utf-8"), filename=f"mailing_remaining_{m_id}.txt")
-            await callback.message.answer_document(doc, caption=f"Неотправленный остаток ({len(rem)})")
-    else:
-        row = get_mailing_by_id(m_id, callback.from_user.id)
-        if row:
-            finish_mailing_record(m_id, row[4], row[5], "stopped")
-        await safe_edit_text(callback.message, f"Рассылка #{m_id} остановлена.")
-
-
-@dp.callback_query(F.data.startswith("mail_cont:"))
-async def continue_mailing_with_acc_cb(callback: types.CallbackQuery):
-    await callback.answer()
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        return
-    _, m_id_s, acc_id_s = parts
-    m_id, new_acc_id = int(m_id_s), int(acc_id_s)
-    p_state = paused_mailing_states.pop(m_id, None)
-    if p_state:
-        targets = p_state["targets"]
-        mail_text = p_state["mail_text"]
-        media_files = p_state["media_files"]
-        m_mode = p_state["mail_mode"]
-        start_idx = p_state["idx"]
-        succ = p_state["success"]
-        fail = p_state["failed"]
-        d_min = p_state["delay_min"]
-        d_max = p_state["delay_max"]
-        skip_dup = p_state["skip_dup"]
-        tried_ids = p_state["tried_ids"]
-    else:
-        row = get_mailing_by_id(m_id, callback.from_user.id)
-        if not row:
-            await safe_edit_text(callback.message, "Рассылка не найдена.")
-            return
-        _, _, _, _, succ, fail, _, _, _, t_json, start_idx, med_json, mail_text, _, m_mode = row
-        targets = json.loads(t_json or "[]")
-        media_files = json.loads(med_json or "[]")
-        d_min, d_max, skip_dup, tried_ids = 20.0, 35.0, True, set()
-
-    await safe_edit_text(callback.message, f"Продолжаю рассылку #{m_id} с позиции {start_idx}...")
-    asyncio.create_task(
-        run_background_mailing(
-            callback.from_user,
-            mailing_id=m_id,
-            targets=targets,
-            mail_text=mail_text,
-            media_files=media_files,
-            acc_id=new_acc_id,
-            mail_mode=m_mode,
-            delay_min=d_min,
-            delay_max=d_max,
-            skip_dup=skip_dup,
-            start_index=start_idx,
-            init_success=succ,
-            init_failed=fail,
-            tried_ids=tried_ids,
-        )
-    )
-
-
-async def run_background_mailing(
-    actor: types.User,
-    mailing_id: int,
-    targets: List[str],
-    mail_text: str,
-    media_files: List[str],
-    acc_id: int = 0,
-    mail_mode: str = "dm",
-    delay_min: float = 20.0,
-    delay_max: float = 35.0,
-    skip_dup: bool = True,
-    start_index: int = 0,
-    init_success: int = 0,
-    init_failed: int = 0,
-    tried_ids: Optional[set] = None,
-):
-    user_id = actor.id
-    active_mailing_tasks[mailing_id] = True
-    tried_acc_ids = set(tried_ids or set())
-    stop_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Остановить", callback_data=f"stop_mail:{mailing_id}")]])
-    status_msg = await bot.send_message(user_id, f"Рассылка #{mailing_id}: подключение...", reply_markup=stop_kb)
-
-    sess_str = ""
-    acc_phone = "Системный"
-    if acc_id == 0:
-        sess_str = SYSTEM_SESSION_ENV
-    else:
-        acc_row = get_account_by_id(acc_id)
-        if acc_row:
-            acc_phone = f"+{acc_row[2]}"
-            sess_str = acc_row[3]
-
-    client = await _connect_telethon_with_fallback(sess_str) if sess_str else None
-    if not client or not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
-        if client:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-        if acc_id > 0:
-            update_account_status_in_db(acc_id, "[ERR]")
-        finish_mailing_record(mailing_id, init_success, init_failed, "error")
-        await safe_edit_text(status_msg, f"Причина: не удалось подключиться к аккаунту {acc_phone}.")
-        return
-
-    update_account_last_mailed(acc_id)
-    if start_index == 0:
-        await notify_admin(
-            actor,
-            f"Запуск рассылки #{mailing_id} ({'Комменты' if mail_mode == 'channels' else 'ЛС'})",
-            target=f"Целей: {len(targets)}",
-            account_label=acc_phone,
-            acc_id=acc_id,
-        )
-
-    success = init_success
-    failed = init_failed
-    skipped_dup = 0
-    errors_log: List[str] = []
-
-    try:
-        for i in range(start_index, len(targets)):
-            if not active_mailing_tasks.get(mailing_id, False):
-                finish_mailing_record(mailing_id, success, failed, "stopped")
-                rem = targets[i:]
-                await safe_edit_text(
-                    status_msg,
-                    f"<b>Рассылка #{mailing_id} остановлена</b>\nУспешно: {success} | Ошибок: {failed} | Пропущено (повторы): {skipped_dup}",
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-                )
-                if rem:
-                    doc = BufferedInputFile("\n".join(rem).encode("utf-8"), filename=f"mailing_remaining_{mailing_id}.txt")
-                    await bot.send_document(user_id, doc, caption=f"Неотправленный остаток ({len(rem)})")
-                return
-
-            target = targets[i]
-            if skip_dup and is_target_already_sent(mail_mode, target):
-                skipped_dup += 1
-                update_mailing_progress(mailing_id, success, failed, i + 1, "running", acc_phone)
-                continue
-
-            msg_to_send = apply_spintax(mail_text)
-            valid_media = [m for m in media_files if m and os.path.exists(m)]
-
-            try:
-                if mail_mode == "channels":
-                    # НЕ вступаем в канал и не вступаем в чат: берём последний пост и комментируем напрямую
-                    ch_ent = None
-                    try:
-                        res_ch = await client(ResolveUsernameRequest(target))
-                        if getattr(res_ch, "chats", None):
-                            ch_ent = res_ch.chats[0]
-                    except Exception:
-                        pass
-                    if not ch_ent:
-                        ch_ent = await client.get_entity(target)
-
-                    last_post = None
-                    async for post_m in client.iter_messages(ch_ent, limit=1):
-                        last_post = post_m
-                        break
-                    if not last_post:
-                        failed += 1
-                        errors_log.append(f"{target}: в канале нет постов")
-                        continue
-
-                    if valid_media:
-                        await client.send_file(ch_ent, valid_media[0], caption=msg_to_send, comment_to=last_post.id)
-                    else:
-                        await client.send_message(ch_ent, msg_to_send, comment_to=last_post.id)
-                else:
-                    ent = await client.get_entity(target.lstrip("@"))
-                    if valid_media:
-                        await client.send_file(ent, valid_media[0], caption=msg_to_send)
-                    else:
-                        await client.send_message(ent, msg_to_send)
-
-                success += 1
-                mark_target_sent(mail_mode, target)
-
-            except (PeerFloodError, FloodWaitError) as fl_err:
-                update_account_status_in_db(acc_id, "[WARN]")
-                tried_acc_ids.add(acc_id)
-                update_mailing_progress(mailing_id, success, failed, i, "paused", acc_phone)
-
-                pool_rows = get_shared_pool_accounts(preferred_owner_id=user_id)
-                other_accs = [r for r in pool_rows if r[0] not in tried_acc_ids and r[7] != "[ERR]"]
-                paused_mailing_states[mailing_id] = {
-                    "targets": targets,
-                    "mail_text": mail_text,
-                    "media_files": media_files,
-                    "mail_mode": mail_mode,
-                    "idx": i,
-                    "success": success,
-                    "failed": failed,
-                    "delay_min": delay_min,
-                    "delay_max": delay_max,
-                    "skip_dup": skip_dup,
-                    "tried_ids": tried_acc_ids,
-                }
-                btns = []
-                for oa in other_accs[:10]:
-                    btns.append([InlineKeyboardButton(text=f"Продолжить с +{oa[1]}", callback_data=f"mail_cont:{mailing_id}:{oa[0]}")])
-                btns.append([InlineKeyboardButton(text="Остановить и выгрузить остаток", callback_data=f"mail_stop_fin:{mailing_id}")])
-
-                reason = _format_tg_err_reason(fl_err)
-                await safe_edit_text(
-                    status_msg,
-                    f"<b>Пауза рассылки #{mailing_id} ({i}/{len(targets)})</b>\n\n"
-                    f"Причина: {reason} на {acc_phone}\n"
-                    f"Успешно: {success} | Ошибок: {failed}\n\n"
-                    + ("Выберите аккаунт для продолжения:" if other_accs else "Свободных аккаунтов нет."),
-                    reply_markup=InlineKeyboardMarkup(inline_keyboard=btns),
-                )
-                return
-
-            except Exception as e:
-                failed += 1
-                errors_log.append(f"{target}: {_format_tg_err_reason(e)}")
-
-            update_mailing_progress(mailing_id, success, failed, i + 1, "running", acc_phone)
-            if (i + 1) % 3 == 0 or i == len(targets) - 1:
-                try:
-                    await safe_edit_text(
-                        status_msg,
-                        f"<b>Рассылка #{mailing_id} ({i + 1}/{len(targets)})</b>\n"
-                        f"Аккаунт: {acc_phone}\n"
-                        f"Успешно: {success} | Ошибок: {failed} | Повторов: {skipped_dup}",
-                        reply_markup=stop_kb,
-                    )
-                except Exception:
-                    pass
-            await asyncio.sleep(random.uniform(delay_min, delay_max))
-
-        finish_mailing_record(mailing_id, success, failed, "finished")
-        await safe_edit_text(
-            status_msg,
-            f"<b>Рассылка #{mailing_id} завершена</b>\n\n"
-            f"Успешно: {success}\nОшибок: {failed}\nПропущено (повторы): {skipped_dup}",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
-        )
-        if errors_log:
-            doc_err = BufferedInputFile("\n".join(errors_log).encode("utf-8"), filename=f"mailing_errors_{mailing_id}.txt")
-            await bot.send_document(user_id, doc_err, caption=f"Причины ошибок ({len(errors_log)})")
-    finally:
-        active_mailing_tasks.pop(mailing_id, None)
-        if client:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-
-    # =========================================================
 # УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО
 # =========================================================
 
@@ -5911,7 +4968,7 @@ SUPPORTED_VIDEO_DOMAINS = [
     "instagram.com", "instagr.am", "pin.it", "pinterest.com",
     "x.com", "twitter.com", "facebook.com", "fb.watch",
     "threads.net", "kuaishou.com", "vimeo.com",
-    "vk.com", "vk.ru", "vk.me", "vkvideo.ru",
+    "vk.com", "vk.ru", "vk.me", "vkvideo.ru", "t.me",
 ]
 
 yt_pending_requests: Dict[str, str] = {}
@@ -5954,12 +5011,17 @@ def _parse_mp4_dimensions_sync(file_path: str) -> tuple[int, int]:
             return 0, 0
         version = data[p]
         p += 4
-        p += (8 + 8 + 4 + 4 + 8) if version == 1 else (4 + 4 + 4 + 4 + 4)
+        if version == 1:
+            p += 8 + 8 + 4 + 4 + 8
+        else:
+            p += 4 + 4 + 4 + 4 + 4
         p += 8 + 2 + 2 + 2 + 2 + 36
         if p + 8 > len(data):
             return 0, 0
-        w = int.from_bytes(data[p:p+4], "big") >> 16
-        h = int.from_bytes(data[p+4:p+8], "big") >> 16
+        w_raw = int.from_bytes(data[p:p+4], "big")
+        h_raw = int.from_bytes(data[p+4:p+8], "big")
+        w = w_raw >> 16
+        h = h_raw >> 16
         if 0 < w < 100000 and 0 < h < 100000:
             return w, h
     except Exception:
@@ -5981,7 +5043,8 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
         stdout, _ = await proc.communicate()
         data = json.loads(stdout.decode('utf-8'))
         streams = data.get('streams', [])
-        w, h, dur, rotation = 0, 0, 0, 0
+        w, h, dur = 0, 0, 0
+        rotation = 0
         if streams:
             s = streams[0]
             w = int(s.get('width', 0) or 0)
@@ -5992,7 +5055,8 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
                     rotation = int(tags['rotate'])
                 except Exception:
                     pass
-            for sd in (s.get('side_data_list', []) or []):
+            side_data = s.get('side_data_list', []) or []
+            for sd in side_data:
                 if 'rotation' in sd:
                     try:
                         rotation = int(sd['rotation'])
@@ -6005,8 +5069,11 @@ async def get_video_meta(file_path: str) -> tuple[int, int, int]:
             dur = int(float(data.get('format', {}).get('duration', 0) or 0))
         if w > 0 and h > 0:
             return w, h, dur
-    except Exception:
-        pass
+    except FileNotFoundError:
+        print("[get_video_meta] ffprobe не найден — парсю MP4 вручную")
+    except Exception as e:
+        print(f"[get_video_meta] ffprobe error: {e}")
+
     w, h = await asyncio.to_thread(_parse_mp4_dimensions_sync, file_path)
     return w, h, 0
 
@@ -6022,14 +5089,16 @@ async def apply_faststart(input_path: str) -> str:
         await asyncio.wait_for(proc.communicate(), timeout=60.0)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
             return output_path
-    except Exception:
-        pass
+    except Exception as e:
+        print(f"[apply_faststart] {e}")
     return input_path
 
 
 async def optimize_and_compress_video(input_path: str) -> str:
     ffmpeg_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
-    if not ffmpeg_ok or os.path.getsize(input_path) > 200 * 1024 * 1024:
+    if not ffmpeg_ok:
+        return input_path
+    if os.path.getsize(input_path) > 200 * 1024 * 1024:
         return input_path
     compressed_path = input_path.replace(".mp4", "_opt.mp4")
     cmd = [
@@ -6056,7 +5125,7 @@ def _build_youtube_extractor_args():
     return args
 
 
-def get_vk_video_info(url: str) -> tuple[Optional[dict], str]:
+def get_vk_video_info(url: str) -> Optional[dict]:
     clean_url = url.replace("vkvideo.ru", "vk.com")
     ydl_opts = {
         'quiet': True,
@@ -6079,7 +5148,7 @@ def get_vk_video_info(url: str) -> tuple[Optional[dict], str]:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(clean_url, download=False)
             if not info:
-                return None, "видео не найдено или недоступно"
+                return None
             formats = info.get('formats', [])
             available_qualities = {}
             for f in formats:
@@ -6099,16 +5168,15 @@ def get_vk_video_info(url: str) -> tuple[Optional[dict], str]:
                             'protocol': protocol,
                             'http_headers': f.get('http_headers') or {},
                         }
-            if not available_qualities:
-                return None, "подходящие видеоформаты не найдены"
             return {
                 'title': info.get('title', 'VK Video'),
                 'duration': info.get('duration', 0),
                 'qualities': available_qualities,
                 'clean_url': clean_url,
-            }, ""
+            }
     except Exception as e:
-        return None, str(e)[:150]
+        print(f"[get_vk_video_info Error]: {type(e).__name__}: {e}")
+        return None
 
 
 async def download_vk_parallel(
@@ -6126,8 +5194,8 @@ async def download_vk_parallel(
     if proxy_url:
         try:
             connector = ProxyConnector.from_url(proxy_url)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[VK parallel] proxy connector failed: {e}")
 
     base_headers = {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -6140,7 +5208,8 @@ async def download_vk_parallel(
                 base_headers[k] = v
 
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=20, sock_read=180)
-    session_kwargs = {'headers': base_headers, 'timeout': timeout, 'connector': connector or aiohttp.TCPConnector(ssl=False)}
+    session_kwargs = {'headers': base_headers, 'timeout': timeout}
+    session_kwargs['connector'] = connector or aiohttp.TCPConnector(ssl=False)
 
     async with aiohttp.ClientSession(**session_kwargs) as session:
         total_size = 0
@@ -6153,8 +5222,8 @@ async def download_vk_parallel(
                     accepts_ranges = True
                 elif r.status == 200:
                     total_size = int(r.headers.get('Content-Length', 0) or 0)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[VK parallel] probe failed: {e}")
 
         if not accepts_ranges or total_size == 0:
             try:
@@ -6169,7 +5238,8 @@ async def download_vk_parallel(
                             if total_size > 0:
                                 progress_dict['percent'] = (downloaded / total_size) * 100
                 return os.path.exists(output_path) and os.path.getsize(output_path) > 1000
-            except Exception:
+            except Exception as e:
+                print(f"[VK parallel] single GET failed: {e}")
                 return False
 
         chunk_size = 4 * 1024 * 1024
@@ -6183,7 +5253,8 @@ async def download_vk_parallel(
         try:
             with open(output_path, 'wb') as f:
                 f.truncate(total_size)
-        except Exception:
+        except Exception as e:
+            print(f"[VK parallel] preallocate failed: {e}")
             return False
 
         sem = asyncio.Semaphore(num_connections)
@@ -6227,7 +5298,7 @@ async def download_vk_parallel(
         return final_size > 1000 and final_size == total_size
 
 
-def download_vk_video_sync_worker(url: str, output_path: str, quality: str, progress_dict: dict) -> tuple[bool, str]:
+def download_vk_video_sync_worker(url: str, output_path: str, quality: str, progress_dict: dict) -> bool:
     def hook(d):
         if d['status'] == 'downloading':
             total = d.get('total_bytes') or d.get('total_bytes_estimate') or 0
@@ -6277,37 +5348,58 @@ def download_vk_video_sync_worker(url: str, output_path: str, quality: str, prog
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])
         if os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            return True, ""
+            return True
         base, _ = os.path.splitext(output_path)
         for ext in ['.mp4', '.mkv', '.webm']:
             if os.path.exists(base + ext):
                 if base + ext != output_path:
                     shutil.move(base + ext, output_path)
-                return True, ""
-        return False, "файл после скачивания не обнаружен"
+                return True
+        return False
     except Exception as e:
-        return False, str(e)[:150]
+        print(f"[VK Worker Error]: {type(e).__name__}: {e}")
+        return False
 
 
-async def start_vk_video_download_flow(message: types.Message, video_url: str):
+@dp.message(StateFilter(None), F.text, lambda msg: any(x in msg.text.lower() for x in ["vk.com", "vk.ru", "vkvideo.ru", "vk.me"]))
+async def handle_vk_video_link(message: types.Message):
+    video_url = extract_supported_video_url(message.text)
+    if not video_url:
+        return
+    url_lower = video_url.lower()
+    is_video = bool(re.search(r'(video|clip)-?\d+_\d+', url_lower)) or 'vkvideo.ru/video' in url_lower
+    if not is_video:
+        await message.answer(
+            "Это ссылка на профиль, а не на видео.\n\n"
+            "Чтобы скачать видео — отправь ссылку вида:\n"
+            "<code>https://vk.com/video-123_456</code>",
+            parse_mode="HTML",
+        )
+        return
+    try:
+        if not await check_access(message):
+            return
+    except Exception:
+        pass
+
     status_msg = await message.answer("Анализ VK-видео...")
-    vk_info, err_reason = await asyncio.to_thread(get_vk_video_info, video_url)
-    if not vk_info:
-        await safe_edit_text(status_msg, f"Причина: {html.escape(err_reason)}")
+    vk_info = await asyncio.to_thread(get_vk_video_info, video_url)
+    if not vk_info or not vk_info.get('qualities'):
+        await status_msg.edit_text("Не удалось получить информацию о видео VK.", parse_mode="HTML")
         return
     qualities = vk_info['qualities']
-    req_key = f"vk_{message.from_user.id}_{int(time.time()) % 1000000}"
+    req_key = f"vk_{message.from_user.id}_{int(datetime.now().timestamp())}"
     vk_pending_requests[req_key] = vk_info
     buttons = []
     for h in sorted(qualities.keys(), reverse=True):
         size_str = f"~{int(qualities[h]['size_mb'])} МБ" if qualities[h]['size_mb'] > 0 else "HD"
         buttons.append([InlineKeyboardButton(text=f"{h}p ({size_str})", callback_data=f"vk_dl:{req_key}:{h}")])
-    buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
+    buttons.append([InlineKeyboardButton(text="Отмена", callback_data="menu:close")])
     dur_min = int((vk_info.get('duration') or 0) // 60)
-    await safe_edit_text(
-        status_msg,
-        f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\nДлительность: {dur_min} мин.\nВыберите качество:",
+    await status_msg.edit_text(
+        f"Видео VK: <b>{html.escape(vk_info['title'][:50])}</b>\nДлительность: <b>{dur_min} мин.</b>\n\nВыберите качество:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML",
     )
 
 
@@ -6321,17 +5413,19 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
     quality_int = int(quality)
     req_data = vk_pending_requests.pop(req_key, None)
     if not req_data:
-        await safe_edit_text(callback.message, "Ссылка устарела.")
+        await callback.message.edit_text("Ссылка устарела.")
         return
     clean_url = req_data['clean_url']
-    q_info = req_data.get('qualities', {}).get(quality_int, {})
+    qualities = req_data.get('qualities', {})
+    q_info = qualities.get(quality_int, {})
     direct_url = q_info.get('url')
     size_mb = q_info.get('size_mb', 0)
     protocol = q_info.get('protocol', '') or ''
     extra_headers = q_info.get('http_headers', {})
 
-    status_msg = await callback.message.edit_text("Скачивание: 0.0%")
-    output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{int(time.time())}.mp4")
+    status_msg = await callback.message.edit_text("Скачивание: 0.0%", parse_mode="HTML")
+    timestamp = int(datetime.now().timestamp())
+    output_path = os.path.join(TEMP_PHOTOS_DIR, f"vk_{callback.from_user.id}_{timestamp}.mp4")
     progress_dict = {'percent': 0.0}
 
     async def progress_loop():
@@ -6342,29 +5436,32 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
             if val > 0 and round(val, 1) != last_val:
                 last_val = round(val, 1)
                 try:
-                    await safe_edit_text(status_msg, f"Скачивание: {val:.1f}%")
+                    await status_msg.edit_text(f"Скачивание: {val:.1f}%", parse_mode="HTML")
                 except Exception:
                     pass
 
     updater = asyncio.create_task(progress_loop())
     final_file = None
     ok = False
-    err_reason = "ошибка скачивания"
     try:
         is_hls = 'm3u8' in protocol.lower() or 'dash' in protocol.lower()
         if is_hls:
-            ok, err_reason = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
+            ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
         else:
             if direct_url:
                 try:
                     ok = await download_vk_parallel(direct_url, output_path, size_mb, extra_headers=extra_headers, progress_dict=progress_dict, num_connections=16)
-                except Exception:
+                except Exception as e:
+                    print(f"[VK handler] parallel exception: {e}")
                     ok = False
             if not ok:
-                ok, err_reason = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
+                ok = await asyncio.to_thread(download_vk_video_sync_worker, clean_url, output_path, quality, progress_dict)
         updater.cancel()
         if ok and os.path.exists(output_path) and os.path.getsize(output_path) > 1000:
-            await safe_edit_text(status_msg, "Обработка и отправка...")
+            try:
+                await status_msg.edit_text("Обработка и отправка...", parse_mode="HTML")
+            except Exception:
+                pass
             final_file = await apply_faststart(output_path)
             w, h, dur = await get_video_meta(final_file)
             kwargs = {'supports_streaming': True}
@@ -6380,9 +5477,10 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
                 await callback.message.answer_document(document=types.FSInputFile(final_file))
                 await status_msg.delete()
         else:
-            await safe_edit_text(status_msg, f"Причина: {html.escape(err_reason)}")
+            await status_msg.edit_text("Не удалось скачать видео VK.", parse_mode="HTML")
     except Exception as e:
-        await safe_edit_text(status_msg, f"Причина: {html.escape(str(e)[:150])}")
+        print(f"[VK handler] Exception: {e}")
+        await status_msg.edit_text(f"Ошибка: {e}", parse_mode="HTML")
     finally:
         updater.cancel()
         for p in [output_path, final_file]:
@@ -6398,14 +5496,14 @@ async def process_vk_quality_download(callback: types.CallbackQuery):
                 pass
 
 
-def download_video_sync(url: str, output_template: str, quality: str = "best") -> tuple[Optional[str], str, str]:
+def download_video_sync(url: str, output_template: str, quality: str = "best") -> tuple[Optional[str], str]:
     is_audio = (quality == "audio")
     is_youtube = any(x in url.lower() for x in ["youtube.com", "youtu.be"])
     ydl_opts = {
         'outtmpl': output_template if not is_audio else output_template.replace(".%(ext)s", ".mp3"),
         'noplaylist': True,
-        'quiet': True,
-        'no_warnings': True,
+        'quiet': False,
+        'no_warnings': False,
         'nocheckcertificate': True,
         'socket_timeout': 60,
         'retries': 5,
@@ -6433,16 +5531,17 @@ def download_video_sync(url: str, output_template: str, quality: str = "best") -
         try:
             info = ydl.extract_info(url, download=True)
             if not info:
-                return None, "", "информация о видео не получена"
+                return None, ""
             filename = ydl.prepare_filename(info)
             base, _ = os.path.splitext(filename)
             for ext in ['.mp4', '.mkv', '.webm', '.jpg', '.png', '.mp3']:
                 if os.path.exists(base + ext):
                     m_type = "audio" if ext == ".mp3" else ("photo" if ext in ['.jpg', '.png'] else "video")
-                    return base + ext, m_type, ""
-            return None, "", "файл после загрузки не найден"
+                    return base + ext, m_type
+            return None, ""
         except Exception as e:
-            return None, "", str(e)[:150]
+            print(f"[YT-DLP Error]: {type(e).__name__}: {e}")
+            return None, ""
 
 
 download_youtube_with_quality = download_video_sync
@@ -6461,15 +5560,16 @@ async def download_reddit_media(url: str, output_path: str) -> tuple[Optional[st
 
     real_url = await asyncio.to_thread(resolve_reddit_url, url)
     clean_real_url = real_url.split("?")[0].rstrip("/")
+    redlib_instances = ["https://redlib.tux.pizza", "https://redlib.catsarch.com"]
     async with aiohttp.ClientSession(headers=headers) as session:
-        for r_base in ["https://redlib.tux.pizza", "https://redlib.catsarch.com"]:
+        for r_base in redlib_instances:
             try:
                 sub_path = clean_real_url.replace("https://www.reddit.com", "").replace("https://reddit.com", "")
                 async with session.get(f"{r_base}{sub_path}.json", timeout=7) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         post_data = data[0]["data"]["children"][0]["data"]
-                        if post_data.get("is_video") and post_data.get("secure_media"):
+                        if post_data.get("is_video") and "secure_media" in post_data and post_data["secure_media"]:
                             hls_url = post_data["secure_media"]["reddit_video"].get("fallback_url") or post_data["secure_media"]["reddit_video"].get("hls_url")
                             if hls_url:
                                 base_url = hls_url.split("?")[0].rsplit("/", 1)[0]
@@ -6559,13 +5659,13 @@ async def download_tiktok_direct(url: str, output_path: str) -> bool:
     return False
 
 
-async def download_telegram_story(user_id: int, url: str, output_path: str) -> tuple[Optional[str], str, str]:
+async def download_telegram_story(user_id: int, url: str, output_path: str) -> tuple[Optional[str], str]:
     match = re.search(r't\.me/([a-zA-Z0-9_]+)/s/(\d+)', url) or re.search(r't\.me/c/(\d+)/s/(\d+)', url)
     if not match:
-        return None, "", "некорректная ссылка на историю"
+        return None, ""
     client, should_disconnect = await get_parser_client(user_id)
     if not client:
-        return None, "", "нет рабочего аккаунта в пуле"
+        return None, ""
     try:
         peer_entity = int(match.group(1)) if match.group(1).isdigit() else await client.get_input_entity(match.group(1))
         if GetStoriesByIDRequest:
@@ -6575,17 +5675,16 @@ async def download_telegram_story(user_id: int, url: str, output_path: str) -> t
                 if media:
                     downloaded = await client.download_media(media, file=output_path)
                     if downloaded and os.path.exists(downloaded):
-                        return downloaded, ("photo" if downloaded.lower().endswith(('.jpg', '.png')) else "video"), ""
-            return None, "", "история удалена или истекла"
-        return None, "", "метод историй не поддерживается версией Telethon"
-    except Exception as e:
-        return None, "", _format_tg_err_reason(e)
+                        return downloaded, "photo" if downloaded.lower().endswith(('.jpg', '.png')) else "video"
+    except Exception:
+        pass
     finally:
         if should_disconnect:
             try:
                 await client.disconnect()
             except Exception:
                 pass
+    return None, ""
 
 
 @dp.callback_query(F.data.startswith("yt_dl:"))
@@ -6597,17 +5696,17 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
     _, req_key, quality = parts
     yt_url = yt_pending_requests.pop(req_key, None)
     if not yt_url:
-        await safe_edit_text(callback.message, "Ссылка устарела.")
+        await callback.message.edit_text("Ссылка устарела.")
         return
     status_msg = await callback.message.edit_text("Скачиваю с YouTube...")
     action_type = "upload_document" if quality == "audio" else "upload_video"
     action_task = asyncio.create_task(keep_upload_action(callback.message.chat.id, action_type))
-    timestamp = int(time.time())
+    timestamp = int(datetime.now().timestamp())
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"yt_{callback.from_user.id}_{timestamp}_%(id)s.%(ext)s")
     downloaded_file = None
     final_file = None
     try:
-        downloaded_file, m_type, err_msg = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
+        downloaded_file, m_type = await asyncio.to_thread(download_youtube_with_quality, yt_url, output_template, quality)
         if downloaded_file and os.path.exists(downloaded_file):
             if m_type == "audio":
                 await callback.message.answer_audio(audio=types.FSInputFile(downloaded_file))
@@ -6628,12 +5727,12 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                     await callback.message.answer_document(document=types.FSInputFile(final_file))
                     await status_msg.delete()
         else:
-            await safe_edit_text(status_msg, f"Причина: {html.escape(err_msg or 'не удалось скачать')}")
+            await status_msg.edit_text("Не удалось скачать видео с YouTube. Проверьте cookies.txt / прокси.", parse_mode="HTML")
     except Exception as e:
-        await safe_edit_text(status_msg, f"Причина: {html.escape(str(e)[:150])}")
+        await status_msg.edit_text(f"Ошибка: {e}")
     finally:
         action_task.cancel()
-        for path in [downloaded_file, final_file]:
+        for path in [output_template.replace("%(id)s.%(ext)s", ""), downloaded_file, final_file]:
             if path and os.path.exists(path):
                 try:
                     os.remove(path)
@@ -6641,34 +5740,44 @@ async def process_youtube_download_choice(callback: types.CallbackQuery):
                     pass
 
 
-async def _run_general_video_download(message: types.Message, video_url: str, is_tg_story: bool = False):
+@dp.message(StateFilter(None), F.text)
+async def handle_video_download_links(message: types.Message):
+    video_url = extract_supported_video_url(message.text)
+    if not video_url:
+        return
+    try:
+        if not await check_access(message):
+            return
+    except Exception:
+        pass
     url_lower = video_url.lower()
-    if any(x in url_lower for x in ["youtube.com", "youtu.be"]):
-        req_key = f"yt_{message.from_user.id}_{int(time.time()) % 1000000}"
+    is_youtube = any(x in url_lower for x in ["youtube.com", "youtu.be"])
+    if is_youtube:
+        req_key = f"yt_{message.from_user.id}_{int(datetime.now().timestamp())}"
         yt_pending_requests[req_key] = video_url
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="1080p", callback_data=f"yt_dl:{req_key}:1080"), InlineKeyboardButton(text="720p", callback_data=f"yt_dl:{req_key}:720")],
             [InlineKeyboardButton(text="480p", callback_data=f"yt_dl:{req_key}:480"), InlineKeyboardButton(text="360p", callback_data=f"yt_dl:{req_key}:360")],
-            [InlineKeyboardButton(text="MP3", callback_data=f"yt_dl:{req_key}:audio")],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
+            [InlineKeyboardButton(text="MP3 (Аудио)", callback_data=f"yt_dl:{req_key}:audio")],
+            [InlineKeyboardButton(text="Отмена", callback_data="menu:close")],
         ])
         await message.answer("Выберите качество:", reply_markup=kb)
         return
 
     action_task = asyncio.create_task(keep_upload_action(message.chat.id, "upload_video"))
-    timestamp = int(time.time())
+    timestamp = int(datetime.now().timestamp())
     output_template = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}_%(id)s.%(ext)s")
     temp_file = os.path.join(TEMP_PHOTOS_DIR, f"vid_{message.from_user.id}_{timestamp}.mp4")
     downloaded_file = None
     final_file = None
     media_type = "video"
-    err_reason = ""
+    is_tg_story = "t.me/" in url_lower and "/s/" in url_lower
     is_tiktok = any(x in url_lower for x in ["tiktok.com", "douyin.com"])
     is_instagram = any(x in url_lower for x in ["instagram.com", "instagr.am"])
     is_reddit = any(x in url_lower for x in ["reddit.com", "redd.it"])
     try:
         if is_tg_story:
-            downloaded_file, media_type, err_reason = await download_telegram_story(message.from_user.id, video_url, temp_file)
+            downloaded_file, media_type = await download_telegram_story(message.from_user.id, video_url, temp_file)
         elif is_reddit:
             downloaded_file, media_type = await download_reddit_media(video_url, temp_file)
         elif is_instagram:
@@ -6676,9 +5785,10 @@ async def _run_general_video_download(message: types.Message, video_url: str, is
         elif is_tiktok:
             if await download_tiktok_direct(video_url, temp_file):
                 downloaded_file = temp_file
-        if not downloaded_file and not is_tg_story:
-            downloaded_file, media_type, err_reason = await asyncio.to_thread(download_video_sync, video_url, output_template)
-
+        if not downloaded_file:
+            result = await asyncio.to_thread(download_video_sync, video_url, output_template)
+            if result:
+                downloaded_file, media_type = result
         if downloaded_file and os.path.exists(downloaded_file):
             if media_type == "photo":
                 await message.answer_photo(photo=types.FSInputFile(downloaded_file))
@@ -6695,10 +5805,8 @@ async def _run_general_video_download(message: types.Message, video_url: str, is
                     await message.answer_video(video=types.FSInputFile(final_file), **kwargs)
                 except TelegramBadRequest:
                     await message.answer_document(document=types.FSInputFile(final_file))
-        elif err_reason:
-            await message.answer(f"Причина: {html.escape(err_reason)}")
     except Exception as e:
-        await message.answer(f"Причина: {html.escape(str(e)[:150])}")
+        print(f"[Handler Error]: {type(e).__name__}: {e}")
     finally:
         action_task.cancel()
         for path in [downloaded_file, final_file, temp_file]:
@@ -6707,261 +5815,6 @@ async def _run_general_video_download(message: types.Message, video_url: str, is
                     os.remove(path)
                 except Exception:
                     pass
-
-
-# =========================================================
-# УМНЫЙ АВТО-ОБРАБОТЧИК ССЫЛОК, ТЕКСТА И .TXT ФАЙЛОВ
-# =========================================================
-
-def _looks_like_phones(lines: List[str]) -> List[str]:
-    phones = []
-    for ln in lines:
-        s = ln.strip()
-        if not s:
-            continue
-        digits = re.sub(r'[^\d]', '', s)
-        # Отличаем телефон от VK ID: есть +, скобки/дефисы, или >=10 цифр с типичным телефонным префиксом
-        if re.search(r'[a-zA-Zа-яА-Я]', s):
-            return []
-        has_phone_fmt = s.startswith("+") or ("-" in s) or ("(" in s) or (len(digits) == 11 and digits[0] in ("7", "8")) or (len(digits) >= 10 and digits.startswith(("380", "375", "99", "44", "49")))
-        if not has_phone_fmt:
-            return []
-        norm = normalize_phone_number(s)
-        if norm:
-            phones.append(s)
-    return phones
-
-
-def _extract_tg_list_from_text(raw_text: str) -> List[str]:
-    out = []
-    for ln in raw_text.splitlines():
-        s = ln.strip().split("|")[0].strip()
-        if not s:
-            continue
-        if s.startswith("@") or "t.me/" in s.lower() or "telegram.me/" in s.lower():
-            if "t.me/+" in s.lower() or "joinchat/" in s.lower():
-                continue
-            slug = re.sub(r'^https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/', '', s, flags=re.IGNORECASE)
-            slug = re.sub(r'^(t\.me|telegram\.me|telegram\.dog)/', '', slug, flags=re.IGNORECASE)
-            slug = slug.split("/")[0].split("?")[0].lstrip("@").strip()
-            if slug:
-                out.append(f"@{slug}")
-    return list(dict.fromkeys(out))
-
-
-@dp.callback_query(F.data.startswith("auto_act:"))
-async def handle_auto_detected_action(callback: types.CallbackQuery, state: FSMContext):
-    if not await check_access(callback):
-        return
-    await callback.answer()
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        return
-    _, req_key, act = parts
-    payload = auto_pending_actions.pop(req_key, None)
-    if not payload:
-        await safe_edit_text(callback.message, "Запрос устарел.")
-        return
-
-    kind = payload["kind"]
-    if kind == "vk":
-        slugs = payload["items"]
-        status_msg = await callback.message.edit_text("Запуск...")
-        asyncio.create_task(execute_vk_action(callback.from_user, callback.message, slugs, act, status_msg))
-        return
-
-    if kind == "phones":
-        status_msg = await callback.message.edit_text("Поиск...")
-        await execute_phone_search_process(callback.from_user, payload["raw"], status_msg)
-        return
-
-    if kind == "tg_list":
-        tg_list = payload["items"]
-        if act == "masslook":
-            status_msg = await callback.message.edit_text(f"Масслукинг: {len(tg_list)}...")
-            clean_targets = [x.lstrip("@") for x in tg_list]
-            asyncio.create_task(run_masslooking_process(callback.from_user, callback.message, clean_targets, status_msg))
-        elif act in ("mail_dm", "mail_ch"):
-            m_mode = "dm" if act == "mail_dm" else "channels"
-            pre_t = tg_list if m_mode == "dm" else [x.lstrip("@") for x in tg_list]
-            accs = get_shared_pool_accounts(preferred_owner_id=callback.from_user.id)
-            if not accs and not SYSTEM_SESSION_ENV:
-                await safe_edit_text(callback.message, "Причина: нет доступных аккаунтов в пуле.")
-                return
-            await state.update_data(mail_mode=m_mode, preloaded_targets=pre_t)
-            buttons = []
-            for r in accs[:20]:
-                lbl = format_account_display_name(r[1], r[4], r[5], r[6], r[7])
-                buttons.append([InlineKeyboardButton(text=lbl[:55], callback_data=f"mail_acc:{r[0]}")])
-            if SYSTEM_SESSION_ENV:
-                buttons.append([InlineKeyboardButton(text="Системный аккаунт", callback_data="mail_acc:0")])
-            buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
-            await safe_edit_text(callback.message, f"База: {len(pre_t)}\nВыберите аккаунт для старта:", reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-        elif act == "invite":
-            await state.update_data(preloaded_users=tg_list)
-            await state.set_state(InvitingSG.waiting_for_target_chat)
-            await safe_edit_text(callback.message, f"База: {len(tg_list)}\nОтправьте ссылку или @username целевого чата:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
-
-
-@dp.message(StateFilter(None), F.document)
-async def smart_auto_document_handler(message: types.Message):
-    if not await check_access(message):
-        return
-    fname = (message.document.file_name or "").lower()
-    if not fname.endswith((".txt", ".csv")):
-        return
-
-    fp = os.path.join(TEMP_PHOTOS_DIR, f"auto_doc_{message.from_user.id}_{int(time.time())}.txt")
-    if not await download_tg_file(message.document, destination=fp):
-        await message.answer("Причина: не удалось загрузить файл из Telegram.")
-        return
-    try:
-        with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-            raw_text = f.read()
-    finally:
-        if os.path.exists(fp):
-            try:
-                os.remove(fp)
-            except Exception:
-                pass
-
-    lines = [l.strip() for l in raw_text.splitlines() if l.strip()]
-    if not lines:
-        await message.answer("Файл пуст.")
-        return
-
-    req_key = f"ad_{message.from_user.id}_{int(time.time()) % 1000000}"
-
-    # 1. Проверка на VK-базу
-    has_vk_marker = ("vk.com/" in raw_text.lower() or "vk.ru/" in raw_text.lower() or any(re.match(r'^(id|club|public)\d+$', l, re.IGNORECASE) for l in lines[:10]))
-    if has_vk_marker:
-        vk_slugs = _extract_vk_slugs_from_text(raw_text)
-        if vk_slugs:
-            auto_pending_actions[req_key] = {"kind": "vk", "items": vk_slugs}
-            kb = InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text=f"Проверить профили VK ({len(vk_slugs)})", callback_data=f"auto_act:{req_key}:check")],
-                [InlineKeyboardButton(text=f"Спарсить друзей ({len(vk_slugs)})", callback_data=f"auto_act:{req_key}:friends")],
-                [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-            ])
-            await message.answer(f"Файл VK ({len(vk_slugs)} целей):", reply_markup=kb)
-            return
-
-    # 2. Проверка на номера телефонов
-    phones = _looks_like_phones(lines)
-    if phones:
-        auto_pending_actions[req_key] = {"kind": "phones", "raw": raw_text}
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"Найти в Telegram ({len(phones)} ном.)", callback_data=f"auto_act:{req_key}:phones")],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-        ])
-        await message.answer(f"Номера телефонов ({len(phones)}):", reply_markup=kb)
-        return
-
-    # 3. Проверка на Telegram список
-    tg_list = _extract_tg_list_from_text(raw_text)
-    if tg_list:
-        auto_pending_actions[req_key] = {"kind": "tg_list", "items": tg_list}
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Масслукинг сторис", callback_data=f"auto_act:{req_key}:masslook")],
-            [InlineKeyboardButton(text="Рассылка в ЛС", callback_data=f"auto_act:{req_key}:mail_dm")],
-            [InlineKeyboardButton(text="Рассылка в комменты каналов", callback_data=f"auto_act:{req_key}:mail_ch")],
-            [InlineKeyboardButton(text="Инвайтинг", callback_data=f"auto_act:{req_key}:invite")],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-        ])
-        await message.answer(f"База Telegram ({len(tg_list)}):", reply_markup=kb)
-
-
-@dp.message(StateFilter(None), F.text)
-async def smart_auto_text_handler(message: types.Message):
-    text = (message.text or "").strip()
-    if not text or text.startswith("/"):
-        return
-    if not await check_access(message):
-        return
-
-    text_low = text.lower()
-
-    # 1. Telegram Story (t.me/.../s/...)
-    if ("t.me/" in text_low or "telegram.me/" in text_low) and "/s/" in text_low:
-        m_st = re.search(r'https?://[^\s<>"]+', text)
-        story_url = m_st.group(0) if m_st else f"https://{text.lstrip('/')}"
-        await _run_general_video_download(message, story_url, is_tg_story=True)
-        return
-
-    # 2. VK-видео / клипы
-    if any(x in text_low for x in ("vk.com/", "vk.ru/", "vkvideo.ru/", "vk.me/")):
-        if re.search(r'(video|clip)-?\d+_\d+', text_low) or "vkvideo.ru/video" in text_low:
-            v_url = extract_supported_video_url(text)
-            if v_url:
-                await start_vk_video_download_flow(message, v_url)
-                return
-
-    # 3. Прочие поддерживаемые видео-домены (YouTube, TikTok, IG, Reddit и т.д.)
-    video_url = extract_supported_video_url(text)
-    if video_url and not any(x in video_url.lower() for x in ("vk.com/", "vk.ru/")):
-        await _run_general_video_download(message, video_url, is_tg_story=False)
-        return
-
-    # 4. VK профиль / группа / список друзей VK текстом
-    is_vk_text = (
-        any(x in text_low for x in ("vk.com/", "vk.ru/"))
-        or bool(re.search(r'(?m)^\s*(?:id|club|public)\d+\s*$', text_low))
-    )
-    if is_vk_text:
-        vk_slugs = _extract_vk_slugs_from_text(text)
-        if vk_slugs:
-            req_key = f"avk_{message.from_user.id}_{int(time.time()) % 1000000}"
-            auto_pending_actions[req_key] = {"kind": "vk", "items": vk_slugs}
-            if len(vk_slugs) == 1:
-                kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="Спарсить друзей / участников", callback_data=f"auto_act:{req_key}:friends")],
-                    [InlineKeyboardButton(text="Проверить профиль (онлайн, друзья, ЛС)", callback_data=f"auto_act:{req_key}:check")],
-                    [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-                ])
-                await message.answer(f"VK: <code>{html.escape(vk_slugs[0])}</code>", reply_markup=kb, parse_mode="HTML")
-            else:
-                kb = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text=f"Проверить профили ({len(vk_slugs)})", callback_data=f"auto_act:{req_key}:check")],
-                    [InlineKeyboardButton(text=f"Спарсить друзей со всех ({len(vk_slugs)})", callback_data=f"auto_act:{req_key}:friends")],
-                    [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-                ])
-                await message.answer(f"VK целей: {len(vk_slugs)}", reply_markup=kb)
-            return
-
-    lines = [l.strip() for l in text.splitlines() if l.strip()]
-
-    # 5. Номера телефонов текстом
-    phones = _looks_like_phones(lines)
-    if phones:
-        req_key = f"aph_{message.from_user.id}_{int(time.time()) % 1000000}"
-        auto_pending_actions[req_key] = {"kind": "phones", "raw": text}
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text=f"Найти в Telegram ({len(phones)})", callback_data=f"auto_act:{req_key}:phones")],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-        ])
-        await message.answer(f"Номера ({len(phones)}):", reply_markup=kb)
-        return
-
-    # 6. Одиночная ссылка Telegram -> сразу сбор комментариев/участников/подарков
-    if len(lines) == 1 and (
-        text_low.startswith(("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "telegram.me/", "@", "+"))
-    ):
-        await show_comments_mode_prompt(message, message.from_user.id, text)
-        return
-
-    # 7. Список Telegram юзернеймов / ссылок (2+ строк)
-    tg_list = _extract_tg_list_from_text(text)
-    if len(tg_list) >= 2:
-        req_key = f"atg_{message.from_user.id}_{int(time.time()) % 1000000}"
-        auto_pending_actions[req_key] = {"kind": "tg_list", "items": tg_list}
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="Масслукинг сторис", callback_data=f"auto_act:{req_key}:masslook")],
-            [InlineKeyboardButton(text="Рассылка в ЛС", callback_data=f"auto_act:{req_key}:mail_dm")],
-            [InlineKeyboardButton(text="Рассылка в комменты каналов", callback_data=f"auto_act:{req_key}:mail_ch")],
-            [InlineKeyboardButton(text="Инвайтинг", callback_data=f"auto_act:{req_key}:invite")],
-            [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
-        ])
-        await message.answer(f"Список Telegram ({len(tg_list)}):", reply_markup=kb)
 
 
 # =========================================================
@@ -6996,7 +5849,7 @@ async def main():
     except Exception as e:
         print(f"[main] startup check error: {e}")
 
-    print(f"Бот @{BOT_USERNAME} запущен.")
+    print(f"Бот @{BOT_USERNAME} успешно запущен.")
     try:
         await dp.start_polling(bot)
     finally:
