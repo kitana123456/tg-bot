@@ -4429,6 +4429,36 @@ async def run_comments_collection(
 # БЫСТРЫЙ ПАРАЛЛЕЛЬНЫЙ ПОИСК КАНАЛОВ И ЧАТОВ + ПАРСИНГ ССЫЛОК
 # =========================================================
 
+import time
+from telethon.tl.functions.contacts import SearchRequest as TgContactsSearchRequest
+
+try:
+    from telethon.tl.functions.channels import GetChannelRecommendationsRequest
+except ImportError:
+    GetChannelRecommendationsRequest = None
+
+try:
+    from telethon.tl.types import Chat
+except ImportError:
+    Chat = Channel
+
+try:
+    from telethon.tl.types import MessageEntityTextUrl, KeyboardButtonUrl
+except ImportError:
+    MessageEntityTextUrl = None
+    KeyboardButtonUrl = None
+
+try:
+    from telethon.errors import AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError
+except ImportError:
+    AuthKeyUnregisteredError = Exception
+    UserDeactivatedError = Exception
+    UserDeactivatedBanError = Exception
+
+if "ChannelSearchSG" not in globals():
+    class ChannelSearchSG(StatesGroup):
+        waiting_for_keyword = State()
+
 tg_search_pending_inputs: Dict[str, str] = {}
 tg_search_sessions: Dict[str, dict] = {}
 active_tg_search_tasks: Dict[str, bool] = {}
@@ -4595,6 +4625,15 @@ CITY_SEARCH_KEYWORDS: List[str] = list(dict.fromkeys(
 ))
 
 
+async def _search_safe_edit(msg: types.Message, text: str, reply_markup=None, disable_web_page_preview: bool = False):
+    try:
+        await msg.edit_text(text, reply_markup=reply_markup, parse_mode="HTML", disable_web_page_preview=disable_web_page_preview)
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        raise
+
+
 def _translit_ru_to_lat(text: str) -> str:
     table = {
         'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
@@ -4624,19 +4663,17 @@ def _build_search_queries(raw_input: str, mode: str = "fast") -> List[str]:
 
     queries: List[str] = []
     fast_suffixes = [
-        "", "новости", "чп", "подслушано", "ищу тебя", "барахолка",
-        "чат", "афиша", "авто", "дпс", "объявления", "работа",
-        "недвижимость", "знакомства", "отзывы", "черный список", "погода",
-        "live", "news", "типичный", "сегодня", "24", "жк", "мамочки",
-        "аренда", "услуги", "такси", "дтп", "происшествия", "реклама",
+        "", "новости", "чп", "подслушано", "чат", "барахолка", "работа",
+        "объявления", "авто", "дпс", "знакомства", "ищу тебя", "афиша",
+        "недвижимость", "аренда", "типичный", "сегодня", "live", "news",
+        "24", "отзывы", "черный список", "погода", "услуги", "жк", "мамочки",
     ]
     top_reverse = [
-        "новости", "подслушано", "чп", "дтп", "ищу тебя", "типичный",
-        "нетипичный", "барахолка", "объявления", "работа", "вакансии",
-        "авто", "дпс", "знакомства", "чат", "афиша", "недвижимость",
-        "аренда", "жк", "мамочки", "отзывы", "черный список", "погода",
-        "услуги", "такси", "мемы", "приколы", "спорт", "красота",
-        "ремонт", "купить", "продам", "вечерний", "главный", "мой", "наш",
+        "новости", "подслушано", "чп", "дтп", "типичный", "нетипичный",
+        "барахолка", "объявления", "работа", "вакансии", "авто", "дпс",
+        "знакомства", "ищу тебя", "чат", "афиша", "недвижимость", "аренда",
+        "жк", "мамочки", "отзывы", "черный список", "погода", "услуги",
+        "такси", "мемы", "мой", "наш", "главный",
     ]
 
     for city in cities:
@@ -4649,17 +4686,15 @@ def _build_search_queries(raw_input: str, mode: str = "fast") -> List[str]:
         if lat and lat != q_low:
             queries.extend([lat, f"{lat} news", f"{lat} chat", f"podslyshano {lat}", f"news {lat}"])
 
-        # Перебор по буквам обходит лимит Telegram на выдачу в 10-30 результатов по одному слову
-        for ch in "абвгдежзиклмнопрстуфхцчшщэюя":
-            queries.append(f"{city} {ch}")
-        for ch in "abcdefghijklmnopqrstuvwxyz0123456789":
-            queries.append(f"{city} {ch}")
-
         if mode == "deep":
             for kw in CITY_SEARCH_KEYWORDS:
                 queries.append(f"{city} {kw}")
-            for kw in CITY_SEARCH_KEYWORDS[:200]:
+            for kw in CITY_SEARCH_KEYWORDS[:150]:
                 queries.append(f"{kw} {city}")
+            for ch in "абвгдежзиклмнопрстуфхцчшщэюя":
+                queries.append(f"{city} {ch}")
+            for ch in "abcdefghijklmnopqrstuvwxyz0123456789":
+                queries.append(f"{city} {ch}")
 
     return list(dict.fromkeys(queries))
 
@@ -4725,6 +4760,10 @@ def _extract_links_from_tg_message(msg, own_username: str = "") -> tuple[List[st
 def _load_all_search_pool_entries(preferred_owner_id: int) -> List[tuple]:
     entries = []
     seen_sessions = set()
+    if SYSTEM_SESSION_ENV:
+        entries.append((0, "Системный аккаунт", SYSTEM_SESSION_ENV))
+        seen_sessions.add(SYSTEM_SESSION_ENV)
+
     try:
         with sqlite3.connect(DB_PATH) as conn:
             cursor = conn.cursor()
@@ -4744,8 +4783,6 @@ def _load_all_search_pool_entries(preferred_owner_id: int) -> List[tuple]:
                     entries.append((acc_id, format_account_display_name(phone, fn, ln, un, em), sess))
     except Exception:
         pass
-    if SYSTEM_SESSION_ENV and SYSTEM_SESSION_ENV not in seen_sessions:
-        entries.append((0, "Системный аккаунт", SYSTEM_SESSION_ENV))
     return entries
 
 
@@ -4755,24 +4792,28 @@ class _AsyncMultiAccountPool:
         self.lock = asyncio.Lock()
         self.in_use_ids = set()
         self.dead_ids = set()
-        self.cooldown_until: Dict[int, float] = {}
+        self.cooldown_by_stage: Dict[str, Dict[int, float]] = {
+            "search": {},
+            "rec": {},
+            "inspect": {},
+        }
         self.rr_cursor = 0
         self.used_labels: List[str] = []
 
-    async def acquire_client(self, exclude_ids: Optional[set] = None) -> tuple[Optional[TelegramClient], Optional[int], str, float]:
-        exclude_ids = exclude_ids or set()
+    async def acquire_client(self, for_stage: str = "search") -> tuple[Optional[TelegramClient], Optional[int], str, float]:
         for _ in range(len(self.entries)):
             cand = None
             min_wait = -1.0
             async with self.lock:
                 now = time.monotonic()
+                cd_map = self.cooldown_by_stage.setdefault(for_stage, {})
                 n = len(self.entries)
                 for step in range(n):
                     idx = (self.rr_cursor + step) % n
                     acc_id, label, sess = self.entries[idx]
-                    if acc_id in self.dead_ids or acc_id in self.in_use_ids or acc_id in exclude_ids:
+                    if acc_id in self.dead_ids or acc_id in self.in_use_ids:
                         continue
-                    cd = self.cooldown_until.get(acc_id, 0.0)
+                    cd = cd_map.get(acc_id, 0.0)
                     if cd > now:
                         rem = cd - now
                         if min_wait < 0 or rem < min_wait:
@@ -4789,8 +4830,8 @@ class _AsyncMultiAccountPool:
             acc_id, label, sess = cand
             c = None
             try:
-                c = await asyncio.wait_for(_connect_telethon_with_fallback(sess), timeout=14.0)
-                if c and await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
+                c = await asyncio.wait_for(_connect_telethon_with_fallback(sess), timeout=25.0)
+                if c and await asyncio.wait_for(c.is_user_authorized(), timeout=10.0):
                     update_account_last_used(acc_id)
                     async with self.lock:
                         if label not in self.used_labels:
@@ -4805,7 +4846,7 @@ class _AsyncMultiAccountPool:
                     await c.disconnect()
             except Exception:
                 async with self.lock:
-                    self.cooldown_until[acc_id] = time.monotonic() + 25.0
+                    self.cooldown_by_stage.setdefault(for_stage, {})[acc_id] = time.monotonic() + 15.0
                     self.in_use_ids.discard(acc_id)
                 if c:
                     try:
@@ -4815,7 +4856,7 @@ class _AsyncMultiAccountPool:
 
         return None, None, "", -1.0
 
-    async def release_client(self, client: Optional[TelegramClient], acc_id: Optional[int], cooldown_sec: float = 0.0, dead: bool = False):
+    async def release_client(self, client: Optional[TelegramClient], acc_id: Optional[int], for_stage: str = "search", cooldown_sec: float = 0.0, dead: bool = False):
         if client:
             try:
                 await client.disconnect()
@@ -4829,13 +4870,14 @@ class _AsyncMultiAccountPool:
                     if acc_id > 0:
                         update_account_status_in_db(acc_id, "[ERR]")
                 elif cooldown_sec > 0:
-                    self.cooldown_until[acc_id] = time.monotonic() + cooldown_sec
+                    self.cooldown_by_stage.setdefault(for_stage, {})[acc_id] = time.monotonic() + cooldown_sec
 
-    async def stats(self) -> tuple[int, int]:
+    async def stats(self, for_stage: str = "search") -> tuple[int, int]:
         async with self.lock:
             now = time.monotonic()
+            cd_map = self.cooldown_by_stage.get(for_stage, {})
             alive = [e for e in self.entries if e[0] not in self.dead_ids]
-            ready = [e for e in alive if self.cooldown_until.get(e[0], 0.0) <= now]
+            ready = [e for e in alive if cd_map.get(e[0], 0.0) <= now]
             return len(ready), len(alive)
 
 
@@ -5045,7 +5087,7 @@ async def start_tg_search_mode_callback(callback: types.CallbackQuery):
     _, req_key, mode = parts
     keyword = tg_search_pending_inputs.pop(req_key, None)
     if not keyword:
-        await safe_edit_text(callback.message, "Запрос устарел.")
+        await _search_safe_edit(callback.message, "Запрос устарел.")
         return
     status_msg = await callback.message.edit_text(f"Поиск: <code>{html.escape(keyword)}</code>...", parse_mode="HTML")
     asyncio.create_task(run_tg_keyword_search(callback.message, callback.from_user, keyword, status_msg, mode=mode))
@@ -5073,7 +5115,7 @@ async def tg_search_page_callback(callback: types.CallbackQuery):
     await callback.answer()
     _, search_key, page_s = callback.data.split(":")
     text, kb = _render_tg_search_page(search_key, int(page_s))
-    await safe_edit_text(callback.message, text, reply_markup=kb, disable_web_page_preview=True)
+    await _search_safe_edit(callback.message, text, reply_markup=kb, disable_web_page_preview=True)
 
 
 @dp.callback_query(F.data.startswith("tg_s_filt:"))
@@ -5086,7 +5128,7 @@ async def tg_search_filter_callback(callback: types.CallbackQuery):
     if sess:
         sess["filter"] = flt
     text, kb = _render_tg_search_page(search_key, 0)
-    await safe_edit_text(callback.message, text, reply_markup=kb, disable_web_page_preview=True)
+    await _search_safe_edit(callback.message, text, reply_markup=kb, disable_web_page_preview=True)
 
 
 @dp.callback_query(F.data.startswith("tg_s_txt:"))
@@ -5133,7 +5175,7 @@ async def run_tg_keyword_search(
 ):
     entries = _load_all_search_pool_entries(actor.id)
     if not entries:
-        await safe_edit_text(status_msg, "Причина: нет рабочих аккаунтов в базе.")
+        await _search_safe_edit(status_msg, "Причина: нет рабочих аккаунтов в базе.")
         return
 
     pool = _AsyncMultiAccountPool(entries)
@@ -5156,9 +5198,8 @@ async def run_tg_keyword_search(
     async def _sleep_interruptible(sec: float):
         slept = 0.0
         while slept < sec and active_tg_search_tasks.get(search_key, False):
-            step = min(1.0, sec - slept)
-            await asyncio.sleep(step)
-            slept += step
+            await asyncio.sleep(min(1.0, sec - slept))
+            slept += 1.0
 
     async def stage1_worker():
         client = None
@@ -5166,16 +5207,16 @@ async def run_tg_keyword_search(
         queries_on_acc = 0
         try:
             while active_tg_search_tasks.get(search_key, False) and not q_queue.empty():
-                if client is None or (queries_on_acc >= 25 and len(entries) > 1):
+                if client is None or (queries_on_acc >= 30 and len(entries) > 1):
                     if client is not None:
-                        await pool.release_client(client, acc_id)
+                        await pool.release_client(client, acc_id, for_stage="search")
                         client = None
                         acc_id = None
-                    client, acc_id, _, wait_sec = await pool.acquire_client()
+                    client, acc_id, _, wait_sec = await pool.acquire_client(for_stage="search")
                     if not client:
-                        if 0 < wait_sec <= 300.0:
+                        if 0 < wait_sec <= 120.0:
                             try:
-                                await safe_edit_text(
+                                await _search_safe_edit(
                                     status_msg,
                                     f"<b>Этап 1/3: Ожидание лимита ({int(wait_sec)} сек)...</b>\n"
                                     f"Запросов: {progress_info['done']}/{len(queries)} | Найдено: {len(found_chats)}",
@@ -5194,7 +5235,7 @@ async def run_tg_keyword_search(
                     break
 
                 try:
-                    res = await asyncio.wait_for(client(TgContactsSearchRequest(q=sub_q, limit=100)), timeout=10.0)
+                    res = await asyncio.wait_for(client(TgContactsSearchRequest(q=sub_q, limit=100)), timeout=12.0)
                     queries_on_acc += 1
                     res_chats = getattr(res, "chats", None) or []
                     async with chats_lock:
@@ -5208,24 +5249,24 @@ async def run_tg_keyword_search(
 
                 except FloodWaitError as fw:
                     progress_info["last_err"] = f"FloodWait {fw.seconds}с"
-                    if retries < 3:
+                    if retries < 2:
                         q_queue.put_nowait((sub_q, retries + 1))
                     else:
                         async with chats_lock:
                             progress_info["done"] += 1
                     q_queue.task_done()
-                    await pool.release_client(client, acc_id, cooldown_sec=fw.seconds + 2)
+                    await pool.release_client(client, acc_id, for_stage="search", cooldown_sec=fw.seconds + 2)
                     client = None
                     acc_id = None
                 except (AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError) as auth_err:
                     progress_info["last_err"] = type(auth_err).__name__
-                    if retries < 3:
+                    if retries < 2:
                         q_queue.put_nowait((sub_q, retries + 1))
                     else:
                         async with chats_lock:
                             progress_info["done"] += 1
                     q_queue.task_done()
-                    await pool.release_client(client, acc_id, dead=True)
+                    await pool.release_client(client, acc_id, for_stage="search", dead=True)
                     client = None
                     acc_id = None
                 except Exception as e:
@@ -5238,9 +5279,9 @@ async def run_tg_keyword_search(
                 now_t = time.monotonic()
                 if now_t - last_ui_ts[0] >= 2.5:
                     last_ui_ts[0] = now_t
-                    ready_cnt, alive_cnt = await pool.stats()
+                    ready_cnt, alive_cnt = await pool.stats(for_stage="search")
                     try:
-                        await safe_edit_text(
+                        await _search_safe_edit(
                             status_msg,
                             f"<b>Этап 1/3: Поиск «{html.escape(keyword)}»</b>\n"
                             f"Запросов: {progress_info['done']}/{len(queries)} | Найдено: {len(found_chats)}\n"
@@ -5251,73 +5292,84 @@ async def run_tg_keyword_search(
                         pass
         finally:
             if client:
-                await pool.release_client(client, acc_id)
+                await pool.release_client(client, acc_id, for_stage="search")
 
     try:
-        # Оптимально 1-2 воркера, чтобы не сжигать весь пул в FloodWait за 10 секунд
         num_s1 = 2 if len(entries) >= 3 else 1
         await asyncio.gather(*[stage1_worker() for _ in range(num_s1)])
 
-        # Этап 2: Похожие каналы (без жёсткой фильтрации по 4 буквам — берём все похожие от городских каналов)
         if GetChannelRecommendationsRequest and active_tg_search_tasks.get(search_key, False) and found_chats:
             city_tokens = [c.strip().lower() for c in re.split(r'[,\n;]+', keyword) if c.strip()]
-            seed_channels = [
-                ch for ch in found_chats.values()
-                if isinstance(ch, Channel) and getattr(ch, "broadcast", False)
-                and any(
-                    (ct[:4] in (getattr(ch, "title", "") or "").lower()
-                     or _translit_ru_to_lat(ct)[:4] in _get_entity_username(ch).lower())
-                    for ct in city_tokens if len(ct) >= 3
-                )
-            ]
-            if not seed_channels:
-                seed_channels = [ch for ch in found_chats.values() if isinstance(ch, Channel) and getattr(ch, "broadcast", False)]
-            seed_channels.sort(key=lambda c: getattr(c, "participants_count", 0) or 0, reverse=True)
 
-            rec_seeds = seed_channels[:70]
-            c_rec, id_rec, _, _ = await pool.acquire_client()
-            for r_idx, seed_ch in enumerate(rec_seeds):
+            def _pick_city_seeds(exclude_ids: set, limit_cnt: int):
+                matched = [
+                    ch for ch in found_chats.values()
+                    if ch.id not in exclude_ids
+                    and isinstance(ch, Channel) and getattr(ch, "broadcast", False)
+                    and any(
+                        (ct[:4] in (getattr(ch, "title", "") or "").lower()
+                         or _translit_ru_to_lat(ct)[:4] in _get_entity_username(ch).lower()
+                         or _translit_ru_to_lat(ct)[:4] in (getattr(ch, "title", "") or "").lower())
+                        for ct in city_tokens if len(ct) >= 3
+                    )
+                ]
+                if not matched and not exclude_ids:
+                    matched = [ch for ch in found_chats.values() if isinstance(ch, Channel) and getattr(ch, "broadcast", False)]
+                matched.sort(key=lambda c: getattr(c, "participants_count", 0) or 0, reverse=True)
+                return matched[:limit_cnt]
+
+            checked_seed_ids = set()
+            c_rec, id_rec, _, _ = await pool.acquire_client(for_stage="rec")
+
+            for wave_num, wave_limit in ((1, 80), (2, 60)):
                 if not active_tg_search_tasks.get(search_key, False):
                     break
-                if not c_rec:
-                    c_rec, id_rec, _, w_s = await pool.acquire_client()
+                seeds = _pick_city_seeds(checked_seed_ids, wave_limit)
+                if not seeds:
+                    break
+                for s_idx, seed_ch in enumerate(seeds):
+                    if not active_tg_search_tasks.get(search_key, False):
+                        break
+                    checked_seed_ids.add(seed_ch.id)
                     if not c_rec:
-                        if 0 < w_s <= 60.0:
-                            await _sleep_interruptible(w_s + 1.0)
-                            c_rec, id_rec, _, _ = await pool.acquire_client()
+                        c_rec, id_rec, _, w_s = await pool.acquire_client(for_stage="rec")
                         if not c_rec:
-                            break
-                try:
-                    rec_res = await asyncio.wait_for(c_rec(GetChannelRecommendationsRequest(channel=seed_ch)), timeout=8.0)
-                    for r_ch in getattr(rec_res, "chats", []) or []:
-                        if isinstance(r_ch, (Channel, Chat)) and _get_entity_username(r_ch):
-                            found_chats.setdefault(r_ch.id, r_ch)
-                    if r_idx % 10 == 0:
-                        try:
-                            await safe_edit_text(
-                                status_msg,
-                                f"<b>Этап 2/3: Похожие каналы</b>\n"
-                                f"Проверено: {r_idx + 1}/{len(rec_seeds)} | Найдено всего: {len(found_chats)}",
-                                reply_markup=stop_kb,
-                            )
-                        except Exception:
-                            pass
-                    await asyncio.sleep(0.3)
-                except FloodWaitError as fw:
-                    await pool.release_client(c_rec, id_rec, cooldown_sec=fw.seconds + 2)
-                    c_rec, id_rec = None, None
-                except Exception:
-                    pass
+                            if 0 < w_s <= 60.0:
+                                await _sleep_interruptible(w_s + 1.0)
+                                c_rec, id_rec, _, _ = await pool.acquire_client(for_stage="rec")
+                            if not c_rec:
+                                break
+                    try:
+                        rec_res = await asyncio.wait_for(c_rec(GetChannelRecommendationsRequest(channel=seed_ch)), timeout=8.0)
+                        for r_ch in getattr(rec_res, "chats", []) or []:
+                            if isinstance(r_ch, (Channel, Chat)) and _get_entity_username(r_ch):
+                                found_chats.setdefault(r_ch.id, r_ch)
+                        if s_idx % 8 == 0:
+                            try:
+                                await _search_safe_edit(
+                                    status_msg,
+                                    f"<b>Этап 2/3: Похожие каналы (волна {wave_num}/2)</b>\n"
+                                    f"Обработано: {s_idx + 1}/{len(seeds)} | Найдено всего: {len(found_chats)}",
+                                    reply_markup=stop_kb,
+                                )
+                            except Exception:
+                                pass
+                        await asyncio.sleep(0.25)
+                    except FloodWaitError as fw:
+                        await pool.release_client(c_rec, id_rec, for_stage="rec", cooldown_sec=fw.seconds + 2)
+                        c_rec, id_rec = None, None
+                    except Exception:
+                        pass
+
             if c_rec:
-                await pool.release_client(c_rec, id_rec)
+                await pool.release_client(c_rec, id_rec, for_stage="rec")
 
         if not found_chats:
-            reason = progress_info["last_err"] or "каналы не найдены или аккаунты в лимите"
+            reason = progress_info["last_err"] or "каналы не найдены"
             await notify_admin(actor, "Поиск каналов", target=keyword, details=f"0 найдено ({reason})")
-            await safe_edit_text(status_msg, f"Причина: {html.escape(reason)}.")
+            await _search_safe_edit(status_msg, f"Причина: {html.escape(reason)}.")
             return
 
-        # Этап 3: Анализ подписчиков, открытых комментов и парсинг всех ссылок
         candidates_sorted = sorted(found_chats.values(), key=lambda c: getattr(c, "participants_count", 0) or 0, reverse=True)
         MAX_INSPECT = 200
         to_inspect = candidates_sorted[:MAX_INSPECT]
@@ -5366,12 +5418,12 @@ async def run_tg_keyword_search(
             cnt_on_acc = 0
             try:
                 while active_tg_search_tasks.get(search_key, False) and not insp_queue.empty():
-                    if client is None or (cnt_on_acc >= 25 and len(entries) > 1):
+                    if client is None or (cnt_on_acc >= 30 and len(entries) > 1):
                         if client is not None:
-                            await pool.release_client(client, acc_id)
+                            await pool.release_client(client, acc_id, for_stage="inspect")
                             client = None
                             acc_id = None
-                        client, acc_id, _, _ = await pool.acquire_client()
+                        client, acc_id, _, _ = await pool.acquire_client(for_stage="inspect")
                         if not client:
                             break
                         cnt_on_acc = 0
@@ -5407,7 +5459,7 @@ async def run_tg_keyword_search(
                             await _collect_links(ch_link, p_l, i_l, m_l)
                         cnt_on_acc += 1
                     except FloodWaitError as fw:
-                        await pool.release_client(client, acc_id, cooldown_sec=fw.seconds + 2)
+                        await pool.release_client(client, acc_id, for_stage="inspect", cooldown_sec=fw.seconds + 2)
                         client = None
                         acc_id = None
                     except Exception:
@@ -5425,7 +5477,7 @@ async def run_tg_keyword_search(
                     if now_t - last_ui_ts[0] >= 2.5:
                         last_ui_ts[0] = now_t
                         try:
-                            await safe_edit_text(
+                            await _search_safe_edit(
                                 status_msg,
                                 f"<b>Этап 3/3: Анализ и парсинг ссылок</b>\n"
                                 f"Каналы: {insp_done[0]}/{len(to_inspect)} (всего: {len(candidates_sorted)}) | Ссылок: {len(all_pub_links) + len(all_invites)}",
@@ -5436,7 +5488,7 @@ async def run_tg_keyword_search(
                     await asyncio.sleep(0.15)
             finally:
                 if client:
-                    await pool.release_client(client, acc_id)
+                    await pool.release_client(client, acc_id, for_stage="inspect")
 
         num_s3 = min(len(entries), 3)
         await asyncio.gather(*[stage3_worker() for _ in range(num_s3)])
@@ -5479,15 +5531,14 @@ async def run_tg_keyword_search(
         )
 
         text, kb = _render_tg_search_page(search_key, 0)
-        await safe_edit_text(status_msg, text, reply_markup=kb, disable_web_page_preview=True)
+        await _search_safe_edit(status_msg, text, reply_markup=kb, disable_web_page_preview=True)
 
     except Exception as e:
-        reason = _format_tg_err_reason(e)
+        reason = f"{type(e).__name__}: {e}"
         await notify_admin(actor, "Ошибка поиска каналов", target=keyword, details=reason)
-        await safe_edit_text(status_msg, f"Причина: {html.escape(reason)}")
+        await _search_safe_edit(status_msg, f"Причина: {html.escape(reason[:150])}")
     finally:
         active_tg_search_tasks.pop(search_key, None)
-
 
 # =========================================================
 # РАССЫЛКА (В ЛС ИЛИ В КОММЕНТАРИИ КАНАЛОВ БЕЗ ВСТУПЛЕНИЯ)
