@@ -4426,10 +4426,38 @@ async def run_comments_collection(
                 pass
 
 # =========================================================
-# ПОИСК КАНАЛОВ И ЧАТОВ ПО ГОРОДУ / БАЗЕ КЛЮЧЕЙ + ПАРСИНГ ССЫЛОК
+# ПОИСК КАНАЛОВ И ЧАТОВ ПО ГОРОДУ / БАЗЕ КЛЮЧЕЙ + КЭШ + ПАРСИНГ ССЫЛОК
 # =========================================================
 
+import time
 from telethon.tl.functions.contacts import SearchRequest as TgContactsSearchRequest
+
+try:
+    from telethon.tl.functions.channels import GetChannelRecommendationsRequest
+except ImportError:
+    GetChannelRecommendationsRequest = None
+
+try:
+    from telethon.tl.types import Chat
+except ImportError:
+    Chat = Channel
+
+try:
+    from telethon.tl.types import MessageEntityTextUrl, KeyboardButtonUrl
+except ImportError:
+    MessageEntityTextUrl = None
+    KeyboardButtonUrl = None
+
+try:
+    from telethon.errors import AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError
+except ImportError:
+    AuthKeyUnregisteredError = Exception
+    UserDeactivatedError = Exception
+    UserDeactivatedBanError = Exception
+
+if "ChannelSearchSG" not in globals():
+    class ChannelSearchSG(StatesGroup):
+        waiting_for_keyword = State()
 
 tg_search_pending_inputs: Dict[str, str] = {}
 tg_search_sessions: Dict[str, dict] = {}
@@ -4525,12 +4553,154 @@ online, 24/7, пресса, медиа, репортер,
 офисный планктон, айти, программисты, фрилансеры, мамочки, декрет, яжемать, отцы, папы, пенсионеры,
 котики, собачки, зверушки, приют, потерянные животные, пропала собака, пропал кот, рыбалка, охота,
 грибы, дача, огород, рецепты, кулинария, жратва, шаурма, кофе, пиво, бар, ночная жизнь, туса, движ,
-отрыв, кач, чилл, кайф, релакс, флекс, хайп, тренд
+отрыв, кач, чилл, кайф, релакс, флекс, хайп, тренд,
+жилой комплекс, тсж, осмд, управляющая компания, ук, консьерж, вахтер, старший по дому, правление дома,
+совет дома, шлагбаум, паркинг, подземный паркинг, машиноместо, кладовка, колясочная, велосипедная, лифт,
+грузовой лифт, домофон, умный дом, видеонаблюдение, охрана дома, кпп жк, пропуск, ключи от квартиры,
+приемка квартиры, застройщик, дольщики, обманутые дольщики, корпус, секция, литер, башня,
+очередь строительства, сдача дома, ввод в эксплуатацию, котлован, стройплощадка, прораб, отделка,
+черновая отделка, чистовая отделка, дизайн интерьера, планировка, перепланировка, балкон, лоджия, терраса,
+панорамные окна, счетчики, показания счетчиков, квитанция, платежка, коммуналка, тарифы жкх,
+капитальный ремонт, отопительный сезон, котельная, бойлерная, генератор, инвертор, экофлоу,
+резервное питание, осмос, фильтр воды, вентиляция, кондиционер, шумные соседи, закон о тишине,
+выгул собак, дог френдли, детская площадка, спортплощадка, воркаут зона, озеленение, субботник,
+благоустройство, двор без машин, гостевая парковка, чат жильцов, соседи онлайн, барахолка района,
+соседи помогают, подслушано в жк, мамочки района, новости жк, объявления жк, инфочат дома, флудилка жк,
+таунхаус, коттеджный поселок, дуплекс, пентхаус, студия, апартаменты, урбан квартал, сити парк,
+комфорт класс, бизнес класс,
+семья, семейный блог, родители, осознанное родительство, беременность, будущие мамы, роды, роддом,
+партнерские роды, выписка, новорожденные, груднички, гв, прикорм, педиатрия, развитие детей, логопед,
+детский психолог, няня, бебиситтер, детский сад, садик, ясли, частный сад, кружки для детей,
+детские секции, детские лагеря, подростки, подготовка к школе, игрушки, коляски, автокресла,
+детская одежда, подгузники, детские праздники, аниматоры, аквагрим, кенди бар, шарики, фотозона,
+свадьба, невеста, свадебный организатор, декор свадьбы, ведущий, тамада, банкет, юбилей, корпоратив,
+ивенты, домашние питомцы, ветеринар, ветклиника, зоомагазин, корма для животных, груминг, стрижка собак,
+передержка, зоотакси, выставка собак, в добрые руки, отдам котенка, отдам щенка, потеряшки животные,
+кинологи, дрессировка, аквариумистика, террариум, попугаи, грызуны, домоводство, лайфхаки для дома,
+расхламление, организация пространства, минимализм, флайледи, пятновыведение, стирка, глажка,
+клининг советы, домашняя кухня, выпечка, кондитер, торты на заказ, десерты, пп рецепты, веган,
+вегетарианство, сыроедение, без глютена, мангал, шашлыки, гриль, заготовки на зиму, консервация,
+сыроварение, самогоноварение, виноделие, чайная церемония, кофейня,
+бишкек, bishkek, фрунзе, ош, osh, манас, джалал-абад, жалал-абад, каракол, токмок, узген, озгон,
+балыкчы, кара-балта, кара балта, кызыл-кия, кызыл кия, нарын, базар-коргон, талас, кант, таш-кумыр,
+майлуу-суу, кадамжай, кара-суу, кара суу, раззаков, исфана, баткен, чолпон-ата, чолпон ата,
+кочкор-ата, ноокат, токтогул, кара-куль, айдаркен, каинды, кемин, кок-жангак, орловка, сулюкта,
+шопоков, иссык-куль, иссык куль, ысык-көл, чуй, чуйская область, ошская область, баткенская область,
+нарынская область, таласская область, джалал-абадская область, иссык-кульская область, сокулук,
+беловодское, аламудун, аламидин, лебединовка, аларча, джал, восток-5, тунгуч, кок-жар, арча-бешик,
+новопавловка, ак-орго, ак-ордо, аламедин, орто-сай, чапаева, бостери, тамчы, булан-соготту, каджы-сай,
+тамга, барскоон, тюп, жети-огуз, джети-огуз, теплоключенка, ат-башы, кочкор, чаек, суусамыр,
+арсланбоб, алай, гульча, ноокен, сузак, ала-бука, чаткал, тогуз-торо, аксы, кербен, лейлек,
+кызыл-аскер, маевка, пригородное, степное, таш-добо,
+казахстан, kazakhstan, астана, astana, нур-султан, алматы, almaty, алмата, шымкент, shymkent, чимкент,
+караганда, karaganda, актобе, тараз, павлодар, усть-каменогорск, оскемен, семей, семипалатинск, атырау,
+костанай, кызылорда, уральск, орал, петропавловск, актау, темиртау, туркестан, кокшетау, талдыкорган,
+экибастуз, рудный, жезказган, жанаозен, балхаш, сатпаев, кентау, каскелен, кунаев, конаев, капчагай,
+капшагай, талгар, есик, алатау, жетыген, косшы, байконур, щучинск, бурабай, боровое, степногорск,
+риддер, сарань, шахтинск, аксу, арыс, житикара, лисаковск, аркалык, кульсары, бейнеу, хромтау,
+кандыагаш, шу, аягоз, алтай, зыряновск, зайсан, шардара, сарыагаш, жетысай, ленгер, жаркент, ушарал,
+сарканд, атбасар, макинск, ерейментау, абай, аягуз, шемонаиха, серебрянск, курчатов, аксай,
+каркаралинск, аральск, казалинск, байсерке, отеген батыр, узынагаш, каргалы, жангала, махамбет,
+индерборский, мерке, кордай, сарыкемер, байзак, акмолинская область, алматинская область, абайская область,
+атырауская область, жамбылская область, карагандинская область, костанайская область, кызылординская область,
+мангистауская область, павлодарская область, туркестанская область, улытау, жетысу, вко, зко, ско, юко,
+медеу, алмалы, бостандык, ауэзовский, наурызбай, турксиб, алатауский, есиль, сарыарка, байконурский,
+нура, казыбек би, абайский, левый берег астана, правый берег астана, экспо астана, орбита алматы, тастак,
+саяхат, аксай алматы, микрорайоны алматы, михайловка караганда, пришахтинск, майкудук, сортировка караганда,
+жилгородок атырау, балыкши, авангард, мкр актау, казгу, кимэп, кбту, ну,
+узбекистан, ташкент, tashkent, тошкент, самарканд, samarkand, бухара, bukhara, бухоро, наманган,
+андижан, andijan, фергана, fergana, фаргона, нукус, nukus, карши, qarshi, коканд, маргилан, термез,
+termiz, джизак, jizzax, навои, navoi, ургенч, urgench, ангрен, чирчик, алмалык, бекабад, шахрисабз,
+хива, khiva, гулистан, денау, зарафшан, чуст, асака, кувасай, касан, каттакурган, ургут, гиждуван,
+турткуль, беруни, ходжели, янгиюль, газалкент, чарвак, чимган, бельдерсай, паркент, бука, янгиер,
+ширин, пахтакор, кибрай, зангиата, келес, мубарек, каган, кунград, муйнак, риштан, кува, ханка,
+чиланзар, юнусабад, мирзо улугбек, якасарай, мирабод, шайхантахур, сергели, яшнабад, алмазар, учтепа,
+бектемир, янгихаёт, куйлюк, олой, ц1, ц5, ц6, дархан, максима горького, сквер, каракалпакстан,
+ташкентская область, самаркандская область, ферганская область, андижанская область,
+наманганская область, кашкадарья, сурхандарья, хорезм, сырдарья
 """
 
 CITY_SEARCH_KEYWORDS: List[str] = list(dict.fromkeys(
     k.strip() for k in _RAW_CITY_KEYWORDS.replace("\n", " ").split(",") if k.strip()
 ))
+
+
+# =========================================================
+# БАЗА ДАННЫХ КЭША ПОИСКА КАНАЛОВ
+# =========================================================
+
+def _ensure_tg_search_cache_table():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tg_search_cache (
+                norm_query TEXT PRIMARY KEY,
+                query_display TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                data_json TEXT NOT NULL,
+                items_count INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+
+
+def _normalize_search_cache_key(raw_query: str) -> str:
+    return " ".join(raw_query.strip().lower().split())
+
+
+def _load_tg_search_cache(raw_query: str) -> Optional[dict]:
+    norm_q = _normalize_search_cache_key(raw_query)
+    if not norm_q:
+        return None
+    try:
+        _ensure_tg_search_cache_table()
+        with sqlite3.connect(DB_PATH) as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT query_display, mode, data_json, updated_at FROM tg_search_cache WHERE norm_query = ?",
+                (norm_q,),
+            )
+            row = cursor.fetchone()
+            if not row:
+                return None
+            q_disp, mode, data_json, updated_at = row
+            payload = json.loads(data_json)
+            payload["query"] = q_disp
+            payload["mode"] = mode
+            payload["updated_at"] = updated_at
+            return payload
+    except Exception as e:
+        print(f"[tg_search_cache load] {e}")
+        return None
+
+
+def _save_tg_search_cache(raw_query: str, mode: str, sess: dict):
+    norm_q = _normalize_search_cache_key(raw_query)
+    if not norm_q:
+        return
+    try:
+        _ensure_tg_search_cache_table()
+        payload = {
+            "items": sess.get("items", []),
+            "all_parsed_pub_links": sess.get("all_parsed_pub_links", []),
+            "all_parsed_invites": sess.get("all_parsed_invites", []),
+            "all_parsed_mentions": sess.get("all_parsed_mentions", []),
+            "source_link_pairs": sess.get("source_link_pairs", []),
+        }
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("""
+                INSERT INTO tg_search_cache (norm_query, query_display, mode, data_json, items_count, updated_at)
+                VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(norm_query) DO UPDATE SET
+                    query_display = excluded.query_display,
+                    mode = excluded.mode,
+                    data_json = excluded.data_json,
+                    items_count = excluded.items_count,
+                    updated_at = CURRENT_TIMESTAMP
+            """, (norm_q, raw_query.strip(), mode, json.dumps(payload, ensure_ascii=False), len(payload["items"])))
+            conn.commit()
+    except Exception as e:
+        print(f"[tg_search_cache save] {e}")
 
 
 def _translit_ru_to_lat(text: str) -> str:
@@ -4690,13 +4860,13 @@ class _SearchPoolRotator:
     async def _connect_entry(self, entry: tuple) -> Optional[TelegramClient]:
         acc_id, _, sess = entry
         try:
-            client = await asyncio.wait_for(_connect_telethon_with_fallback(sess), timeout=18.0)
+            client = await asyncio.wait_for(_connect_telethon_with_fallback(sess), timeout=16.0)
         except Exception:
             client = None
         if not client:
             return None
         try:
-            authorized = await asyncio.wait_for(client.is_user_authorized(), timeout=10.0)
+            authorized = await asyncio.wait_for(client.is_user_authorized(), timeout=8.0)
             if not authorized:
                 if acc_id > 0:
                     update_account_status_in_db(acc_id, "[ERR]")
@@ -4774,7 +4944,7 @@ class _SearchPoolRotator:
                     self.queries_on_current = 0
                     return c, 0.0
                 else:
-                    self.cooldown_until[acc_id] = now + 30.0
+                    self.cooldown_until[acc_id] = now + 20.0
 
             if min_wait is not None and min_wait <= max_wait_sec and attempt_round == 0:
                 return None, min_wait
@@ -4790,6 +4960,8 @@ def _filter_tg_search_items(items: List[dict], flt: str) -> List[dict]:
         return [x for x in items if x["is_chat"]]
     if flt == "open_comments":
         return [x for x in items if (not x["is_chat"]) and x["comments_open"]]
+    if flt == "closed_comments":
+        return [x for x in items if (not x["is_chat"]) and (not x["comments_open"])]
     return items
 
 
@@ -4817,6 +4989,7 @@ def _render_tg_search_page(search_key: str, page: int = 0) -> tuple[str, InlineK
     cnt_ch = sum(1 for x in all_items if not x["is_chat"])
     cnt_chat = sum(1 for x in all_items if x["is_chat"])
     cnt_open = sum(1 for x in all_items if (not x["is_chat"]) and x["comments_open"])
+    cnt_closed = sum(1 for x in all_items if (not x["is_chat"]) and (not x["comments_open"]))
     parsed_links_cnt = len(sess.get("all_parsed_pub_links", [])) + len(sess.get("all_parsed_invites", []))
 
     flt_titles = {
@@ -4824,10 +4997,15 @@ def _render_tg_search_page(search_key: str, page: int = 0) -> tuple[str, InlineK
         "channels": "Только каналы",
         "chats": "Только чаты",
         "open_comments": "С открытыми комментариями",
+        "closed_comments": "С закрытыми комментариями",
     }
 
+    cache_note = ""
+    if sess.get("from_cache") and sess.get("updated_at"):
+        cache_note = f"\nБаза (обновлено: {format_datetime(sess['updated_at'])})"
+
     lines = [
-        f"<b>Поиск:</b> <code>{html.escape(sess['query'])}</code>",
+        f"<b>Поиск:</b> <code>{html.escape(sess['query'])}</code>{cache_note}",
         f"Фильтр: <b>{flt_titles.get(flt, 'Все')}</b> | Найдено: <b>{total}</b> | Стр. <b>{page + 1}/{total_pages}</b>",
         f"Спарсено доп. ссылок из постов/био: <b>{parsed_links_cnt}</b>\n",
     ]
@@ -4848,26 +5026,41 @@ def _render_tg_search_page(search_key: str, page: int = 0) -> tuple[str, InlineK
             )
 
     nav_row = []
+    if page >= 5:
+        nav_row.append(InlineKeyboardButton(text="<< -5", callback_data=f"tg_s_page:{search_key}:{page - 5}"))
+    elif page > 0:
+        nav_row.append(InlineKeyboardButton(text="<< 1", callback_data=f"tg_s_page:{search_key}:0"))
     if page > 0:
-        nav_row.append(InlineKeyboardButton(text="<< Назад", callback_data=f"tg_s_page:{search_key}:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text="Назад", callback_data=f"tg_s_page:{search_key}:{page - 1}"))
     nav_row.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="tg_s_noop"))
     if page < total_pages - 1:
-        nav_row.append(InlineKeyboardButton(text="Вперед >>", callback_data=f"tg_s_page:{search_key}:{page + 1}"))
+        nav_row.append(InlineKeyboardButton(text="Вперед", callback_data=f"tg_s_page:{search_key}:{page + 1}"))
+    if page + 5 < total_pages:
+        nav_row.append(InlineKeyboardButton(text="+5 >>", callback_data=f"tg_s_page:{search_key}:{page + 5}"))
+    elif page < total_pages - 1:
+        nav_row.append(InlineKeyboardButton(text=f"{total_pages} >>", callback_data=f"tg_s_page:{search_key}:{total_pages - 1}"))
 
     kb_rows = []
     if total > per_page:
         kb_rows.append(nav_row)
 
     kb_rows.append([
-        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'all' else ''}Все ({cnt_all})", callback_data=f"tg_s_filt:{search_key}:all"),
-        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'channels' else ''}Каналы ({cnt_ch})", callback_data=f"tg_s_filt:{search_key}:channels"),
+        InlineKeyboardButton(text=f"{'[x] ' if flt == 'all' else ''}Все ({cnt_all})", callback_data=f"tg_s_filt:{search_key}:all"),
+        InlineKeyboardButton(text=f"{'[x] ' if flt == 'channels' else ''}Каналы ({cnt_ch})", callback_data=f"tg_s_filt:{search_key}:channels"),
     ])
     kb_rows.append([
-        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'chats' else ''}Чаты ({cnt_chat})", callback_data=f"tg_s_filt:{search_key}:chats"),
-        InlineKeyboardButton(text=f"{'[✓] ' if flt == 'open_comments' else ''}Откр. комм ({cnt_open})", callback_data=f"tg_s_filt:{search_key}:open_comments"),
+        InlineKeyboardButton(text=f"{'[x] ' if flt == 'chats' else ''}Чаты ({cnt_chat})", callback_data=f"tg_s_filt:{search_key}:chats"),
+        InlineKeyboardButton(text=f"{'[x] ' if flt == 'open_comments' else ''}Откр. комм ({cnt_open})", callback_data=f"tg_s_filt:{search_key}:open_comments"),
     ])
     kb_rows.append([
-        InlineKeyboardButton(text="📥 Скачать .txt (всё)", callback_data=f"tg_s_txt:{search_key}"),
+        InlineKeyboardButton(text=f"{'[x] ' if flt == 'closed_comments' else ''}Закр. комм ({cnt_closed})", callback_data=f"tg_s_filt:{search_key}:closed_comments"),
+    ])
+    kb_rows.append([
+        InlineKeyboardButton(text="Скачать .txt", callback_data=f"tg_s_txt:{search_key}"),
+        InlineKeyboardButton(text="Только ссылки .txt", callback_data=f"tg_s_links:{search_key}"),
+    ])
+    kb_rows.append([
+        InlineKeyboardButton(text="Обновить поиск", callback_data=f"tg_s_refresh:{search_key}"),
         InlineKeyboardButton(text="Новый поиск", callback_data="menu:tg_search"),
     ])
     kb_rows.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
@@ -4875,8 +5068,11 @@ def _render_tg_search_page(search_key: str, page: int = 0) -> tuple[str, InlineK
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
-def _build_tg_search_txt(sess: dict, flt: str = "all") -> str:
+def _build_tg_search_txt(sess: dict, flt: str = "all", links_only: bool = False) -> str:
     filtered = _filter_tg_search_items(sess["items"], flt)
+    if links_only:
+        return "\n".join(x["link"] for x in filtered)
+
     pub_links = sess.get("all_parsed_pub_links", [])
     inv_links = sess.get("all_parsed_invites", [])
     mentions = sess.get("all_parsed_mentions", [])
@@ -4938,6 +5134,17 @@ def _build_tg_search_txt(sess: dict, flt: str = "all") -> str:
     return "\n".join(out_lines)
 
 
+def _prompt_tg_search_modes(keyword: str, user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    req_key = f"sp_{user_id}_{int(time.time()) % 1000000}"
+    tg_search_pending_inputs[req_key] = keyword
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Быстрый поиск (~30 ключей)", callback_data=f"tg_s_start:{req_key}:fast")],
+        [InlineKeyboardButton(text=f"Глубокий поиск ({len(CITY_SEARCH_KEYWORDS)} ключей)", callback_data=f"tg_s_start:{req_key}:deep")],
+        [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
+    ])
+    return f"<b>Запрос:</b> <code>{html.escape(keyword)}</code>\n\nВыберите режим поиска:", kb
+
+
 @dp.callback_query(F.data == "menu:tg_search")
 async def start_tg_channel_search(callback: types.CallbackQuery, state: FSMContext):
     await state.clear()
@@ -4947,9 +5154,7 @@ async def start_tg_channel_search(callback: types.CallbackQuery, state: FSMConte
     await state.set_state(ChannelSearchSG.waiting_for_keyword)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     await callback.message.answer(
-        "<b>🔍 Поиск каналов и чатов Telegram</b>\n\n"
-        "Введите <b>город</b> (или несколько через запятую, например: <code>Брянск</code> или <code>Брянск, Курск</code>) "
-        "либо любое ключевое слово:",
+        "<b>Поиск каналов и чатов</b>\n\nВведите город (или несколько через запятую) либо ключевое слово:",
         reply_markup=kb,
         parse_mode="HTML",
     )
@@ -4966,21 +5171,42 @@ async def process_tg_search_keyword(message: types.Message, state: FSMContext):
         return
     await state.clear()
 
-    req_key = f"sp_{message.from_user.id}_{int(datetime.now().timestamp())}"
-    tg_search_pending_inputs[req_key] = keyword
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⚡ Быстрый поиск (~30 ключей)", callback_data=f"tg_s_start:{req_key}:fast")],
-        [InlineKeyboardButton(text=f"🔥 Глубокий поиск ({len(CITY_SEARCH_KEYWORDS)} ключей)", callback_data=f"tg_s_start:{req_key}:deep")],
-        [InlineKeyboardButton(text="Отмена", callback_data="menu:close")],
-    ])
-    await message.answer(
-        f"<b>Запрос:</b> <code>{html.escape(keyword)}</code>\n\n"
-        "Выберите режим поиска:\n"
-        "• <b>Быстрый</b> — основные городские форматы + рекомендации + парсинг ссылок из постов.\n"
-        f"• <b>Глубокий</b> — прогон по всей базе ({len(CITY_SEARCH_KEYWORDS)} ключей: новости, чп, подслушано, ищу тебя, чс, барахолка, авто, мемы и т.д.) с автоматической ротацией всех аккаунтов из базы + парсингом всех ссылок из постов и био.",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
+    cached = _load_tg_search_cache(keyword)
+    if cached and cached.get("items"):
+        search_key = f"s_{message.from_user.id}_{int(time.time()) % 100000}"
+        tg_search_sessions[search_key] = {
+            "query": cached["query"],
+            "owner_id": message.from_user.id,
+            "items": cached["items"],
+            "all_parsed_pub_links": cached.get("all_parsed_pub_links", []),
+            "all_parsed_invites": cached.get("all_parsed_invites", []),
+            "all_parsed_mentions": cached.get("all_parsed_mentions", []),
+            "source_link_pairs": cached.get("source_link_pairs", []),
+            "filter": "all",
+            "page": 0,
+            "from_cache": True,
+            "updated_at": cached.get("updated_at", ""),
+        }
+        text, kb = _render_tg_search_page(search_key, 0)
+        await message.answer(text, reply_markup=kb, parse_mode="HTML", disable_web_page_preview=True)
+        return
+
+    text, kb = _prompt_tg_search_modes(keyword, message.from_user.id)
+    await message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("tg_s_refresh:"))
+async def tg_search_refresh_callback(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+    await callback.answer()
+    search_key = callback.data.split(":", 1)[1]
+    sess = tg_search_sessions.get(search_key)
+    if not sess:
+        await callback.message.answer("Запрос устарел. Начните новый поиск.")
+        return
+    text, kb = _prompt_tg_search_modes(sess["query"], callback.from_user.id)
+    await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("tg_s_start:"))
@@ -4994,10 +5220,10 @@ async def start_tg_search_mode_callback(callback: types.CallbackQuery):
     _, req_key, mode = parts
     keyword = tg_search_pending_inputs.pop(req_key, None)
     if not keyword:
-        await callback.message.edit_text("Запрос устарел. Нажмите «Поиск каналов/чатов» заново.")
+        await callback.message.edit_text("Запрос устарел.")
         return
     status_msg = await callback.message.edit_text(
-        f"Подготовка пула аккаунтов и запуск поиска ({'глубокий' if mode == 'deep' else 'быстрый'}) по запросу <code>{html.escape(keyword)}</code>...",
+        f"Запуск поиска ({'глубокий' if mode == 'deep' else 'быстрый'}) по запросу <code>{html.escape(keyword)}</code>...",
         parse_mode="HTML",
     )
     asyncio.create_task(run_tg_keyword_search(callback.message, callback.from_user, keyword, status_msg, mode=mode))
@@ -5008,7 +5234,7 @@ async def stop_tg_channel_search_callback(callback: types.CallbackQuery):
     task_key = callback.data.split(":", 1)[1]
     if task_key in active_tg_search_tasks:
         active_tg_search_tasks[task_key] = False
-        await callback.answer("Останавливаю и выгружаю всё найденное...", show_alert=True)
+        await callback.answer("Останавливаю и выгружаю...", show_alert=True)
     else:
         await callback.answer("Поиск уже завершён")
 
@@ -5059,13 +5285,33 @@ async def tg_search_export_txt_callback(callback: types.CallbackQuery):
         return
 
     flt = sess.get("filter", "all")
-    txt_data = _build_tg_search_txt(sess, flt=flt)
-    doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"search_{search_key}.txt")
+    txt_data = _build_tg_search_txt(sess, flt=flt, links_only=False)
+    doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"search_{flt}_{search_key}.txt")
     await callback.message.answer_document(
         doc,
-        caption=f"Выгрузка по запросу <b>{html.escape(sess['query'])}</b>",
+        caption=f"Выгрузка по запросу <b>{html.escape(sess['query'])}</b> ({flt})",
         parse_mode="HTML",
     )
+
+
+@dp.callback_query(F.data.startswith("tg_s_links:"))
+async def tg_search_export_links_callback(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+    await callback.answer()
+    search_key = callback.data.split(":", 1)[1]
+    sess = tg_search_sessions.get(search_key)
+    if not sess or not sess["items"]:
+        await callback.answer("Нет данных для выгрузки", show_alert=True)
+        return
+
+    flt = sess.get("filter", "all")
+    txt_data = _build_tg_search_txt(sess, flt=flt, links_only=True)
+    if not txt_data.strip():
+        await callback.answer("По фильтру пусто", show_alert=True)
+        return
+    doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"links_{flt}_{search_key}.txt")
+    await callback.message.answer_document(doc, caption=f"Только ссылки ({flt})")
 
 
 async def run_tg_keyword_search(
@@ -5081,10 +5327,10 @@ async def run_tg_keyword_search(
         return
 
     rotator = _SearchPoolRotator(entries)
-    search_key = f"s_{actor.id}_{int(datetime.now().timestamp())}"
+    search_key = f"s_{actor.id}_{int(time.time()) % 100000}"
     active_tg_search_tasks[search_key] = True
     stop_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="⏹ Стоп и выгрузить найденное", callback_data=f"stop_tg_search:{search_key}")]
+        [InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_tg_search:{search_key}")]
     ])
 
     queries = _build_search_queries(keyword, mode=mode)
@@ -5093,8 +5339,8 @@ async def run_tg_keyword_search(
     last_acc_id: Optional[int] = None
     last_acc_label: str = "Нет"
 
-    ROTATE_EVERY_QUERIES = 12
-    EMPTY_STREAK_ROTATE = 10
+    ROTATE_EVERY_QUERIES = 18
+    EMPTY_STREAK_ROTATE = 12
 
     try:
         empty_streak = 0
@@ -5111,7 +5357,7 @@ async def run_tg_keyword_search(
                 if wait_sec > 0:
                     try:
                         await status_msg.edit_text(
-                            f"<b>Этап 1/3: Ожидание отката лимитов Telegram ({int(wait_sec)} сек)...</b>\n"
+                            f"<b>Этап 1/3: Ожидание отката лимитов ({int(wait_sec)} сек)...</b>\n"
                             f"Найдено каналов/чатов: <b>{len(found_chats)}</b>",
                             reply_markup=stop_kb,
                             parse_mode="HTML",
@@ -5130,7 +5376,7 @@ async def run_tg_keyword_search(
 
             sub_q = queries[q_idx]
             try:
-                res = await asyncio.wait_for(client(TgContactsSearchRequest(q=sub_q, limit=100)), timeout=15.0)
+                res = await asyncio.wait_for(client(TgContactsSearchRequest(q=sub_q, limit=100)), timeout=10.0)
                 rotator.queries_on_current += 1
                 added_here = 0
                 for ch in (getattr(res, "chats", None) or []):
@@ -5175,7 +5421,7 @@ async def run_tg_keyword_search(
                 ready_cnt, alive_cnt = rotator.active_pool_stats()
                 try:
                     await status_msg.edit_text(
-                        f"<b>Этап 1/3: Глобальный поиск «{html.escape(keyword)}»</b>\n\n"
+                        f"<b>Этап 1/3: Поиск «{html.escape(keyword)}»</b>\n\n"
                         f"Запросов: <b>{q_idx} / {len(queries)}</b>\n"
                         f"Найдено каналов/чатов: <b>{len(found_chats)}</b>\n"
                         f"Аккаунт: <code>{html.escape(rotator.acc_label)}</code>\n"
@@ -5186,7 +5432,7 @@ async def run_tg_keyword_search(
                 except Exception:
                     pass
 
-            await asyncio.sleep(random.uniform(0.65, 1.15) if len(entries) > 1 else random.uniform(1.1, 1.6))
+            await asyncio.sleep(random.uniform(0.35, 0.65) if len(entries) > 1 else random.uniform(0.65, 0.95))
 
         if GetChannelRecommendationsRequest and active_tg_search_tasks.get(search_key, False) and found_chats:
             city_tokens = [c.strip().lower() for c in re.split(r'[,\n;]+', keyword) if c.strip()]
@@ -5195,14 +5441,14 @@ async def run_tg_keyword_search(
                 if isinstance(ch, Channel) and getattr(ch, "broadcast", False)
             ]
             seed_channels.sort(key=lambda c: getattr(c, "participants_count", 0) or 0, reverse=True)
-            for seed_ch in seed_channels[:25]:
+            for seed_ch in seed_channels[:30]:
                 if not active_tg_search_tasks.get(search_key, False):
                     break
                 client, _ = await rotator.ensure_client(force_rotate=False, max_wait_sec=15.0)
                 if not client:
                     break
                 try:
-                    rec_res = await asyncio.wait_for(client(GetChannelRecommendationsRequest(channel=seed_ch)), timeout=12.0)
+                    rec_res = await asyncio.wait_for(client(GetChannelRecommendationsRequest(channel=seed_ch)), timeout=8.0)
                     for r_ch in getattr(rec_res, "chats", []) or []:
                         if isinstance(r_ch, (Channel, Chat)):
                             r_un = _get_entity_username(r_ch)
@@ -5216,7 +5462,7 @@ async def run_tg_keyword_search(
                             )
                             if matches_city or len(city_tokens) == 0:
                                 found_chats.setdefault(r_ch.id, r_ch)
-                    await asyncio.sleep(0.45)
+                    await asyncio.sleep(0.25)
                 except FloodWaitError as fw:
                     rotator.mark_current_cooldown(fw.seconds)
                 except Exception:
@@ -5232,8 +5478,7 @@ async def run_tg_keyword_search(
                 acc_id=last_acc_id,
             )
             await status_msg.edit_text(
-                f"По запросу <b>{html.escape(keyword)}</b> публичных каналов/чатов не найдено.\n"
-                "<i>Проверьте, что в базе есть живые аккаунты и рабочие прокси.</i>",
+                f"По запросу <b>{html.escape(keyword)}</b> публичных каналов/чатов не найдено.",
                 parse_mode="HTML",
             )
             return
@@ -5307,11 +5552,11 @@ async def run_tg_keyword_search(
                     })
                 break
 
-            client, _ = await rotator.ensure_client(force_rotate=(c_idx > 0 and c_idx % 20 == 0 and len(entries) > 1), max_wait_sec=20.0)
+            client, _ = await rotator.ensure_client(force_rotate=(c_idx > 0 and c_idx % 25 == 0 and len(entries) > 1), max_wait_sec=20.0)
             if client:
                 try:
                     if isinstance(ch, Channel):
-                        full_res = await asyncio.wait_for(client(GetFullChannelRequest(ch)), timeout=10.0)
+                        full_res = await asyncio.wait_for(client(GetFullChannelRequest(ch)), timeout=8.0)
                         full_chat = full_res.full_chat
                         subs = int(getattr(full_chat, "participants_count", 0) or subs)
                         comments_open = bool(getattr(full_chat, "linked_chat_id", None))
@@ -5323,7 +5568,7 @@ async def run_tg_keyword_search(
                             contacts_str = ", ".join(c_list[:3])
 
                     try:
-                        async for msg_item in client.iter_messages(ch, limit=20):
+                        async for msg_item in client.iter_messages(ch, limit=10):
                             if not active_tg_search_tasks.get(search_key, False):
                                 break
                             p_l, i_l, m_l = _extract_links_from_tg_message(msg_item, own_username=un)
@@ -5354,15 +5599,15 @@ async def run_tg_keyword_search(
                 last_ui_ts = now_ts
                 try:
                     await status_msg.edit_text(
-                        f"<b>Этап 3/3: Парсинг подписчиков и всех ссылок из постов...</b>\n\n"
-                        f"Обработано каналов: <b>{c_idx + 1} / {len(to_inspect)}</b> (всего найдено: {len(candidates_sorted)})\n"
-                        f"Спарсено ссылок (t.me / инвайты): <b>{len(all_pub_links) + len(all_invites)}</b>",
+                        f"<b>Этап 3/3: Парсинг подписчиков и ссылок...</b>\n\n"
+                        f"Обработано: <b>{c_idx + 1} / {len(to_inspect)}</b> (всего: {len(candidates_sorted)})\n"
+                        f"Спарсено ссылок: <b>{len(all_pub_links) + len(all_invites)}</b>",
                         reply_markup=stop_kb,
                         parse_mode="HTML",
                     )
                 except Exception:
                     pass
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.08)
 
         if active_tg_search_tasks.get(search_key, False):
             for rem_ch in rest_channels:
@@ -5381,7 +5626,7 @@ async def run_tg_keyword_search(
                 })
 
         items.sort(key=lambda x: x["subs"], reverse=True)
-        tg_search_sessions[search_key] = {
+        sess_obj = {
             "query": keyword,
             "owner_id": actor.id,
             "items": items,
@@ -5391,14 +5636,18 @@ async def run_tg_keyword_search(
             "source_link_pairs": source_link_pairs,
             "filter": "all",
             "page": 0,
+            "from_cache": False,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }
+        tg_search_sessions[search_key] = sess_obj
+        _save_tg_search_cache(keyword, mode, sess_obj)
 
         await notify_admin(
             actor,
             "Поиск каналов/чатов",
             target=f"{keyword} ({mode})",
             account_label=", ".join(used_acc_labels[:3]) if used_acc_labels else last_acc_label,
-            details=f"Каналов/чатов: {len(items)} | Ссылок из постов/био: {len(all_pub_links) + len(all_invites)}",
+            details=f"Каналов/чатов: {len(items)} | Ссылок: {len(all_pub_links) + len(all_invites)}",
             acc_id=last_acc_id,
         )
 
@@ -5410,9 +5659,8 @@ async def run_tg_keyword_search(
         await message_target.answer_document(
             doc,
             caption=(
-                f"<b>Полная выгрузка по запросу «{html.escape(keyword)}»</b>\n"
-                f"Каналов/чатов: <b>{len(items)}</b>\n"
-                f"Ссылок из постов/био: <b>{len(all_pub_links)}</b> | Инвайтов: <b>{len(all_invites)}</b> | Контактов: <b>{len(all_mentions)}</b>"
+                f"<b>Выгрузка «{html.escape(keyword)}»</b>\n"
+                f"Каналов/чатов: <b>{len(items)}</b> | Ссылок: <b>{len(all_pub_links)}</b> | Инвайтов: <b>{len(all_invites)}</b>"
             ),
             parse_mode="HTML",
         )
@@ -5426,7 +5674,6 @@ async def run_tg_keyword_search(
     finally:
         active_tg_search_tasks.pop(search_key, None)
         await rotator.close_current()
-
 
 # =========================================================
 # РАССЫЛКА (В ЛС ИЛИ В КОММЕНТАРИИ КАНАЛОВ БЕЗ ВСТУПЛЕНИЯ)
