@@ -390,13 +390,15 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
     LAST_TG_DL_ERR = ""
     errors = []
     file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
+    is_photo = isinstance(file_obj, types.PhotoSize)
 
-    try:
-        await bot.download(file_obj, destination=destination)
-        if os.path.exists(destination) and os.path.getsize(destination) > 0:
-            return True
-    except Exception as e:
-        errors.append(f"bot.download: {type(e).__name__}: {e}")
+    if not LOCAL_SERVER_URL:
+        try:
+            await bot.download(file_obj, destination=destination)
+            if os.path.exists(destination) and os.path.getsize(destination) > 0:
+                return True
+        except Exception as e:
+            errors.append(f"bot.download: {type(e).__name__}: {e}")
 
     try:
         file_info = await bot.get_file(file_id)
@@ -441,7 +443,7 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
                     except Exception as e:
                         errors.append(f"local: {type(e).__name__}: {e}")
 
-        if remote_path:
+        if remote_path and not LOCAL_SERVER_URL:
             official_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{remote_path}"
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as sess:
                 try:
@@ -459,12 +461,70 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
     except Exception as e:
         errors.append(f"get_file: {type(e).__name__}: {e}")
 
+    # Фоллбек через MTProto (для локального Bot API в режиме --local на Railway)
+    client = None
+    should_disconnect = False
+    try:
+        client, should_disconnect = await get_parser_client(ADMIN_ID)
+        if client:
+            me = await client.get_me()
+            bot_un = BOT_USERNAME or (await bot.get_me()).username
+            if me and bot_un:
+                target_uid = me.id
+                nonce = f"dl_{int(datetime.now().timestamp())}_{random.randint(1000, 9999)}"
+
+                async def _send_to_acc():
+                    if is_photo:
+                        return await bot.send_photo(target_uid, photo=file_id, caption=nonce, disable_notification=True)
+                    try:
+                        return await bot.send_document(target_uid, document=file_id, caption=nonce, disable_notification=True)
+                    except TelegramBadRequest:
+                        return await bot.send_photo(target_uid, photo=file_id, caption=nonce, disable_notification=True)
+
+                sent_msg = None
+                try:
+                    sent_msg = await _send_to_acc()
+                except Exception:
+                    await client.send_message(bot_un, "/start")
+                    await asyncio.sleep(0.8)
+                    sent_msg = await _send_to_acc()
+
+                if sent_msg:
+                    for _ in range(3):
+                        await asyncio.sleep(0.7)
+                        msgs = await client.get_messages(bot_un, limit=6)
+                        for m in msgs:
+                            m_txt = (getattr(m, "raw_text", None) or getattr(m, "message", None) or "")
+                            if nonce in m_txt and getattr(m, "media", None):
+                                dl_path = await client.download_media(m, file=destination)
+                                if dl_path and os.path.exists(dl_path) and dl_path != destination:
+                                    shutil.move(dl_path, destination)
+                                try:
+                                    await bot.delete_message(target_uid, sent_msg.message_id)
+                                except Exception:
+                                    pass
+                                if os.path.exists(destination) and os.path.getsize(destination) > 0:
+                                    return True
+                    try:
+                        await bot.delete_message(target_uid, sent_msg.message_id)
+                    except Exception:
+                        pass
+        else:
+            errors.append("mtproto_dl: нет рабочего аккаунта в пуле")
+    except Exception as e:
+        errors.append(f"mtproto_dl: {type(e).__name__}: {e}")
+    finally:
+        if should_disconnect and client:
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
     ok = os.path.exists(destination) and os.path.getsize(destination) > 0
     if not ok:
         LAST_TG_DL_ERR = " | ".join(errors[-3:]) if errors else "файл пуст (0 байт)"
         print(f"[download_tg_file] FAIL: {LAST_TG_DL_ERR}")
     return ok
-
 # =========================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
 # =========================================================
