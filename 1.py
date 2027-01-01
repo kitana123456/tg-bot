@@ -1,3 +1,4 @@
+# === ЧАСТЬ 1/4 ===
 import asyncio
 import html
 import json
@@ -181,6 +182,9 @@ VK_COOKIES = os.getenv("VK_COOKIES", "")
 LOCAL_SERVER_URL = os.getenv("LOCAL_BOT_API_URL")
 POT_PROVIDER_URL = os.getenv("POT_PROVIDER_URL", "")
 
+if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
+    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в переменных окружения")
+
 MAX_ACCOUNTS_PER_USER = 50
 VK_TOKEN_DEAD_CODES = {4, 5, 10, 15, 17, 18, 27, 28, 29, 1114, 1116, 1117, 3610}
 
@@ -192,15 +196,15 @@ if LOCAL_SERVER_URL:
     bot_session.api = TelegramAPIServer.from_base(LOCAL_SERVER_URL)
 
 bot = Bot(token=BOT_TOKEN, session=bot_session)
-
-if not BOT_TOKEN or not API_ID or not API_HASH or not ADMIN_ID:
-    raise ValueError("Проверьте BOT_TOKEN, API_ID, API_HASH и ADMIN_ID в переменных окружения")
-
 dp = Dispatcher(storage=MemoryStorage())
 
 DB_PATH = os.getenv("DB_PATH", "accounts.db")
 TEMP_PHOTOS_DIR = os.getenv("TEMP_PHOTOS_DIR", "temp_photos")
+MAILING_MEDIA_DIR = os.getenv("MAILING_MEDIA_DIR", "mailing_media")
+BUSINESS_TEMP_DIR = os.getenv("BUSINESS_TEMP_DIR", "business_tmp")
+
 BOT_USERNAME = ""
+CAN_CONNECT_TO_BUSINESS: Optional[bool] = None
 VK_FIXED_PROXY_URL = None
 DEAD_PROXIES_SET = set()
 LAST_TG_DL_ERR = ""
@@ -208,6 +212,8 @@ LAST_TG_DL_ERR = ""
 if os.path.dirname(DB_PATH):
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(TEMP_PHOTOS_DIR, exist_ok=True)
+os.makedirs(MAILING_MEDIA_DIR, exist_ok=True)
+os.makedirs(BUSINESS_TEMP_DIR, exist_ok=True)
 
 _youtube_cookies_env = os.getenv("YOUTUBE_COOKIES", "")
 if _youtube_cookies_env and not os.path.exists("cookies.txt"):
@@ -221,8 +227,12 @@ active_mailing_tasks: Dict[int, bool] = {}
 paused_mailing_states: Dict[int, dict] = {}
 active_inviting_tasks: Dict[str, bool] = {}
 paused_inviting_states: Dict[str, dict] = {}
+active_comments_tasks: Dict[str, bool] = {}
+active_tg_search_tasks: Dict[str, bool] = {}
+active_tasks_meta: Dict[str, dict] = {}
 temp_auth_clients: Dict[int, dict] = {}
 auto_pending_actions: Dict[str, dict] = {}
+biz_autoreply_cooldowns: Dict[tuple, float] = {}
 
 # =========================================================
 # FSM СОСТОЯНИЯ
@@ -243,6 +253,7 @@ class MailingSG(StatesGroup):
     waiting_for_targets = State()
     waiting_for_text = State()
     waiting_for_media = State()
+    waiting_for_schedule = State()
     confirm = State()
 
 class InvitingSG(StatesGroup):
@@ -264,6 +275,12 @@ class ChannelSearchSG(StatesGroup):
 
 class VKParseSG(StatesGroup):
     waiting_for_target = State()
+
+class CleanBaseSG(StatesGroup):
+    waiting_for_input = State()
+
+class BusinessSettingsSG(StatesGroup):
+    waiting_for_autoreply_text = State()
 
 # =========================================================
 # РАБОТА С ПРОКСИ
@@ -385,12 +402,21 @@ def _extract_relative_path(remote_path: str) -> str:
     return "/".join(parts[-2:]) if len(parts) >= 2 else (parts[-1] if parts else "")
 
 
-async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str], destination: str) -> bool:
+async def download_tg_file(
+    file_obj: Union[types.Document, types.PhotoSize, types.Video, types.Voice, types.Audio, types.VideoNote, types.Animation, types.Sticker, str],
+    destination: str,
+) -> bool:
     global LAST_TG_DL_ERR
     LAST_TG_DL_ERR = ""
     errors = []
     file_id = file_obj.file_id if hasattr(file_obj, 'file_id') else str(file_obj)
     is_photo = isinstance(file_obj, types.PhotoSize)
+    is_video = isinstance(file_obj, types.Video)
+    is_voice = isinstance(file_obj, types.Voice)
+    is_audio = isinstance(file_obj, types.Audio)
+    is_video_note = isinstance(file_obj, types.VideoNote)
+    is_animation = isinstance(file_obj, types.Animation)
+    is_sticker = isinstance(file_obj, types.Sticker)
 
     if not LOCAL_SERVER_URL:
         try:
@@ -461,7 +487,7 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
     except Exception as e:
         errors.append(f"get_file: {type(e).__name__}: {e}")
 
-    # Фоллбек через MTProto (для локального Bot API в режиме --local на Railway)
+    # Фоллбек через MTProto (для локального Bot API в режиме --local)
     client = None
     should_disconnect = False
     try:
@@ -472,10 +498,23 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
             if me and bot_un:
                 target_uid = me.id
                 nonce = f"dl_{int(datetime.now().timestamp())}_{random.randint(1000, 9999)}"
+                has_caption = not (is_video_note or is_sticker)
 
                 async def _send_to_acc():
                     if is_photo:
                         return await bot.send_photo(target_uid, photo=file_id, caption=nonce, disable_notification=True)
+                    if is_video:
+                        return await bot.send_video(target_uid, video=file_id, caption=nonce, disable_notification=True)
+                    if is_voice:
+                        return await bot.send_voice(target_uid, voice=file_id, caption=nonce, disable_notification=True)
+                    if is_audio:
+                        return await bot.send_audio(target_uid, audio=file_id, caption=nonce, disable_notification=True)
+                    if is_animation:
+                        return await bot.send_animation(target_uid, animation=file_id, caption=nonce, disable_notification=True)
+                    if is_video_note:
+                        return await bot.send_video_note(target_uid, video_note=file_id, disable_notification=True)
+                    if is_sticker:
+                        return await bot.send_sticker(target_uid, sticker=file_id, disable_notification=True)
                     try:
                         return await bot.send_document(target_uid, document=file_id, caption=nonce, disable_notification=True)
                     except TelegramBadRequest:
@@ -495,7 +534,10 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
                         msgs = await client.get_messages(bot_un, limit=6)
                         for m in msgs:
                             m_txt = (getattr(m, "raw_text", None) or getattr(m, "message", None) or "")
-                            if nonce in m_txt and getattr(m, "media", None):
+                            matched = (nonce in m_txt) if has_caption else (getattr(m, "media", None) is not None and m.id == sent_msg.message_id)
+                            if not matched and not has_caption and getattr(m, "media", None):
+                                matched = True
+                            if matched and getattr(m, "media", None):
                                 dl_path = await client.download_media(m, file=destination)
                                 if dl_path and os.path.exists(dl_path) and dl_path != destination:
                                     shutil.move(dl_path, destination)
@@ -525,9 +567,25 @@ async def download_tg_file(file_obj: Union[types.Document, types.PhotoSize, str]
         LAST_TG_DL_ERR = " | ".join(errors[-3:]) if errors else "файл пуст (0 байт)"
         print(f"[download_tg_file] FAIL: {LAST_TG_DL_ERR}")
     return ok
+
 # =========================================================
-# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ И РЕЕСТР АКТИВНЫХ ЗАДАЧ
 # =========================================================
+
+def register_active_task(task_uid: str, kind: str, owner_id: int, title: str, stop_cb_data: str):
+    active_tasks_meta[task_uid] = {
+        "uid": task_uid,
+        "kind": kind,
+        "owner_id": owner_id,
+        "title": title,
+        "stop_cb": stop_cb_data,
+        "started_at": datetime.now().strftime("%H:%M:%S"),
+    }
+
+
+def unregister_active_task(task_uid: str):
+    active_tasks_meta.pop(task_uid, None)
+
 
 def get_vk_cookies_raw() -> str:
     if VK_COOKIES and VK_COOKIES.strip():
@@ -545,8 +603,11 @@ async def check_vk_proxy_at_startup():
     proxy_url = get_vk_proxy_url()
     ff_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     fp_ok = bool(_FFPROBE_BIN and (os.path.exists(_FFPROBE_BIN) or shutil.which("ffprobe")))
+    biz_status = "ВКЛ" if CAN_CONNECT_TO_BUSINESS else ("ВЫКЛ" if CAN_CONNECT_TO_BUSINESS is False else "неизвестно")
     lines = [
         "<b>Старт бота</b>",
+        f"Бот: @{html.escape(BOT_USERNAME or '-')}",
+        f"Бизнес-режим (Business Mode): <b>{biz_status}</b>",
         f"Прокси: <code>{html.escape(proxy_url or 'нет')}</code>",
         f"ffmpeg/ffprobe: {'OK' if ff_ok else 'НЕТ'} / {'OK' if fp_ok else 'НЕТ'}",
         f"cookies.txt: {'OK' if os.path.exists('cookies.txt') else 'НЕТ'} | POT: {'OK' if POT_PROVIDER_URL else 'НЕТ'}",
@@ -642,6 +703,47 @@ def normalize_phone_number(raw_str: str) -> Optional[str]:
     return None
 
 
+def _clean_tg_target_line(raw_line: str) -> str:
+    s = (raw_line or "").strip()
+    if not s:
+        return ""
+    s = s.split("|")[0].strip()
+    s = re.sub(r'\s+\[PRO\]\s*$', '', s, flags=re.IGNORECASE).strip()
+    if not s:
+        return ""
+    if s.lower().startswith("id:"):
+        m_id = re.match(r'^(id:\d+)', s, re.IGNORECASE)
+        return f"ID:{m_id.group(1)[3:]}" if m_id else s.split()[0]
+    return s.split()[0]
+
+
+def _format_tg_err_reason(e: Exception) -> str:
+    msg = str(e) or type(e).__name__
+    low = msg.lower()
+    if isinstance(e, (InviteHashInvalidError, InviteHashExpiredError)):
+        return "недействительная или истекшая инвайт-ссылка"
+    if isinstance(e, PeerFloodError) or "peerflood" in low:
+        return "спамблок на аккаунте (PeerFlood)"
+    if isinstance(e, FloodWaitError) or "flood" in low:
+        sec = getattr(e, "seconds", None)
+        return f"FloodWait {sec} сек" if sec else "ограничение флуда Telegram"
+    if isinstance(e, ChatAdminRequiredError) or "chat_admin_required" in low:
+        return "нет прав администратора в чате/канале"
+    if isinstance(e, ChatWriteForbiddenError) or "chat_write_forbidden" in low:
+        return "запрещено писать/добавлять без вступления"
+    if isinstance(e, ChannelPrivateError) or "channel is private" in low:
+        return "приватный канал или аккаунт заблокирован в нём"
+    if isinstance(e, UserBannedInChannelError):
+        return "аккаунт заблокирован в этом чате"
+    if isinstance(e, MsgIdInvalidError) or "cannot comment" in low or "msg_id_invalid" in low:
+        return "комментарии к посту отключены"
+    if "no user has" in low or "username not occupied" in low or "cannot find any entity" in low:
+        return "канал/пользователь с таким юзернеймом не найден"
+    if "nobody" in low or "privacy" in low:
+        return "ограничено настройками приватности"
+    return f"{type(e).__name__}: {msg[:120]}"
+
+
 async def fetch_telegram_login_code(client: TelegramClient) -> Optional[tuple[str, str]]:
     try:
         msgs = await client.get_messages(777000, limit=3)
@@ -658,7 +760,7 @@ async def fetch_telegram_login_code(client: TelegramClient) -> Optional[tuple[st
         return None
 
 # =========================================================
-# БАЗА ДАННЫХ
+# БАЗА ДАННЫХ (ОСНОВНАЯ + БИЗНЕС-АУДИТ)
 # =========================================================
 
 def init_db():
@@ -756,6 +858,211 @@ def init_db():
             cursor.execute("ALTER TABLE mailings ADD COLUMN mail_mode TEXT DEFAULT 'dm'")
 
         conn.commit()
+
+
+def init_business_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS business_connections (
+                conn_id TEXT PRIMARY KEY,
+                owner_id INTEGER NOT NULL,
+                user_chat_id INTEGER,
+                is_enabled INTEGER DEFAULT 1,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS business_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conn_id TEXT,
+                chat_id INTEGER,
+                message_id INTEGER,
+                sender_id INTEGER,
+                sender_name TEXT,
+                sender_username TEXT,
+                chat_title TEXT,
+                text TEXT,
+                media_type TEXT,
+                media_file_id TEXT,
+                media_path TEXT,
+                date INTEGER,
+                edit_date INTEGER,
+                deleted INTEGER DEFAULT 0,
+                UNIQUE(conn_id, chat_id, message_id)
+            )
+        """)
+        cursor.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='business_messages'")
+        row = cursor.fetchone()
+        if row and row[0] and "UNIQUE(chat_id, message_id)" in row[0].replace(" ", "").replace("UNIQUE(chat_id,message_id)", "UNIQUE(chat_id, message_id)"):
+            try:
+                cursor.execute("ALTER TABLE business_messages RENAME TO business_messages_old")
+                cursor.execute("""
+                    CREATE TABLE business_messages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        conn_id TEXT,
+                        chat_id INTEGER,
+                        message_id INTEGER,
+                        sender_id INTEGER,
+                        sender_name TEXT,
+                        sender_username TEXT,
+                        chat_title TEXT,
+                        text TEXT,
+                        media_type TEXT,
+                        media_file_id TEXT,
+                        media_path TEXT,
+                        date INTEGER,
+                        edit_date INTEGER,
+                        deleted INTEGER DEFAULT 0,
+                        UNIQUE(conn_id, chat_id, message_id)
+                    )
+                """)
+                cursor.execute("""
+                    INSERT OR IGNORE INTO business_messages
+                    (id, conn_id, chat_id, message_id, sender_id, sender_name, sender_username,
+                     chat_title, text, media_type, media_file_id, media_path, date, edit_date, deleted)
+                    SELECT id, COALESCE(conn_id, ''), chat_id, message_id, sender_id, sender_name, sender_username,
+                           chat_title, text, media_type, media_file_id, media_path, date, edit_date, deleted
+                    FROM business_messages_old
+                """)
+                cursor.execute("DROP TABLE business_messages_old")
+            except Exception as mig_err:
+                print(f"[init_business_db] migration warning: {mig_err}")
+        conn.commit()
+
+
+def save_business_connection(conn_id: str, owner_id: int, user_chat_id: Optional[int], is_enabled: bool):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO business_connections (conn_id, owner_id, user_chat_id, is_enabled)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(conn_id) DO UPDATE SET
+                owner_id = excluded.owner_id,
+                user_chat_id = excluded.user_chat_id,
+                is_enabled = excluded.is_enabled,
+                updated_at = CURRENT_TIMESTAMP
+        """, (conn_id, owner_id, user_chat_id, 1 if is_enabled else 0))
+        conn.commit()
+
+
+def get_owner_by_connection(conn_id: str) -> Optional[int]:
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT owner_id FROM business_connections WHERE conn_id = ?", (conn_id,))
+        row = cursor.fetchone()
+        return row[0] if row else None
+
+
+def save_business_message(conn_id, chat_id, message_id, sender_id, sender_name, sender_username,
+                          chat_title, text, media_type, media_file_id, media_path, date):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO business_messages
+                (conn_id, chat_id, message_id, sender_id, sender_name, sender_username,
+                 chat_title, text, media_type, media_file_id, media_path, date)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(conn_id, chat_id, message_id) DO UPDATE SET
+                text = excluded.text,
+                media_type = excluded.media_type,
+                media_file_id = excluded.media_file_id,
+                media_path = COALESCE(excluded.media_path, business_messages.media_path)
+        """, (conn_id or "", chat_id, message_id, sender_id, sender_name, sender_username,
+              chat_title, text, media_type, media_file_id, media_path, date))
+        conn.commit()
+
+
+def get_business_message(conn_id: str, chat_id: int, message_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT id, conn_id, chat_id, message_id, sender_id, sender_name, sender_username,
+                   chat_title, text, media_type, media_file_id, media_path
+            FROM business_messages
+            WHERE conn_id = ? AND chat_id = ? AND message_id = ?
+        """, (conn_id or "", chat_id, message_id))
+        row = cursor.fetchone()
+        if row:
+            return row
+        cursor.execute("""
+            SELECT id, conn_id, chat_id, message_id, sender_id, sender_name, sender_username,
+                   chat_title, text, media_type, media_file_id, media_path
+            FROM business_messages
+            WHERE chat_id = ? AND message_id = ?
+            ORDER BY id DESC LIMIT 1
+        """, (chat_id, message_id))
+        return cursor.fetchone()
+
+
+def update_business_message_edit(conn_id: str, chat_id: int, message_id: int, new_text: str, edit_date: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE business_messages SET text = ?, edit_date = ?
+            WHERE conn_id = ? AND chat_id = ? AND message_id = ?
+        """, (new_text, edit_date, conn_id or "", chat_id, message_id))
+        conn.commit()
+
+
+def update_business_message_media_path(conn_id: str, chat_id: int, message_id: int, media_path: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE business_messages SET media_path = ? WHERE conn_id = ? AND chat_id = ? AND message_id = ?",
+            (media_path, conn_id or "", chat_id, message_id),
+        )
+        conn.commit()
+
+
+def mark_business_message_deleted(conn_id: str, chat_id: int, message_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "UPDATE business_messages SET deleted = 1 WHERE conn_id = ? AND chat_id = ? AND message_id = ?",
+            (conn_id or "", chat_id, message_id),
+        )
+        conn.commit()
+
+
+def get_business_chats_summary(limit: int = 25):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT chat_id, MAX(chat_title) as title, COUNT(*) as msg_cnt,
+                   SUM(CASE WHEN deleted = 1 THEN 1 ELSE 0 END) as del_cnt,
+                   MAX(date) as last_dt
+            FROM business_messages
+            GROUP BY chat_id
+            ORDER BY last_dt DESC
+            LIMIT ?
+        """, (limit,))
+        return cursor.fetchall()
+
+
+def get_business_chat_history(chat_id: int):
+    with sqlite3.connect(DB_PATH) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT date, sender_name, sender_username, text, media_type, edit_date, deleted, chat_title
+            FROM business_messages
+            WHERE chat_id = ?
+            ORDER BY date ASC, id ASC
+        """, (chat_id,))
+        return cursor.fetchall()
+
+
+async def resolve_owner_id(conn_id: str) -> Optional[int]:
+    owner_id = get_owner_by_connection(conn_id)
+    if owner_id:
+        return owner_id
+    try:
+        con = await bot.get_business_connection(conn_id)
+        save_business_connection(con.id, con.user.id, con.user_chat_id, con.is_enabled)
+        return con.user.id
+    except Exception as e:
+        print(f"[business] conn lookup failed: {type(e).__name__}: {e}")
+    return ADMIN_ID or None
 
 
 def get_bot_setting(key: str, default: str = "") -> str:
@@ -919,7 +1226,25 @@ async def auto_clean_temp_files():
             if os.path.exists(TEMP_PHOTOS_DIR):
                 for filename in os.listdir(TEMP_PHOTOS_DIR):
                     filepath = os.path.join(TEMP_PHOTOS_DIR, filename)
-                    if os.path.isfile(filepath) and now - os.path.getmtime(filepath) > 3600:
+                    if os.path.isfile(filepath):
+                        max_age = 86400 if filename.startswith("mm_") else 3600
+                        if now - os.path.getmtime(filepath) > max_age:
+                            try:
+                                os.remove(filepath)
+                            except Exception:
+                                pass
+            if os.path.exists(MAILING_MEDIA_DIR):
+                for filename in os.listdir(MAILING_MEDIA_DIR):
+                    filepath = os.path.join(MAILING_MEDIA_DIR, filename)
+                    if os.path.isfile(filepath) and now - os.path.getmtime(filepath) > 7 * 86400:
+                        try:
+                            os.remove(filepath)
+                        except Exception:
+                            pass
+            if os.path.exists(BUSINESS_TEMP_DIR):
+                for filename in os.listdir(BUSINESS_TEMP_DIR):
+                    filepath = os.path.join(BUSINESS_TEMP_DIR, filename)
+                    if os.path.isfile(filepath) and now - os.path.getmtime(filepath) > 14 * 86400:
                         try:
                             os.remove(filepath)
                         except Exception:
@@ -1217,9 +1542,10 @@ async def _switch_pool_client(parser_client: Optional[TelegramClient], should_di
             except Exception:
                 pass
     return None, False, None, ""
-
+# === КОНЕЦ ЧАСТИ 1/4 ===
+# === ЧАСТЬ 2/4 ===
 # =========================================================
-# ДОСТУП, ГЛАВНОЕ МЕНЮ И МОИ АККАУНТЫ
+# ДОСТУП, ГЛАВНОЕ МЕНЮ, ЗАДАЧИ, ОЧИСТКА БАЗЫ И АККАУНТЫ
 # =========================================================
 
 def get_main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
@@ -1228,7 +1554,8 @@ def get_main_menu_kb(user_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="Парсинг VK", callback_data="menu:vk_parse"), InlineKeyboardButton(text="Поиск каналов и чатов", callback_data="menu:tg_search")],
         [InlineKeyboardButton(text="Поиск по номерам", callback_data="menu:phones"), InlineKeyboardButton(text="Инвайтинг", callback_data="menu:inviting")],
         [InlineKeyboardButton(text="Масслукинг", callback_data="menu:masslooking"), InlineKeyboardButton(text="Мои аккаунты", callback_data="menu:accounts")],
-        [InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing")],
+        [InlineKeyboardButton(text="Рассылка", callback_data="menu:mailing"), InlineKeyboardButton(text="Очистка базы (.txt)", callback_data="menu:clean_base")],
+        [InlineKeyboardButton(text="Активные задачи", callback_data="menu:tasks")],
     ]
     if user_id == ADMIN_ID:
         rows.append([InlineKeyboardButton(text="Админ-панель", callback_data="menu:admin")])
@@ -1317,6 +1644,190 @@ async def callback_req_access(callback: types.CallbackQuery):
     ])
     await notify_admin(f"Запрос доступа: {format_tg_user_label(u)}", reply_markup=kb)
 
+# =========================================================
+# МЕНЕДЖЕР АКТИВНЫХ ЗАДАЧ
+# =========================================================
+
+def _render_active_tasks_view(viewer_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    items = []
+    for uid, meta in list(active_tasks_meta.items()):
+        if viewer_id == ADMIN_ID or meta.get("owner_id") == viewer_id:
+            items.append((uid, meta))
+
+    lines = [f"<b>Активные задачи ({len(items)})</b>\n"]
+    buttons = []
+    if not items:
+        lines.append("Сейчас нет выполняющихся фоновых задач.")
+    else:
+        for uid, meta in items[:20]:
+            st_mark = " [стоп...]" if meta.get("cancelled") else ""
+            lines.append(f"• [{meta['started_at']}] <b>{html.escape(meta['kind'])}</b>: {html.escape(meta['title'][:45])}{st_mark}")
+            buttons.append([InlineKeyboardButton(text=f"Стоп: {meta['kind']} ({meta['started_at']})", callback_data=f"task_stop:{uid}")])
+
+    buttons.append([InlineKeyboardButton(text="Обновить", callback_data="menu:tasks_refresh")])
+    buttons.append([InlineKeyboardButton(text="Закрыть", callback_data="menu:close")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+@dp.callback_query(F.data.in_({"menu:tasks", "menu:tasks_refresh"}))
+async def show_active_tasks_menu(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+    await callback.answer()
+    text, kb = _render_active_tasks_view(callback.from_user.id)
+    if callback.data == "menu:tasks_refresh":
+        await safe_edit_text(callback.message, text, reply_markup=kb)
+    else:
+        await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data.startswith("task_stop:"))
+async def stop_task_from_manager(callback: types.CallbackQuery):
+    if not await check_access(callback):
+        return
+    task_uid = callback.data.split(":", 1)[1]
+    meta = active_tasks_meta.get(task_uid)
+    if not meta:
+        await callback.answer("Задача уже завершена", show_alert=True)
+    elif callback.from_user.id != ADMIN_ID and meta.get("owner_id") != callback.from_user.id:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    else:
+        meta["cancelled"] = True
+        if task_uid.startswith("mail:"):
+            try:
+                active_mailing_tasks[int(task_uid.split(":", 1)[1])] = False
+            except Exception:
+                pass
+        elif task_uid.startswith("inv:"):
+            active_inviting_tasks[task_uid.split(":", 1)[1]] = False
+        elif task_uid.startswith("cm:"):
+            active_comments_tasks[task_uid.split(":", 1)[1]] = False
+        elif task_uid.startswith("tgs:"):
+            active_tg_search_tasks[task_uid.split(":", 1)[1]] = False
+        await callback.answer("Сигнал остановки отправлен")
+    text, kb = _render_active_tasks_view(callback.from_user.id)
+    await safe_edit_text(callback.message, text, reply_markup=kb)
+
+# =========================================================
+# ОЧИСТКА И КОНВЕРТАЦИЯ .TXT-БАЗ
+# =========================================================
+
+def _clean_tg_base_content(raw_text: str) -> tuple[List[str], dict]:
+    cleaned: List[str] = []
+    seen = set()
+    total_lines = 0
+    bots_skipped = 0
+    dups_skipped = 0
+    invalid_skipped = 0
+
+    for line in (raw_text or "").splitlines():
+        s_orig = line.strip()
+        if not s_orig:
+            continue
+        total_lines += 1
+        token = _clean_tg_target_line(s_orig)
+        if not token:
+            invalid_skipped += 1
+            continue
+        if token.lower().startswith("id:"):
+            key = token.lower()
+            if key in seen:
+                dups_skipped += 1
+                continue
+            seen.add(key)
+            cleaned.append(token)
+            continue
+
+        if "t.me/+" in token.lower() or "joinchat/" in token.lower():
+            invalid_skipped += 1
+            continue
+
+        slug = re.sub(r'^https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/', '', token, flags=re.IGNORECASE)
+        slug = re.sub(r'^(t\.me|telegram\.me|telegram\.dog)/', '', slug, flags=re.IGNORECASE)
+        slug = slug.split("/")[0].split("?")[0].lstrip("@").strip()
+        if not slug or not re.match(r'^[a-zA-Z0-9_]{4,32}$', slug):
+            invalid_skipped += 1
+            continue
+        if slug.lower().endswith("bot"):
+            bots_skipped += 1
+            continue
+        out_val = f"@{slug}"
+        key = out_val.lower()
+        if key in seen:
+            dups_skipped += 1
+            continue
+        seen.add(key)
+        cleaned.append(out_val)
+
+    stats = {
+        "total": total_lines,
+        "clean": len(cleaned),
+        "bots": bots_skipped,
+        "dups": dups_skipped,
+        "invalid": invalid_skipped,
+    }
+    return cleaned, stats
+
+
+@dp.callback_query(F.data == "menu:clean_base")
+async def start_clean_base_menu(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.answer()
+    if not await check_access(callback):
+        return
+    await state.set_state(CleanBaseSG.waiting_for_input)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
+    await callback.message.answer(
+        "<b>Очистка базы (.txt)</b>\n\n"
+        "Отправьте список или .txt файл (уберу дубли, ботов, пометки [PRO] и лишние столбцы):",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.message(CleanBaseSG.waiting_for_input, F.text | F.document)
+async def process_clean_base_input(message: types.Message, state: FSMContext):
+    if not await check_access(message):
+        await state.clear()
+        return
+    raw_text = ""
+    if message.document:
+        if not (message.document.file_name and message.document.file_name.lower().endswith((".txt", ".csv"))):
+            await message.answer("Отправьте .txt файл.")
+            return
+        fp = os.path.join(TEMP_PHOTOS_DIR, f"clean_in_{message.from_user.id}.txt")
+        if not await download_tg_file(message.document, destination=fp):
+            await message.answer(f"Причина: {html.escape(LAST_TG_DL_ERR or 'не удалось загрузить файл из Telegram')}", parse_mode="HTML")
+            return
+        try:
+            with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                raw_text = f.read()
+        finally:
+            if os.path.exists(fp):
+                os.remove(fp)
+    elif message.text:
+        raw_text = message.text
+
+    await state.clear()
+    cleaned, st = _clean_tg_base_content(raw_text)
+    if not cleaned:
+        await message.answer("Причина: валидных @username или ID не найдено.")
+        return
+
+    doc = BufferedInputFile("\n".join(cleaned).encode("utf-8"), filename=f"clean_base_{message.from_user.id}.txt")
+    await message.answer_document(
+        doc,
+        caption=(
+            f"Готово: <b>{st['clean']}</b> чистых строк\n"
+            f"Было: {st['total']} | Дублей: {st['dups']} | Ботов: {st['bots']} | Прочего: {st['invalid']}"
+        ),
+        parse_mode="HTML",
+    )
+
+# =========================================================
+# МОИ АККАУНТЫ
+# =========================================================
 
 def _render_accounts_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     accs = get_user_accounts(user_id)
@@ -1721,9 +2232,8 @@ async def _get_vk_web_token_from_cookies(session: aiohttp.ClientSession) -> tupl
             last_err = f"сеть/прокси ({type(e).__name__}: {e})"
     return None, last_err
 
-
 # =========================================================
-# АДМИН-ПАНЕЛЬ
+# АДМИН-ПАНЕЛЬ И УПРАВЛЕНИЕ БИЗНЕС-АУДИТОМ
 # =========================================================
 
 def _build_admin_main() -> tuple[str, InlineKeyboardMarkup]:
@@ -1736,6 +2246,7 @@ def _build_admin_main() -> tuple[str, InlineKeyboardMarkup]:
     shared_cnt = sum(1 for a in all_pool if a[9])
     total_accs = len(all_pool)
     vk_mode = get_bot_setting("vk_mode", "auto")
+    biz_mode_str = "ВКЛ" if CAN_CONNECT_TO_BUSINESS else ("ВЫКЛ" if CAN_CONNECT_TO_BUSINESS is False else "-")
 
     text = (
         "<b>Админ-панель</b>\n\n"
@@ -1743,13 +2254,14 @@ def _build_admin_main() -> tuple[str, InlineKeyboardMarkup]:
         f"Авто-доступ: <b>{auto_cnt}</b>\n"
         f"Ожидают / Бан: <b>{pending_cnt}</b>\n"
         f"Пул аккаунтов: <b>{shared_cnt}/{total_accs}</b>\n"
-        f"Режим VK: <b>{vk_mode}</b>"
+        f"Бизнес-режим: <b>{biz_mode_str}</b> | Режим VK: <b>{vk_mode}</b>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"Одобрены вручную ({manual_cnt})", callback_data="admin:users:manual")],
         [InlineKeyboardButton(text=f"Авто-доступ ({auto_cnt})", callback_data="admin:users:auto")],
         [InlineKeyboardButton(text=f"Ожидают / Бан ({pending_cnt})", callback_data="admin:users:pending")],
         [InlineKeyboardButton(text=f"Общий пул ({shared_cnt}/{total_accs})", callback_data="admin:pool")],
+        [InlineKeyboardButton(text="Бизнес-аудит и экспорт", callback_data="admin:business")],
         [InlineKeyboardButton(text="Диагностика (Чекеры)", callback_data="admin:diagnostics")],
         [InlineKeyboardButton(text="Настройки VK", callback_data="admin:vk_settings")],
         [InlineKeyboardButton(text="Бэкап БД", callback_data="admin:backup_db")],
@@ -1776,6 +2288,133 @@ async def admin_back_callback(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     text, kb = _build_admin_main()
     await safe_edit_text(callback.message, text, reply_markup=kb)
+
+
+def _render_admin_business_menu() -> tuple[str, InlineKeyboardMarkup]:
+    instant = get_bot_setting("biz_instant_media", "1") == "1"
+    ar_on = get_bot_setting("biz_autoreply_enabled", "0") == "1"
+    ar_txt = get_bot_setting("biz_autoreply_text", "")
+    chats = get_business_chats_summary(limit=50)
+    biz_status = "ВКЛ" if CAN_CONNECT_TO_BUSINESS else ("ВЫКЛ" if CAN_CONNECT_TO_BUSINESS is False else "неизвестно")
+
+    text = (
+        "<b>Бизнес-аудит (Telegram Business)</b>\n\n"
+        f"Business Mode бота: <b>{biz_status}</b>\n"
+        f"Мгновенная пересылка медиа: <b>{'ВКЛ' if instant else 'ВЫКЛ (тихий режим)'}</b>\n"
+        f"Автоответчик: <b>{'ВКЛ' if ar_on else 'ВЫКЛ'}</b>\n"
+        f"Текст автоответа: <code>{html.escape(ar_txt[:150]) if ar_txt else 'не задан'}</code>\n"
+        f"Чатов в архиве: <b>{len(chats)}</b>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Мгновенные медиа: {'ВКЛ' if instant else 'ВЫКЛ'}", callback_data="admin:biz_toggle_media")],
+        [InlineKeyboardButton(text=f"Автоответчик: {'ВКЛ' if ar_on else 'ВЫКЛ'}", callback_data="admin:biz_toggle_ar")],
+        [InlineKeyboardButton(text="Изменить текст автоответа", callback_data="admin:biz_edit_ar")],
+        [InlineKeyboardButton(text=f"Экспорт переписок ({len(chats)})", callback_data="admin:biz_chats")],
+        [InlineKeyboardButton(text="Назад", callback_data="admin:back")],
+    ])
+    return text, kb
+
+
+@dp.callback_query(F.data == "admin:business")
+async def show_admin_business_menu(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await state.clear()
+    await callback.answer()
+    text, kb = _render_admin_business_menu()
+    await safe_edit_text(callback.message, text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "admin:biz_toggle_media")
+async def toggle_biz_instant_media(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    cur = get_bot_setting("biz_instant_media", "1")
+    new_v = "0" if cur == "1" else "1"
+    set_bot_setting("biz_instant_media", new_v)
+    await callback.answer(f"Мгновенные медиа: {'ВКЛ' if new_v == '1' else 'ВЫКЛ'}")
+    text, kb = _render_admin_business_menu()
+    await safe_edit_text(callback.message, text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "admin:biz_toggle_ar")
+async def toggle_biz_autoreply(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    cur = get_bot_setting("biz_autoreply_enabled", "0")
+    new_v = "0" if cur == "1" else "1"
+    set_bot_setting("biz_autoreply_enabled", new_v)
+    await callback.answer(f"Автоответчик: {'ВКЛ' if new_v == '1' else 'ВЫКЛ'}")
+    text, kb = _render_admin_business_menu()
+    await safe_edit_text(callback.message, text, reply_markup=kb)
+
+
+@dp.callback_query(F.data == "admin:biz_edit_ar")
+async def ask_biz_autoreply_text(callback: types.CallbackQuery, state: FSMContext):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await callback.answer()
+    await state.set_state(BusinessSettingsSG.waiting_for_autoreply_text)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Отмена", callback_data="admin:business")]])
+    await callback.message.answer("Введите новый текст автоответчика для бизнес-чатов (поддерживается {спинтакс}):", reply_markup=kb)
+
+
+@dp.message(BusinessSettingsSG.waiting_for_autoreply_text, F.text)
+async def save_biz_autoreply_text(message: types.Message, state: FSMContext):
+    if message.from_user.id != ADMIN_ID:
+        await state.clear()
+        return
+    set_bot_setting("biz_autoreply_text", message.text.strip())
+    await state.clear()
+    text, kb = _render_admin_business_menu()
+    await message.answer("Текст автоответчика сохранён.\n\n" + text, reply_markup=kb, parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "admin:biz_chats")
+async def list_biz_chats_for_export(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    await callback.answer()
+    chats = get_business_chats_summary(limit=25)
+    buttons = []
+    if not chats:
+        body = "<b>Архив бизнес-переписок</b>\n\nПока нет сохранённых сообщений."
+    else:
+        body = "<b>Архив бизнес-переписок</b>\nВыберите чат для выгрузки в .txt:"
+        for chat_id, title, msg_cnt, del_cnt, _ in chats:
+            btn_lbl = f"{(title or str(chat_id))[:32]} ({msg_cnt} | уд:{del_cnt or 0})"
+            buttons.append([InlineKeyboardButton(text=btn_lbl, callback_data=f"admin:biz_export:{chat_id}")])
+    buttons.append([InlineKeyboardButton(text="Назад", callback_data="admin:business")])
+    await safe_edit_text(callback.message, body, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+@dp.callback_query(F.data.startswith("admin:biz_export:"))
+async def export_biz_chat_txt(callback: types.CallbackQuery):
+    if callback.from_user.id != ADMIN_ID:
+        return
+    chat_id = int(callback.data.split(":", 2)[2])
+    rows = get_business_chat_history(chat_id)
+    if not rows:
+        await callback.answer("Сообщений нет", show_alert=True)
+        return
+    await callback.answer()
+    chat_title = rows[-1][7] or str(chat_id)
+    lines = [f"Экспорт бизнес-переписки: {chat_title} (chat_id={chat_id})", f"Всего сообщений: {len(rows)}", ""]
+    for dt_ts, s_name, s_un, txt, m_type, ed_ts, deleted, _ in rows:
+        dt_str = datetime.fromtimestamp(dt_ts).strftime("%d.%m.%Y %H:%M:%S") if dt_ts else "-"
+        un_str = f" (@{s_un})" if s_un else ""
+        flags = []
+        if m_type:
+            flags.append(f"медиа:{m_type}")
+        if ed_ts:
+            flags.append("изменено")
+        if deleted:
+            flags.append("УДАЛЕНО")
+        flag_s = f" [{', '.join(flags)}]" if flags else ""
+        lines.append(f"[{dt_str}] {s_name}{un_str}{flag_s}: {txt or '(без текста)'}")
+
+    doc = BufferedInputFile("\n".join(lines).encode("utf-8"), filename=f"biz_chat_{chat_id}.txt")
+    await callback.message.answer_document(doc, caption=f"Переписка: {chat_title} ({len(rows)} сообщ.)")
 
 
 @dp.callback_query(F.data.startswith("admin:users:"))
@@ -1974,8 +2613,10 @@ async def show_admin_diagnostics(callback: types.CallbackQuery):
     await callback.answer()
     proxies_cnt = len(_all_proxy_strings())
     dead_cnt = len(DEAD_PROXIES_SET)
+    biz_status = "ВКЛ" if CAN_CONNECT_TO_BUSINESS else ("ВЫКЛ" if CAN_CONNECT_TO_BUSINESS is False else "-")
     text = (
         "<b>Диагностика и чекеры</b>\n\n"
+        f"Бизнес-режим (Business Mode): <b>{biz_status}</b>\n"
         f"Прокси всего: {proxies_cnt} (отсеяно мёртвых: {dead_cnt})"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -2259,6 +2900,268 @@ async def admin_check_pool_health(callback: types.CallbackQuery):
     await safe_edit_text(status_msg, text, reply_markup=kb)
 
 # =========================================================
+# БИЗНЕС-АУДИТ ПЕРЕПИСОК И АВТООТВЕТЧИК (TELEGRAM BUSINESS API)
+# =========================================================
+
+@dp.business_connection()
+async def on_business_connection(con: types.BusinessConnection):
+    save_business_connection(con.id, con.user.id, con.user_chat_id, con.is_enabled)
+    print(f"[business] connection: owner={con.user.id}, conn={con.id}, enabled={con.is_enabled}")
+
+
+@dp.business_message()
+async def on_business_message(message: types.Message):
+    conn_id = message.business_connection_id
+    if not conn_id:
+        return
+    owner_id = await resolve_owner_id(conn_id)
+    if not owner_id:
+        return
+
+    chat_id = message.chat.id
+    chat_title = message.chat.title or message.chat.first_name or str(chat_id)
+    sender = message.from_user
+    sender_id = sender.id if sender else 0
+    sender_name = sender.full_name if sender else "Неизвестный"
+    sender_username = (sender.username or "") if sender else ""
+
+    text = message.text or message.caption or ""
+    media_type = None
+    media_file_id = None
+    file_obj_for_dl = None
+
+    if message.photo:
+        media_type = "photo"
+        file_obj_for_dl = message.photo[-1]
+        media_file_id = file_obj_for_dl.file_id
+    elif message.video:
+        media_type = "video"
+        file_obj_for_dl = message.video
+        media_file_id = file_obj_for_dl.file_id
+    elif message.document:
+        media_type = "document"
+        file_obj_for_dl = message.document
+        media_file_id = file_obj_for_dl.file_id
+    elif message.voice:
+        media_type = "voice"
+        file_obj_for_dl = message.voice
+        media_file_id = file_obj_for_dl.file_id
+    elif message.video_note:
+        media_type = "video_note"
+        file_obj_for_dl = message.video_note
+        media_file_id = file_obj_for_dl.file_id
+    elif message.animation:
+        media_type = "animation"
+        file_obj_for_dl = message.animation
+        media_file_id = file_obj_for_dl.file_id
+    elif message.audio:
+        media_type = "audio"
+        file_obj_for_dl = message.audio
+        media_file_id = file_obj_for_dl.file_id
+    elif message.sticker:
+        media_type = "sticker"
+        file_obj_for_dl = message.sticker
+        media_file_id = file_obj_for_dl.file_id
+        if not text and getattr(message.sticker, "emoji", None):
+            text = f"Стикер {message.sticker.emoji}"
+
+    is_own = bool(sender_id and sender_id == owner_id)
+
+    save_business_message(
+        conn_id, chat_id, message.message_id, sender_id, sender_name, sender_username,
+        chat_title, text, media_type, media_file_id, None,
+        int(message.date.timestamp()) if message.date else 0
+    )
+
+    if is_own:
+        return
+
+    # Автоответчик в бизнес-чате (с кулдауном 12 часов на чат)
+    if get_bot_setting("biz_autoreply_enabled", "0") == "1":
+        ar_raw = get_bot_setting("biz_autoreply_text", "").strip()
+        if ar_raw:
+            now_ts = time.time()
+            cd_key = (conn_id, chat_id)
+            if now_ts - biz_autoreply_cooldowns.get(cd_key, 0.0) >= 43200.0:
+                biz_autoreply_cooldowns[cd_key] = now_ts
+                try:
+                    await bot.send_message(
+                        chat_id=chat_id,
+                        text=apply_spintax(ar_raw),
+                        business_connection_id=conn_id,
+                    )
+                except Exception as e:
+                    print(f"[business] autoreply failed: {type(e).__name__}: {e}")
+
+    if not file_obj_for_dl:
+        return
+
+    ext = {
+        "photo": ".jpg", "video": ".mp4", "document": "",
+        "voice": ".ogg", "video_note": ".mp4", "animation": ".mp4",
+        "audio": ".mp3", "sticker": ".webp",
+    }.get(media_type, "")
+    if media_type == "document" and getattr(message.document, "file_name", None):
+        ext = os.path.splitext(message.document.file_name)[1]
+    elif media_type == "audio" and getattr(message.audio, "file_name", None):
+        ext = os.path.splitext(message.audio.file_name)[1] or ".mp3"
+    elif media_type == "sticker":
+        if getattr(message.sticker, "is_video", False):
+            ext = ".webm"
+        elif getattr(message.sticker, "is_animated", False):
+            ext = ".tgs"
+
+    temp_path = os.path.join(BUSINESS_TEMP_DIR, f"{chat_id}_{message.message_id}{ext}")
+    try:
+        ok = await download_tg_file(file_obj_for_dl, destination=temp_path)
+        if not ok:
+            return
+        update_business_message_media_path(conn_id, chat_id, message.message_id, temp_path)
+
+        if get_bot_setting("biz_instant_media", "1") != "1":
+            return
+
+        caption = f"Аудит ({media_type})\nЧат: {chat_title}\nОт: {sender_name}"[:1000]
+        f_inp = types.FSInputFile(temp_path)
+        if media_type == "photo":
+            await bot.send_photo(owner_id, f_inp, caption=caption)
+        elif media_type == "video":
+            await bot.send_video(owner_id, f_inp, caption=caption)
+        elif media_type == "voice":
+            await bot.send_voice(owner_id, f_inp, caption=caption)
+        elif media_type == "video_note":
+            await bot.send_video_note(owner_id, f_inp)
+        elif media_type == "animation":
+            await bot.send_animation(owner_id, f_inp, caption=caption)
+        elif media_type == "audio":
+            await bot.send_audio(owner_id, f_inp, caption=caption)
+        elif media_type == "sticker":
+            await bot.send_message(owner_id, caption)
+            await bot.send_sticker(owner_id, f_inp)
+        else:
+            await bot.send_document(owner_id, f_inp, caption=caption)
+    except Exception as e:
+        print(f"[business] media save failed: {type(e).__name__}: {e}")
+
+
+@dp.edited_business_message()
+async def on_edited_business_message(message: types.Message):
+    conn_id = message.business_connection_id
+    if not conn_id:
+        return
+    owner_id = await resolve_owner_id(conn_id)
+    if not owner_id:
+        return
+
+    chat_id = message.chat.id
+    chat_title = message.chat.title or message.chat.first_name or str(chat_id)
+    sender = message.from_user
+    sender_name = sender.full_name if sender else "Неизвестный"
+    sender_id = sender.id if sender else 0
+
+    old_row = get_business_message(conn_id, chat_id, message.message_id)
+    old_text = old_row[8] if old_row else "(не найдено в базе)"
+    new_text = message.text or message.caption or "(без текста)"
+
+    update_business_message_edit(
+        conn_id, chat_id, message.message_id, new_text,
+        int(message.edit_date.timestamp()) if message.edit_date else 0
+    )
+
+    if sender_id and sender_id == owner_id:
+        return
+
+    if message.photo and old_row:
+        temp_path = os.path.join(BUSINESS_TEMP_DIR, f"edit_{chat_id}_{message.message_id}.jpg")
+        try:
+            if await download_tg_file(message.photo[-1], destination=temp_path):
+                await bot.send_photo(
+                    owner_id, types.FSInputFile(temp_path),
+                    caption=f"Фото изменено\nЧат: {chat_title}\nОт: {sender_name}"[:1000],
+                )
+        except Exception as e:
+            print(f"[business] edit media failed: {e}")
+        finally:
+            if os.path.exists(temp_path):
+                try:
+                    os.remove(temp_path)
+                except Exception:
+                    pass
+
+    old_disp = (old_text or "(пусто)")[:1500]
+    new_disp = (new_text or "(пусто)")[:1500]
+    text = (
+        f"<b>Сообщение изменено</b>\n\n"
+        f"Чат: {html.escape(chat_title)}\n"
+        f"От: {html.escape(sender_name)}\n"
+        f"ID: <code>{message.message_id}</code>\n\n"
+        f"<b>Было:</b>\n<blockquote>{html.escape(old_disp)}</blockquote>\n\n"
+        f"<b>Стало:</b>\n<blockquote>{html.escape(new_disp)}</blockquote>"
+    )
+    try:
+        await bot.send_message(owner_id, text, parse_mode="HTML")
+    except Exception as e:
+        print(f"[business] edit notify failed: {e}")
+
+
+@dp.deleted_business_messages()
+async def on_deleted_business_messages(event: types.BusinessMessagesDeleted):
+    conn_id = event.business_connection_id
+    if not conn_id:
+        return
+    owner_id = await resolve_owner_id(conn_id)
+    if not owner_id:
+        return
+
+    for msg_id in event.message_ids:
+        row = get_business_message(conn_id, event.chat.id, msg_id)
+        if not row:
+            continue
+        mark_business_message_deleted(conn_id, event.chat.id, msg_id)
+        chat_title = row[7] or str(event.chat.id)
+        sender_name = row[5] or "Неизвестный"
+        sender_id = row[4] or 0
+        text = row[8] or "(без текста)"
+        media_type = row[9] or "нет"
+        media_path = row[11]
+
+        if sender_id and sender_id == owner_id:
+            continue
+
+        notify = (
+            f"<b>Сообщение удалено</b>\n\n"
+            f"Чат: {html.escape(chat_title)}\n"
+            f"От: {html.escape(sender_name)}\n"
+            f"ID: <code>{msg_id}</code>\n"
+            f"Медиа: {media_type}\n\n"
+            f"<b>Содержимое:</b>\n<blockquote>{html.escape(text[:3500])}</blockquote>"
+        )
+        try:
+            await bot.send_message(owner_id, notify, parse_mode="HTML")
+            if media_path and os.path.exists(media_path) and os.path.getsize(media_path) > 0:
+                f = types.FSInputFile(media_path)
+                if media_type == "photo":
+                    await bot.send_photo(owner_id, f, caption=f"Удалённое фото\nЧат: {chat_title}"[:1000])
+                elif media_type == "video":
+                    await bot.send_video(owner_id, f, caption=f"Удалённое видео\nЧат: {chat_title}"[:1000])
+                elif media_type == "voice":
+                    await bot.send_voice(owner_id, f, caption=f"Удалённое голосовое\nЧат: {chat_title}"[:1000])
+                elif media_type == "video_note":
+                    await bot.send_video_note(owner_id, f)
+                elif media_type == "animation":
+                    await bot.send_animation(owner_id, f, caption=f"Удалённый GIF\nЧат: {chat_title}"[:1000])
+                elif media_type == "audio":
+                    await bot.send_audio(owner_id, f, caption=f"Удалённое аудио\nЧат: {chat_title}"[:1000])
+                elif media_type == "sticker":
+                    await bot.send_sticker(owner_id, f)
+                else:
+                    await bot.send_document(owner_id, f, caption=f"Удалённый файл\nЧат: {chat_title}"[:1000])
+        except Exception as e:
+            print(f"[business] delete notify failed: {type(e).__name__}: {e}")
+        await asyncio.sleep(0.1)
+# === КОНЕЦ ЧАСТИ 2/4 ===
+# === ЧАСТЬ 3/4 ===
+# =========================================================
 # ПАРСИНГ VK (ВЫКАЧКА ДРУЗЕЙ И ЧЕК ФАЙЛА СПИСКА ПО ОНЛАЙНУ/ЛС)
 # =========================================================
 
@@ -2375,9 +3278,8 @@ async def _obtain_active_vk_token(session_no_cookies: aiohttp.ClientSession, ses
                     return VK_TOKEN, "VK_TOKEN", ""
                 err = test_res.get("error") or {}
                 token_err = _format_vk_api_error(err)
-                if mode == "token" or err.get("error_code") not in VK_TOKEN_DEAD_CODES:
-                    if mode == "token":
-                        return None, "", token_err
+                if mode == "token":
+                    return None, "", token_err
             except Exception as e:
                 token_err = f"ошибка сети при проверке VK_TOKEN ({type(e).__name__})"
                 if mode == "token":
@@ -2627,18 +3529,21 @@ async def execute_vk_action(
         await safe_edit_text(status_msg, "Причина: не найдено ни одной ссылки или ID VK.")
         return
 
-    proxy_url = get_vk_proxy_url()
-    raw_cookies = get_vk_cookies_raw()
-    cookies_dict = parse_vk_cookies_any(raw_cookies) if raw_cookies else {}
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept-Language": "ru-RU,ru;q=0.9",
-    }
-
-    conn_a = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
-    conn_b = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
+    task_uid = f"vk:{actor.id}_{int(time.time()) % 100000}"
+    register_active_task(task_uid, "Парсинг VK", actor.id, f"{slugs[0]} ({len(slugs)})", f"task_stop:{task_uid}")
 
     try:
+        proxy_url = get_vk_proxy_url()
+        raw_cookies = get_vk_cookies_raw()
+        cookies_dict = parse_vk_cookies_any(raw_cookies) if raw_cookies else {}
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "ru-RU,ru;q=0.9",
+        }
+
+        conn_a = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
+        conn_b = ProxyConnector.from_url(proxy_url) if proxy_url else aiohttp.TCPConnector(ssl=False)
+
         async with aiohttp.ClientSession(connector=conn_a, headers=headers) as sess_no_c, \
                    aiohttp.ClientSession(connector=conn_b, headers=headers, cookies=cookies_dict) as sess_c:
 
@@ -2688,6 +3593,8 @@ async def execute_vk_action(
                 return
 
             for s_idx, slug in enumerate(slugs[:30], start=1):
+                if active_tasks_meta.get(task_uid, {}).get("cancelled"):
+                    break
                 if len(slugs) > 1:
                     try:
                         await safe_edit_text(status_msg, f"Парсинг VK ({s_idx}/{min(len(slugs), 30)})...")
@@ -2752,6 +3659,8 @@ async def execute_vk_action(
                 elif obj_type in ("group", "page") and obj_id:
                     got_any = False
                     for off in range(0, 5000, 1000):
+                        if active_tasks_meta.get(task_uid, {}).get("cancelled"):
+                            break
                         mem_res = await _vk_api_request(api_sess, "groups.getMembers", {"group_id": obj_id, "count": 1000, "offset": off}, active_token)
                         if "error" in mem_res:
                             errors.append(f"{slug}: {_format_vk_api_error(mem_res['error'])}")
@@ -2810,6 +3719,8 @@ async def execute_vk_action(
 
     except Exception as e:
         await safe_edit_text(status_msg, f"Причина: {type(e).__name__}: {html.escape(str(e))}")
+    finally:
+        unregister_active_task(task_uid)
 
 
 @dp.callback_query(F.data.in_({"menu:vk_parse", "menu:vk", "vk_parse"}))
@@ -2861,7 +3772,6 @@ async def process_vk_parse_input(message: types.Message, state: FSMContext):
     status_msg = await message.answer("Запуск...")
     asyncio.create_task(execute_vk_action(message.from_user, message, slugs, action_mode, status_msg))
 
-
 # =========================================================
 # ПОИСК ПО НОМЕРАМ
 # =========================================================
@@ -2909,109 +3819,118 @@ async def execute_phone_search_process(actor: Union[types.User, int], raw_conten
         )
         return
 
+    task_uid = f"ph:{user_id}_{int(time.time()) % 100000}"
+    register_active_task(task_uid, "Поиск номеров", user_id, f"Номеров: {len(unique_clean_phones)}", f"task_stop:{task_uid}")
+
     found_usernames = {}
     used_accounts_labels = []
     last_acc_id = None
     unresolved_phones = unique_clean_phones.copy()
-    for acc_id, acc_label, session_str in pool_entries:
-        if not unresolved_phones:
-            break
-        client = await _connect_telethon_with_fallback(session_str)
-        if not client:
-            continue
-        try:
-            if not await client.is_user_authorized():
-                if acc_id > 0:
-                    update_account_status_in_db(acc_id, "[ERR]")
-                await client.disconnect()
-                continue
-        except Exception:
-            continue
-        if acc_id > 0:
-            update_account_last_used(acc_id)
-        used_accounts_labels.append(acc_label)
-        last_acc_id = acc_id
-        try:
-            await client(ResetSavedRequest())
-        except Exception:
-            pass
-        try:
-            saved = await client(GetContactsRequest(hash=0))
-            if hasattr(saved, 'users') and saved.users:
-                await client(DeleteContactsRequest(id=[u.id for u in saved.users]))
-        except Exception:
-            pass
-        chunk_size = 50
-        still_unresolved = []
-        for i in range(0, len(unresolved_phones), chunk_size):
-            chunk = unresolved_phones[i:i + chunk_size]
-            client_id_to_phone = {}
-            contacts_to_import = []
-            for cid_idx, ph in enumerate(chunk):
-                cid = cid_idx + 1000
-                client_id_to_phone[cid] = ph
-                contacts_to_import.append(InputPhoneContact(client_id=cid, phone=f"+{ph}", first_name=f"C_{cid}", last_name=""))
-            try:
-                res = await client(ImportContactsRequest(contacts=contacts_to_import))
-                users_list = getattr(res, 'users', [])
-                imported_list = getattr(res, 'imported', [])
-                imported_user_ids = {imp.client_id: imp.user_id for imp in imported_list}
-                imported_users_map = {u.id: u for u in users_list if u}
-                found_user_objects = []
-                for cid, uid in imported_user_ids.items():
-                    if cid in client_id_to_phone:
-                        ph = client_id_to_phone[cid]
-                        u_obj = imported_users_map.get(uid)
-                        if u_obj:
-                            found_user_objects.append((ph, u_obj))
-                for u in users_list:
-                    if not u:
-                        continue
-                    u_phone_clean = normalize_phone_number(getattr(u, 'phone', '') or '')
-                    if u_phone_clean and u_phone_clean in chunk:
-                        found_user_objects.append((u_phone_clean, u))
-                user_inputs = []
-                for ph, u_obj in found_user_objects:
-                    username = getattr(u_obj, 'username', None)
-                    if username:
-                        found_usernames[ph] = f"@{username.lstrip('@')}"
-                    elif getattr(u_obj, 'access_hash', None):
-                        user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
-                    else:
-                        full_name = f"{getattr(u_obj, 'first_name', '')} {getattr(u_obj, 'last_name', '')}".strip()
-                        found_usernames[ph] = f"ID:{u_obj.id} ({full_name})"
-                if user_inputs:
-                    try:
-                        full_users = await client(GetUsersRequest(id=[inp[1] for inp in user_inputs]))
-                        for idx_inp, full_u in enumerate(full_users):
-                            ph = user_inputs[idx_inp][0]
-                            if getattr(full_u, 'username', None):
-                                found_usernames[ph] = f"@{full_u.username.lstrip('@')}"
-                            else:
-                                full_name = f"{getattr(full_u, 'first_name', '')} {getattr(full_u, 'last_name', '')}".strip()
-                                found_usernames[ph] = f"ID:{full_u.id} ({full_name})"
-                    except Exception:
-                        pass
-                if users_list:
-                    try:
-                        await client(DeleteContactsRequest(id=[u.id for u in users_list]))
-                    except Exception:
-                        pass
-                for ph in chunk:
-                    if ph not in found_usernames:
-                        still_unresolved.append(ph)
-            except FloodWaitError:
-                still_unresolved.extend(chunk)
-                await asyncio.sleep(2)
+    try:
+        for acc_id, acc_label, session_str in pool_entries:
+            if not unresolved_phones or active_tasks_meta.get(task_uid, {}).get("cancelled"):
                 break
+            client = await _connect_telethon_with_fallback(session_str)
+            if not client:
+                continue
+            try:
+                if not await client.is_user_authorized():
+                    if acc_id > 0:
+                        update_account_status_in_db(acc_id, "[ERR]")
+                    await client.disconnect()
+                    continue
             except Exception:
-                still_unresolved.extend(chunk)
-            await asyncio.sleep(random.uniform(1.2, 2.0))
-        unresolved_phones = still_unresolved
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
+                continue
+            if acc_id > 0:
+                update_account_last_used(acc_id)
+            used_accounts_labels.append(acc_label)
+            last_acc_id = acc_id
+            try:
+                await client(ResetSavedRequest())
+            except Exception:
+                pass
+            try:
+                saved = await client(GetContactsRequest(hash=0))
+                if hasattr(saved, 'users') and saved.users:
+                    await client(DeleteContactsRequest(id=[u.id for u in saved.users]))
+            except Exception:
+                pass
+            chunk_size = 50
+            still_unresolved = []
+            for i in range(0, len(unresolved_phones), chunk_size):
+                if active_tasks_meta.get(task_uid, {}).get("cancelled"):
+                    still_unresolved.extend(unresolved_phones[i:])
+                    break
+                chunk = unresolved_phones[i:i + chunk_size]
+                client_id_to_phone = {}
+                contacts_to_import = []
+                for cid_idx, ph in enumerate(chunk):
+                    cid = cid_idx + 1000
+                    client_id_to_phone[cid] = ph
+                    contacts_to_import.append(InputPhoneContact(client_id=cid, phone=f"+{ph}", first_name=f"C_{cid}", last_name=""))
+                try:
+                    res = await client(ImportContactsRequest(contacts=contacts_to_import))
+                    users_list = getattr(res, 'users', [])
+                    imported_list = getattr(res, 'imported', [])
+                    imported_user_ids = {imp.client_id: imp.user_id for imp in imported_list}
+                    imported_users_map = {u.id: u for u in users_list if u}
+                    found_user_objects = []
+                    for cid, uid in imported_user_ids.items():
+                        if cid in client_id_to_phone:
+                            ph = client_id_to_phone[cid]
+                            u_obj = imported_users_map.get(uid)
+                            if u_obj:
+                                found_user_objects.append((ph, u_obj))
+                    for u in users_list:
+                        if not u:
+                            continue
+                        u_phone_clean = normalize_phone_number(getattr(u, 'phone', '') or '')
+                        if u_phone_clean and u_phone_clean in chunk:
+                            found_user_objects.append((u_phone_clean, u))
+                    user_inputs = []
+                    for ph, u_obj in found_user_objects:
+                        username = getattr(u_obj, 'username', None)
+                        if username:
+                            found_usernames[ph] = f"@{username.lstrip('@')}"
+                        elif getattr(u_obj, 'access_hash', None):
+                            user_inputs.append((ph, InputUser(user_id=u_obj.id, access_hash=u_obj.access_hash)))
+                        else:
+                            full_name = f"{getattr(u_obj, 'first_name', '')} {getattr(u_obj, 'last_name', '')}".strip()
+                            found_usernames[ph] = f"ID:{u_obj.id} ({full_name})"
+                    if user_inputs:
+                        try:
+                            full_users = await client(GetUsersRequest(id=[inp[1] for inp in user_inputs]))
+                            for idx_inp, full_u in enumerate(full_users):
+                                ph = user_inputs[idx_inp][0]
+                                if getattr(full_u, 'username', None):
+                                    found_usernames[ph] = f"@{full_u.username.lstrip('@')}"
+                                else:
+                                    full_name = f"{getattr(full_u, 'first_name', '')} {getattr(full_u, 'last_name', '')}".strip()
+                                    found_usernames[ph] = f"ID:{full_u.id} ({full_name})"
+                        except Exception:
+                            pass
+                    if users_list:
+                        try:
+                            await client(DeleteContactsRequest(id=[u.id for u in users_list]))
+                        except Exception:
+                            pass
+                    for ph in chunk:
+                        if ph not in found_usernames:
+                            still_unresolved.append(ph)
+                except FloodWaitError:
+                    still_unresolved.extend(chunk)
+                    await asyncio.sleep(2)
+                    break
+                except Exception:
+                    still_unresolved.extend(chunk)
+                await asyncio.sleep(random.uniform(1.2, 2.0))
+            unresolved_phones = still_unresolved
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+    finally:
+        unregister_active_task(task_uid)
 
     await notify_admin(
         actor,
@@ -3069,7 +3988,6 @@ async def process_phone_search_input(message: types.Message, state: FSMContext):
     await state.clear()
     await execute_phone_search_process(message.from_user, raw_text, status_msg)
 
-
 # =========================================================
 # МАССЛУКИНГ СТОРИС
 # =========================================================
@@ -3099,10 +4017,17 @@ async def run_masslooking_process(actor: types.User, message_target: types.Messa
         return
     acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
     acc_id = acc_info.get('id') if acc_info else None
+    task_uid = f"ml:{actor.id}_{int(time.time()) % 100000}"
+    register_active_task(task_uid, "Масслукинг", actor.id, f"Целей: {len(targets)}", f"task_stop:{task_uid}")
+
     viewed_count = 0
     users_with_stories = 0
+    checked_total = 0
     try:
         for idx, username in enumerate(targets):
+            if active_tasks_meta.get(task_uid, {}).get("cancelled"):
+                break
+            checked_total += 1
             try:
                 user_entity = await client.get_entity(username)
                 if GetPeerStoriesRequest and ReadStoriesRequest:
@@ -3129,17 +4054,18 @@ async def run_masslooking_process(actor: types.User, message_target: types.Messa
         await notify_admin(
             actor,
             "Масслукинг сторис",
-            target=f"Юзеров: {len(targets)}",
+            target=f"Юзеров: {checked_total}/{len(targets)}",
             account_label=acc_label,
             details=f"С историями: {users_with_stories}, просмотрено: {viewed_count}",
             acc_id=acc_id,
         )
         await safe_edit_text(
             status_msg,
-            f"<b>Масслукинг завершен</b>\n\nПроверено: {len(targets)}\nС историями: {users_with_stories}\nПросмотрено: {viewed_count}",
+            f"<b>Масслукинг завершен</b>\n\nПроверено: {checked_total}/{len(targets)}\nС историями: {users_with_stories}\nПросмотрено: {viewed_count}",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]),
         )
     finally:
+        unregister_active_task(task_uid)
         if should_disconnect:
             await client.disconnect()
 
@@ -3147,7 +4073,14 @@ async def run_masslooking_process(actor: types.User, message_target: types.Messa
 @dp.message(MasslookingSG.waiting_for_targets, F.text)
 async def process_masslooking_targets(message: types.Message, state: FSMContext):
     raw_lines = message.text.strip().split("\n")
-    targets = [line.strip().replace("https://t.me/", "").lstrip("@") for line in raw_lines if line.strip()]
+    targets = []
+    for line in raw_lines:
+        t = _clean_tg_target_line(line)
+        if not t or t.lower().startswith("id:"):
+            continue
+        t = t.replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").split("/")[0].split("?")[0].lstrip("@")
+        if t:
+            targets.append(t)
     targets = list(dict.fromkeys(targets))
     if not targets:
         await message.answer("Список пуст.")
@@ -3155,37 +4088,6 @@ async def process_masslooking_targets(message: types.Message, state: FSMContext)
     await state.clear()
     status_msg = await message.answer(f"Масслукинг: {len(targets)}...")
     asyncio.create_task(run_masslooking_process(message.from_user, message, targets, status_msg))
-
-# =========================================================
-# ВСПОМОГАТЕЛЬНЫЙ ФОРМАТТЕР ПРИЧИН ОШИБОК TELEGRAM
-# =========================================================
-
-def _format_tg_err_reason(e: Exception) -> str:
-    msg = str(e) or type(e).__name__
-    low = msg.lower()
-    if isinstance(e, (InviteHashInvalidError, InviteHashExpiredError)):
-        return "недействительная или истекшая инвайт-ссылка"
-    if isinstance(e, PeerFloodError) or "peerflood" in low:
-        return "спамблок на аккаунте (PeerFlood)"
-    if isinstance(e, FloodWaitError) or "flood" in low:
-        sec = getattr(e, "seconds", None)
-        return f"FloodWait {sec} сек" if sec else "ограничение флуда Telegram"
-    if isinstance(e, ChatAdminRequiredError) or "chat_admin_required" in low:
-        return "нет прав администратора в чате/канале"
-    if isinstance(e, ChatWriteForbiddenError) or "chat_write_forbidden" in low:
-        return "запрещено писать/добавлять без вступления"
-    if isinstance(e, ChannelPrivateError) or "channel is private" in low:
-        return "приватный канал или аккаунт заблокирован в нём"
-    if isinstance(e, UserBannedInChannelError):
-        return "аккаунт заблокирован в этом чате"
-    if isinstance(e, MsgIdInvalidError) or "cannot comment" in low or "msg_id_invalid" in low:
-        return "комментарии к посту отключены"
-    if "no user has" in low or "username not occupied" in low or "cannot find any entity" in low:
-        return "канал/пользователь с таким юзернеймом не найден"
-    if "nobody" in low or "privacy" in low:
-        return "ограничено настройками приватности"
-    return f"{type(e).__name__}: {msg[:120]}"
-
 
 # =========================================================
 # УЛУЧШЕННЫЙ ИНВАЙТИНГ
@@ -3259,7 +4161,7 @@ async def process_inviting_users_input(message: types.Message, state: FSMContext
 
     cleaned_users = []
     for line in users_raw:
-        u = line.strip().split("|")[0].strip()
+        u = _clean_tg_target_line(line)
         if not u:
             continue
         if u.lower().startswith("id:"):
@@ -3450,287 +4352,292 @@ async def run_background_inviting(
     user_id = actor if isinstance(actor, int) else actor.id
     t_key = f"{user_id}_{int(time.time()) % 1000000}"
     active_inviting_tasks[t_key] = True
+    task_uid = f"inv:{t_key}"
+    register_active_task(task_uid, "Инвайтинг", user_id, f"{target_chat_raw[:35]} ({len(users_list)})", f"task_stop:{task_uid}")
     stop_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Остановить", callback_data=f"inv_stop:{t_key}")]])
 
-    pool_rows = get_shared_pool_accounts(preferred_owner_id=user_id)
-    accounts = [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in pool_rows]
-    if not accounts and SYSTEM_SESSION_ENV:
-        accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")]
-    if not accounts:
-        await bot.send_message(user_id, "Причина: нет доступных аккаунтов в пуле.")
-        return
+    client = None
+    try:
+        pool_rows = get_shared_pool_accounts(preferred_owner_id=user_id)
+        accounts = [(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]) for r in pool_rows]
+        if not accounts and SYSTEM_SESSION_ENV:
+            accounts = [(0, "Системный аккаунт", SYSTEM_SESSION_ENV, None, "System", "Account", "", "[OK]")]
+        if not accounts:
+            await bot.send_message(user_id, "Причина: нет доступных аккаунтов в пуле.")
+            return
 
-    if forced_acc_id is not None:
-        accounts = sorted(accounts, key=lambda a: 0 if a[0] == forced_acc_id else 1)
+        if forced_acc_id is not None:
+            accounts = sorted(accounts, key=lambda a: 0 if a[0] == forced_acc_id else 1)
 
-    tried_ids = set(tried_acc_ids or set())
-    stats = dict(init_stats or {"success": 0, "not_found": 0, "privacy": 0, "already": 0, "failed": 0})
-    privacy_users = list(init_privacy or [])
+        tried_ids = set(tried_acc_ids or set())
+        stats = dict(init_stats or {"success": 0, "not_found": 0, "privacy": 0, "already": 0, "failed": 0})
+        privacy_users = list(init_privacy or [])
 
-    status_msg = await bot.send_message(user_id, "Подготовка инвайтинга...", reply_markup=stop_kb)
+        status_msg = await bot.send_message(user_id, "Подготовка инвайтинга...", reply_markup=stop_kb)
 
-    async def get_working_client(acc_tuple):
-        a_id, ph, sess, _, _, _, _, _ = acc_tuple
-        c = await _connect_telethon_with_fallback(sess)
-        if c:
-            try:
-                if await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
-                    update_account_last_used(a_id)
-                    return c, ph, a_id
-                update_account_status_in_db(a_id, "[ERR]")
-                await c.disconnect()
-            except Exception:
+        async def get_working_client(acc_tuple):
+            a_id, ph, sess, _, _, _, _, _ = acc_tuple
+            c = await _connect_telethon_with_fallback(sess)
+            if c:
                 try:
+                    if await asyncio.wait_for(c.is_user_authorized(), timeout=8.0):
+                        update_account_last_used(a_id)
+                        return c, ph, a_id
+                    update_account_status_in_db(a_id, "[ERR]")
                     await c.disconnect()
                 except Exception:
-                    pass
-        return None, ph, a_id
-
-    client = None
-    phone = ""
-    acc_id = 0
-    account_idx = 0
-    for idx_try, acc_try in enumerate(accounts):
-        if forced_acc_id is None and acc_try[0] in tried_ids:
-            continue
-        client, phone, acc_id = await get_working_client(acc_try)
-        if client:
-            account_idx = idx_try
-            break
-
-    if not client:
-        await safe_edit_text(status_msg, "Причина: ни один аккаунт пула не подключился.")
-        return
-
-    if start_idx == 0:
-        await notify_admin(actor, "Запуск инвайтинга", target=target_chat_raw, account_label=phone, details=f"База: {len(users_list)}", acc_id=acc_id)
-
-    target_entity = None
-    clean_target = target_chat_raw.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").split("/")[0].split("?")[0]
-    try:
-        if "+" in target_chat_raw or "joinchat/" in target_chat_raw:
-            invite_hash = target_chat_raw.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in target_chat_raw else target_chat_raw.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
-            try:
-                res = await client(ImportChatInviteRequest(invite_hash))
-                target_entity = res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
-            except UserAlreadyParticipantError:
-                chk = await client(CheckChatInviteRequest(invite_hash))
-                target_entity = getattr(chk, 'chat', None)
-        else:
-            try:
-                res = await client(ResolveUsernameRequest(clean_target))
-                if getattr(res, 'chats', None):
-                    target_entity = res.chats[0]
-            except Exception:
-                pass
-            if not target_entity:
-                target_entity = await client.get_entity(clean_target)
-            try:
-                await client(JoinChannelRequest(channel=target_entity))
-            except Exception:
-                pass
-    except Exception as e:
-        await safe_edit_text(status_msg, f"Причина: {_format_tg_err_reason(e)}")
-        await client.disconnect()
-        return
-
-    chat_key = f"id:{getattr(target_entity, 'id', clean_target)}"
-    is_broadcast_channel = bool(getattr(target_entity, 'broadcast', False) and not getattr(target_entity, 'megagroup', False))
-    existing_participants = set()
-
-    if isinstance(target_entity, Channel):
-        try:
-            full_ch = await client(GetFullChannelRequest(target_entity))
-            subs_cnt = int(getattr(full_ch.full_chat, 'participants_count', 0) or 0)
-            if is_broadcast_channel and subs_cnt >= 200:
-                await safe_edit_text(
-                    status_msg,
-                    f"Причина: в канал с {subs_cnt} подписчиками инвайтинг невозможен (лимит Telegram для каналов — 200 чел.).",
-                )
-                await client.disconnect()
-                return
-        except Exception:
-            pass
-
-    if start_idx == 0:
-        try:
-            async for p in client.iter_participants(target_entity, limit=5000):
-                p_un = getattr(p, 'username', None)
-                if p_un:
-                    existing_participants.add(f"@{p_un.lower()}")
-                existing_participants.add(f"id:{p.id}")
-        except Exception:
-            pass
-        history_set = get_invited_users_for_chat(chat_key)
-        skip_set = existing_participants | history_set
-        if skip_set:
-            filtered = []
-            for u in users_list:
-                u_low = u.lower()
-                if u_low in skip_set or (u_low.startswith("id:") and u_low in skip_set):
-                    stats["already"] += 1
-                else:
-                    filtered.append(u)
-            users_list = filtered
-            if not users_list:
-                await _send_inviting_finish_reports(user_id, status_msg, [], privacy_users, stats, reason="все уже в чате/истории")
-                await client.disconnect()
-                return
-
-    invites_per_account = 0
-    for u_idx in range(start_idx, len(users_list)):
-        if not active_inviting_tasks.get(t_key, False):
-            await client.disconnect()
-            await _send_inviting_finish_reports(user_id, status_msg, users_list[u_idx:], privacy_users, stats, reason="остановлено")
-            return
-
-        if invites_per_account >= max_per_acc and len(accounts) > 1:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-            found_next = False
-            for step in range(1, len(accounts)):
-                cand_idx = (account_idx + step) % len(accounts)
-                if accounts[cand_idx][0] in tried_ids:
-                    continue
-                c_next, ph_next, id_next = await get_working_client(accounts[cand_idx])
-                if c_next:
-                    account_idx, client, phone, acc_id = cand_idx, c_next, ph_next, id_next
-                    invites_per_account = 0
-                    found_next = True
                     try:
-                        await client(JoinChannelRequest(channel=target_entity))
+                        await c.disconnect()
                     except Exception:
                         pass
-                    break
-            if not found_next:
+            return None, ph, a_id
+
+        phone = ""
+        acc_id = 0
+        account_idx = 0
+        for idx_try, acc_try in enumerate(accounts):
+            if forced_acc_id is None and acc_try[0] in tried_ids:
+                continue
+            client, phone, acc_id = await get_working_client(acc_try)
+            if client:
+                account_idx = idx_try
                 break
 
-        raw_user_str = users_list[u_idx]
-        u_entity = None
-        if raw_user_str.lower().startswith("id:") and raw_user_str[3:].isdigit():
-            try:
-                u_entity = await client.get_entity(PeerUser(int(raw_user_str[3:])))
-            except Exception:
-                pass
-        else:
-            clean_user = raw_user_str.strip().lstrip("@")
-            try:
-                res_u = await client(ResolveUsernameRequest(clean_user))
-                if getattr(res_u, 'users', None):
-                    u_entity = res_u.users[0]
-            except Exception:
-                pass
-            if not u_entity:
-                try:
-                    u_entity = await client.get_entity(clean_user)
-                except Exception:
-                    pass
-
-        if not u_entity:
-            stats["not_found"] += 1
-            continue
-
-        try:
-            if getattr(target_entity, 'broadcast', False) or getattr(target_entity, 'megagroup', False):
-                await client(InviteToChannelRequest(channel=target_entity, users=[u_entity]))
-            else:
-                await client(AddChatUserRequest(chat_id=target_entity.id, user_id=u_entity, fwd_limit=10))
-            stats["success"] += 1
-            invites_per_account += 1
-            mark_invited_user(chat_key, raw_user_str)
-
-        except UserPrivacyRestrictedError:
-            stats["privacy"] += 1
-            privacy_users.append(raw_user_str)
-            mark_invited_user(chat_key, raw_user_str)
-
-        except UserAlreadyParticipantError:
-            stats["already"] += 1
-            mark_invited_user(chat_key, raw_user_str)
-
-        except (ChatAdminRequiredError, ChatWriteForbiddenError, ChannelPrivateError) as perm_err:
-            await client.disconnect()
-            await _send_inviting_finish_reports(
-                user_id,
-                status_msg,
-                users_list[u_idx:],
-                privacy_users,
-                stats,
-                reason=f"остановлено ({_format_tg_err_reason(perm_err)})",
-            )
+        if not client:
+            await safe_edit_text(status_msg, "Причина: ни один аккаунт пула не подключился.")
             return
 
-        except (PeerFloodError, FloodWaitError) as fl_err:
-            update_account_status_in_db(acc_id, "[WARN]")
-            tried_ids.add(acc_id)
+        if start_idx == 0:
+            await notify_admin(actor, "Запуск инвайтинга", target=target_chat_raw, account_label=phone, details=f"База: {len(users_list)}", acc_id=acc_id)
+
+        target_entity = None
+        clean_target = target_chat_raw.strip().replace("https://t.me/", "").replace("http://t.me/", "").replace("t.me/", "").lstrip("@").split("/")[0].split("?")[0]
+        try:
+            if "+" in target_chat_raw or "joinchat/" in target_chat_raw:
+                invite_hash = target_chat_raw.split("+")[-1].split("?")[0].split("/")[0].strip() if "+" in target_chat_raw else target_chat_raw.split("joinchat/")[-1].split("?")[0].split("/")[0].strip()
+                try:
+                    res = await client(ImportChatInviteRequest(invite_hash))
+                    target_entity = res.chats[0] if hasattr(res, 'chats') and res.chats else res.updates.chats[0]
+                except UserAlreadyParticipantError:
+                    chk = await client(CheckChatInviteRequest(invite_hash))
+                    target_entity = getattr(chk, 'chat', None)
+            else:
+                try:
+                    res = await client(ResolveUsernameRequest(clean_target))
+                    if getattr(res, 'chats', None):
+                        target_entity = res.chats[0]
+                except Exception:
+                    pass
+                if not target_entity:
+                    target_entity = await client.get_entity(clean_target)
+                try:
+                    await client(JoinChannelRequest(channel=target_entity))
+                except Exception:
+                    pass
+        except Exception as e:
+            await safe_edit_text(status_msg, f"Причина: {_format_tg_err_reason(e)}")
+            return
+
+        chat_key = f"id:{getattr(target_entity, 'id', clean_target)}"
+        is_broadcast_channel = bool(getattr(target_entity, 'broadcast', False) and not getattr(target_entity, 'megagroup', False))
+        existing_participants = set()
+
+        if isinstance(target_entity, Channel):
+            try:
+                full_ch = await client(GetFullChannelRequest(target_entity))
+                subs_cnt = int(getattr(full_ch.full_chat, 'participants_count', 0) or 0)
+                if is_broadcast_channel and subs_cnt >= 200:
+                    await safe_edit_text(
+                        status_msg,
+                        f"Причина: в канал с {subs_cnt} подписчиками инвайтинг невозможен (лимит Telegram для каналов — 200 чел.).",
+                    )
+                    return
+            except Exception:
+                pass
+
+        if start_idx == 0:
+            try:
+                async for p in client.iter_participants(target_entity, limit=5000):
+                    p_un = getattr(p, 'username', None)
+                    if p_un:
+                        existing_participants.add(f"@{p_un.lower()}")
+                    existing_participants.add(f"id:{p.id}")
+            except Exception:
+                pass
+            history_set = get_invited_users_for_chat(chat_key)
+            skip_set = existing_participants | history_set
+            if skip_set:
+                filtered = []
+                for u in users_list:
+                    u_low = u.lower()
+                    if u_low in skip_set or (u_low.startswith("id:") and u_low in skip_set):
+                        stats["already"] += 1
+                    else:
+                        filtered.append(u)
+                users_list = filtered
+                if not users_list:
+                    await _send_inviting_finish_reports(user_id, status_msg, [], privacy_users, stats, reason="все уже в чате/истории")
+                    return
+
+        invites_per_account = 0
+        rem_slice: List[str] = []
+        finish_reason = "завершен"
+
+        for u_idx in range(start_idx, len(users_list)):
+            if not active_inviting_tasks.get(t_key, False):
+                await _send_inviting_finish_reports(user_id, status_msg, users_list[u_idx:], privacy_users, stats, reason="остановлено")
+                return
+
+            if invites_per_account >= max_per_acc and len(accounts) > 1:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                client = None
+                found_next = False
+                for step in range(1, len(accounts)):
+                    cand_idx = (account_idx + step) % len(accounts)
+                    if accounts[cand_idx][0] in tried_ids:
+                        continue
+                    c_next, ph_next, id_next = await get_working_client(accounts[cand_idx])
+                    if c_next:
+                        account_idx, client, phone, acc_id = cand_idx, c_next, ph_next, id_next
+                        invites_per_account = 0
+                        found_next = True
+                        try:
+                            await client(JoinChannelRequest(channel=target_entity))
+                        except Exception:
+                            pass
+                        break
+                if not found_next:
+                    rem_slice = users_list[u_idx:]
+                    finish_reason = "исчерпан лимит аккаунтов"
+                    break
+
+            raw_user_str = users_list[u_idx]
+            u_entity = None
+            if raw_user_str.lower().startswith("id:") and raw_user_str[3:].isdigit():
+                try:
+                    u_entity = await client.get_entity(PeerUser(int(raw_user_str[3:])))
+                except Exception:
+                    pass
+            else:
+                clean_user = raw_user_str.strip().lstrip("@")
+                try:
+                    res_u = await client(ResolveUsernameRequest(clean_user))
+                    if getattr(res_u, 'users', None):
+                        u_entity = res_u.users[0]
+                except Exception:
+                    pass
+                if not u_entity:
+                    try:
+                        u_entity = await client.get_entity(clean_user)
+                    except Exception:
+                        pass
+
+            if not u_entity:
+                stats["not_found"] += 1
+                continue
+
+            try:
+                if getattr(target_entity, 'broadcast', False) or getattr(target_entity, 'megagroup', False):
+                    await client(InviteToChannelRequest(channel=target_entity, users=[u_entity]))
+                else:
+                    await client(AddChatUserRequest(chat_id=target_entity.id, user_id=u_entity, fwd_limit=10))
+                stats["success"] += 1
+                invites_per_account += 1
+                mark_invited_user(chat_key, raw_user_str)
+
+            except UserPrivacyRestrictedError:
+                stats["privacy"] += 1
+                privacy_users.append(raw_user_str)
+                mark_invited_user(chat_key, raw_user_str)
+
+            except UserAlreadyParticipantError:
+                stats["already"] += 1
+                mark_invited_user(chat_key, raw_user_str)
+
+            except (ChatAdminRequiredError, ChatWriteForbiddenError, ChannelPrivateError) as perm_err:
+                await _send_inviting_finish_reports(
+                    user_id,
+                    status_msg,
+                    users_list[u_idx:],
+                    privacy_users,
+                    stats,
+                    reason=f"остановлено ({_format_tg_err_reason(perm_err)})",
+                )
+                return
+
+            except (PeerFloodError, FloodWaitError) as fl_err:
+                update_account_status_in_db(acc_id, "[WARN]")
+                tried_ids.add(acc_id)
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                client = None
+
+                other_accs = [a for a in accounts if a[0] not in tried_ids and a[7] != "[ERR]"]
+                paused_inviting_states[t_key] = {
+                    "user_id": user_id,
+                    "status_msg": status_msg,
+                    "target_chat": target_chat_raw,
+                    "users_list": users_list,
+                    "idx": u_idx,
+                    "delay_min": delay_min,
+                    "delay_max": delay_max,
+                    "acc_limit": max_per_acc,
+                    "stats": stats,
+                    "privacy_users": privacy_users,
+                    "tried_acc_ids": tried_ids,
+                }
+                btns = []
+                for oa in other_accs[:10]:
+                    btns.append([InlineKeyboardButton(text=f"Продолжить с +{oa[1]}", callback_data=f"inv_cont:{t_key}:{oa[0]}")])
+                btns.append([InlineKeyboardButton(text="Остановить и выгрузить", callback_data=f"inv_stop:{t_key}")])
+
+                pause_txt = (
+                    f"<b>Пауза инвайтинга ({u_idx}/{len(users_list)})</b>\n\n"
+                    f"Причина: {_format_tg_err_reason(fl_err)} на +{phone}\n"
+                    f"Успешно: {stats['success']} | Privacy: {stats['privacy']}\n\n"
+                    + ("Выберите аккаунт для продолжения:" if other_accs else "Свободных аккаунтов нет.")
+                )
+                await safe_edit_text(status_msg, pause_txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
+                return
+
+            except (UserNotMutualContactError, UserChannelsTooMuchError):
+                stats["failed"] += 1
+            except Exception:
+                stats["failed"] += 1
+
+            if (u_idx + 1) % 3 == 0 or u_idx == len(users_list) - 1:
+                try:
+                    await safe_edit_text(
+                        status_msg,
+                        f"<b>Инвайтинг ({u_idx + 1}/{len(users_list)})</b>\n"
+                        f"Аккаунт: +{phone}\n"
+                        f"Успешно: {stats['success']} | Privacy: {stats['privacy']} | Уже: {stats['already']} | Ош: {stats['failed']}",
+                        reply_markup=stop_kb,
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(random.uniform(delay_min, delay_max))
+
+        await _send_inviting_finish_reports(user_id, status_msg, rem_slice, privacy_users, stats, reason=finish_reason)
+    finally:
+        active_inviting_tasks.pop(t_key, None)
+        unregister_active_task(task_uid)
+        if client:
             try:
                 await client.disconnect()
             except Exception:
                 pass
-
-            other_accs = [a for a in accounts if a[0] not in tried_ids and a[7] != "[ERR]"]
-            paused_inviting_states[t_key] = {
-                "user_id": user_id,
-                "status_msg": status_msg,
-                "target_chat": target_chat_raw,
-                "users_list": users_list,
-                "idx": u_idx,
-                "delay_min": delay_min,
-                "delay_max": delay_max,
-                "acc_limit": max_per_acc,
-                "stats": stats,
-                "privacy_users": privacy_users,
-                "tried_acc_ids": tried_ids,
-            }
-            btns = []
-            for oa in other_accs[:10]:
-                btns.append([InlineKeyboardButton(text=f"Продолжить с +{oa[1]}", callback_data=f"inv_cont:{t_key}:{oa[0]}")])
-            btns.append([InlineKeyboardButton(text="Остановить и выгрузить", callback_data=f"inv_stop:{t_key}")])
-
-            pause_txt = (
-                f"<b>Пауза инвайтинга ({u_idx}/{len(users_list)})</b>\n\n"
-                f"Причина: {_format_tg_err_reason(fl_err)} на +{phone}\n"
-                f"Успешно: {stats['success']} | Privacy: {stats['privacy']}\n\n"
-                + ("Выберите аккаунт для продолжения:" if other_accs else "Свободных аккаунтов нет.")
-            )
-            await safe_edit_text(status_msg, pause_txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
-            return
-
-        except (UserNotMutualContactError, UserChannelsTooMuchError):
-            stats["failed"] += 1
-        except Exception:
-            stats["failed"] += 1
-
-        if (u_idx + 1) % 3 == 0 or u_idx == len(users_list) - 1:
-            try:
-                await safe_edit_text(
-                    status_msg,
-                    f"<b>Инвайтинг ({u_idx + 1}/{len(users_list)})</b>\n"
-                    f"Аккаунт: +{phone}\n"
-                    f"Успешно: {stats['success']} | Privacy: {stats['privacy']} | Уже: {stats['already']} | Ош: {stats['failed']}",
-                    reply_markup=stop_kb,
-                )
-            except Exception:
-                pass
-        await asyncio.sleep(random.uniform(delay_min, delay_max))
-
-    if client:
-        try:
-            await client.disconnect()
-        except Exception:
-            pass
-    active_inviting_tasks.pop(t_key, None)
-    await _send_inviting_finish_reports(user_id, status_msg, [], privacy_users, stats, reason="завершен")
-
 
 # =========================================================
 # СБОР КОММЕНТАРИЕВ (ПОСТЫ/КАНАЛЫ, БИО, ЖИВОСТЬ, ОТКР. КОММЕНТЫ)
 # =========================================================
 
 comments_pending_requests: Dict[str, dict] = {}
-active_comments_tasks: Dict[str, bool] = {}
 
 
 @dp.callback_query(F.data == "menu:comments")
@@ -4243,6 +5150,8 @@ async def run_comments_collection(
     acc_label = acc_info.get('label', 'Неизвестный аккаунт') if acc_info else 'Неизвестный аккаунт'
     acc_id = acc_info.get('id') if acc_info else None
     task_key = f"{actor.id}_{int(datetime.now().timestamp())}"
+    task_uid = f"cm:{task_key}"
+    register_active_task(task_uid, "Сбор комментов", actor.id, text[:40], f"task_stop:{task_uid}")
 
     try:
         channel = None
@@ -4479,49 +5388,20 @@ async def run_comments_collection(
             pass
     finally:
         active_comments_tasks.pop(task_key, None)
+        unregister_active_task(task_uid)
         if should_disconnect and parser_client:
             try:
                 await parser_client.disconnect()
             except Exception:
                 pass
-
+# === КОНЕЦ ЧАСТИ 3/4 ===
+# === ЧАСТЬ 4/4 ===
 # =========================================================
 # ПОИСК КАНАЛОВ И ЧАТОВ ПО ГОРОДУ / БАЗЕ КЛЮЧЕЙ + КЭШ + ПАРСИНГ ССЫЛОК
 # =========================================================
 
-import time
-from telethon.tl.functions.contacts import SearchRequest as TgContactsSearchRequest
-
-try:
-    from telethon.tl.functions.channels import GetChannelRecommendationsRequest
-except ImportError:
-    GetChannelRecommendationsRequest = None
-
-try:
-    from telethon.tl.types import Chat
-except ImportError:
-    Chat = Channel
-
-try:
-    from telethon.tl.types import MessageEntityTextUrl, KeyboardButtonUrl
-except ImportError:
-    MessageEntityTextUrl = None
-    KeyboardButtonUrl = None
-
-try:
-    from telethon.errors import AuthKeyUnregisteredError, UserDeactivatedError, UserDeactivatedBanError
-except ImportError:
-    AuthKeyUnregisteredError = Exception
-    UserDeactivatedError = Exception
-    UserDeactivatedBanError = Exception
-
-if "ChannelSearchSG" not in globals():
-    class ChannelSearchSG(StatesGroup):
-        waiting_for_keyword = State()
-
 tg_search_pending_inputs: Dict[str, str] = {}
 tg_search_sessions: Dict[str, dict] = {}
-active_tg_search_tasks: Dict[str, bool] = {}
 
 _RAW_CITY_KEYWORDS = """
 новости, новости дня, главные новости, свежие новости, плохие новости, хорошие новости, срочные новости,
@@ -4703,55 +5583,51 @@ termiz, джизак, jizzax, навои, navoi, ургенч, urgench, ангр
 ищу фотографа, ищу видеографа, ищу тату мастера, ищу парикмахера, ищу визажиста, ищу массажиста, ищу бухгалтера, ищу юриста, ищу адвоката, ищу программиста, ищу дизайнера, ищу таргетолога, ищу сммщика,
 ищу монтажника, ищу напарника, ищу партнера, ищу инвестора, ищу поставщика, ищу клиента, ищу заказчика, ищу сожителя, ищу соседку, ищу комнату, ищу однушку, ищу двушку, ищу дом, ищу дачу, ищу гараж, ищу склад,
 ищу офис, ищу помещение, ищу паркоместо, ищу работу срочно, ищу подработку на день, нужен совет, нужна помощь, нужна кровь, доноры крови, нужен свидетель, ищу очевидцев, дтп свидетели, видеорегистратор,
-записи с камер, ищу запись, ищу очевидца, ищу попутную машину, ищу трансфер, ищу гида, ищу переводчика, ищу тренера, ищу команду, ищу игроков, ищу музыкантов, ищу вокалиста, ищу модель тфп, тфп, tfp, 
-ищу блогера, бартер, сотрудничество, ищу подрядчика, нужен транспорт, отдам, отдам бесплатно, приму в дар, заберите, за сок, за шоколадку, за вкусняшку, символическая цена, срочная продажа, продам срочно, 
+записи с камер, ищу запись, ищу очевидца, ищу попутную машину, ищу трансфер, ищу гида, ищу переводчика, ищу тренера, ищу команду, ищу игроков, ищу музыкантов, ищу вокалиста, ищу модель тфп, тфп, tfp,
+ищу блогера, бартер, сотрудничество, ищу подрядчика, нужен транспорт, отдам, отдам бесплатно, приму в дар, заберите, за сок, за шоколадку, за вкусняшку, символическая цена, срочная продажа, продам срочно,
 торг уместен, без торга, недорого, дешево, почти даром, распродам, ликвидация товара, закрытие магазина, остатки товара, неликвид, брак, уцененный товар, с витрины, после ремонта, на запчасти, под восстановление,
 самовывоз, вывоз, утилизация, срочный выкуп, выкуп авто, автовыкуп, битые авто, автохлам, скупка техники, скупка золота, скупка телефонов, скупка ноутбуков, скупка антиквариата, антиквариат, винтажная барахолка,
-блошиный рынок, блошка, гаражная распродажа, расхламление шкафа, разбор гардероба, комиссионный, сток центр, дисконт, секонд хенд, мужская барахолка, женская барахолка, детская барахолка, автобарахолка, 
+блошиный рынок, блошка, гаражная распродажа, расхламление шкафа, разбор гардероба, комиссионный, сток центр, дисконт, секонд хенд, мужская барахолка, женская барахолка, детская барахолка, автобарахолка,
 мотобарахолка, велобарахолка, технобарахолка, стройбарахолка, мебельная барахолка, книжная барахолка, рыболовная барахолка, охотничья барахолка, военторг, экипировка, тактика, снаряжение, туристическая барахолка,
 музыкальная барахолка, фотобарахолка, запчасти бу, шины диски, резина бу, колеса, аккумуляторы, стройматериалы остатки, металлобаза, пиломатериалы, дрова, уголь, пеллеты, сено, зерно, комбикорм, сельхозпродукция,
 фермеры, домашние продукты, мясо домашнее, молоко яйца, мед, картошка, овощи фрукты, ягоды, саженцы, кустарники, перегной, чернозем, торф, навоз, стройрынок, хозтовары, грузоперевозки, грузотакси, газель, фура,
-манипулятор, трал, кран, спецтехника, экскаватор, погрузчик, самосвал, вывоз мусора, вывоз строймусора, доставка грузов, сборный груз, догруз, обратный груз, попутный груз, логистика, диспетчер, ати, ati, дальнобой, 
-дальнобойщики, фуры, стоянка фур, весовой контроль, платон, тахограф, пропуск мкад, перевозка животных, перевозка вещей, переезд под ключ, квартирный переезд, офисный переезд, дачный переезд, междугороднее такси, 
+манипулятор, трал, кран, спецтехника, экскаватор, погрузчик, самосвал, вывоз мусора, вывоз строймусора, доставка грузов, сборный груз, догруз, обратный груз, попутный груз, логистика, диспетчер, ати, ati, дальнобой,
+дальнобойщики, фуры, стоянка фур, весовой контроль, платон, тахограф, пропуск мкад, перевозка животных, перевозка вещей, переезд под ключ, квартирный переезд, офисный переезд, дачный переезд, междугороднее такси,
 трансфер в аэропорт, встреча в аэропорту, прокат прицепов, автовоз, пригон авто, авто из европы, авто из сша, авто из кореи, авто из китая, авто из японии, растаможка, утильсбор, эптс, сбктс, техосмотр,
-диагностическая карта, осаго, каско, зеленая полоса, автоподборщик, выездная диагностика, эндоскопия двигателя, толщиномер, проверка авто, вин код, автотека, карфакс, мотоэвакуатор, скутеры, питбайки, 
+диагностическая карта, осаго, каско, зеленая полоса, автоподборщик, выездная диагностика, эндоскопия двигателя, толщиномер, проверка авто, вин код, автотека, карфакс, мотоэвакуатор, скутеры, питбайки,
 квадроциклы, снегоходы, лодки, катера, моторы, прицепы, автозапчасти, авторазбор, контрактные двигатели, акпп, кузовщина, лобовые стекла, тонировка, детейлинг, полировка авто, керамика, шумоизоляция,
-автомойка, химчистка салона, автоэлектрик, чип тюнинг, удаление катализатора, гбо, развал схождение, ремонт кпп, ремонт турбин, ремонт рулевых реек, ремонт стартеров, автокондиционеры, прокат авто, 
+автомойка, химчистка салона, автоэлектрик, чип тюнинг, удаление катализатора, гбо, развал схождение, ремонт кпп, ремонт турбин, ремонт рулевых реек, ремонт стартеров, автокондиционеры, прокат авто,
 лизинг авто, выкуп под такси, аренда под такси, подработка на день, ежедневная оплата, оплата сразу, выплаты каждый день, шабашки, халтура на час, ночная смена, дневная смена, гибкий график,
 свободный график, без опыта, студенты работа, школьники работа, подработка подросткам, грузчик, комплектовщик, упаковщик, стикеровщик, фасовщик, маркировщик, сортировщик, кладовщик, водитель категории b,
-водитель категории c, водитель категории e, экспедитор, пеший курьер, велокурьер, автокурьер, сборщик заказов, продавец, кассир, мерчендайзер, промоутер, расклейщик, раздача листовок, тайный покупатель, 
-администратор, менеджер, оператор колл центра, техподдержка, диспетчер на дому, модератор, копирайтер, рерайтер, набор текста, транскрибация, официант, бармен, повар, сушист, пицмейкер, бариста, пекарь, 
+водитель категории c, водитель категории e, экспедитор, пеший курьер, велокурьер, автокурьер, сборщик заказов, продавец, кассир, мерчендайзер, промоутер, расклейщик, раздача листовок, тайный покупатель,
+администратор, менеджер, оператор колл центра, техподдержка, диспетчер на дому, модератор, копирайтер, рерайтер, набор текста, транскрибация, официант, бармен, повар, сушист, пицмейкер, бариста, пекарь,
 посудомойка, горничная, уборщица, дворник, сторож, охранник, контролер, вахтерша, нянечка, сиделка, репетиторство, массовка, съемки в кино, моделинг, хостес, аниматор, тату модель, сварщик вахта, монтажник вахта,
-разнорабочий вахта, север вахта, водитель вахта, повар вахта, горничная вахта, работа в охране, работа на складе, работа в магазине, работа в кафе, работа в ресторане, работа в отеле, работа в такси, работа курьером, 
+разнорабочий вахта, север вахта, водитель вахта, повар вахта, горничная вахта, работа в охране, работа на складе, работа в магазине, работа в кафе, работа в ресторане, работа в отеле, работа в такси, работа курьером,
 работа на пвз, менеджер пвз, оператор пвз, работа с детьми, работа для мам, подработка вечером, подработка в выходные, фриланс заказы, биржа фриланса, ищу специалиста рф, заказы на ремонт, заказы на стройку,
-ищу исполнителя, заказы для мастеров, внимание всем, срочное сообщение, экстренное оповещение, воздушная тревога, ракетная опасность, беспилотники, бпла, дроны в небе, работа пво, прилеты, отбой тревоги, 
-сирены, убежище, бомбоубежище, укрытия карта, пункт временного размещения, пвр, эвакуационный поезд, гуманитарный коридор, комендантский час, блокпост, проверка документов, перекрыта улица, дтп сейчас, 
+ищу исполнителя, заказы для мастеров, внимание всем, срочное сообщение, экстренное оповещение, воздушная тревога, ракетная опасность, беспилотники, бпла, дроны в небе, работа пво, прилеты, отбой тревоги,
+сирены, убежище, бомбоубежище, укрытия карта, пункт временного размещения, пвр, эвакуационный поезд, гуманитарный коридор, комендантский час, блокпост, проверка документов, перекрыта улица, дтп сейчас,
 пробка онлайн, гололедица, занос на трассе, туман, штормовое предупреждение, уровень воды, паводок, ледоход, лесной пожар, дым в городе, запах гари, выбросы, экология, радиация, качество воздуха, отключение отопления,
-прорыв трубы, нет газа, нет интернета, сбой связи, обрыв проводов, упало дерево, открытый люк, стая собак, агрессивные собаки, бешенство, клещи, карантин, вспышка, мошенничество схема, звонят мошенники, 
-фальшивые деньги, закладчики, наркотики стоп, потерялся ребенок, внимание розыск, ориентировка, фоторобот, угнали авто, угон, украли велосипед, украли телефон, карманник в автобусе, хулиганы в парке, пожарная часть, 
-оперативный штаб, сводки с мест, экстренные службы, телефон доверия, горячая вода отключение, плановое отключение, аварийная служба, водоканал авария, теплосети, электросети, обрыв лэп, подтопление, сель, лавина, 
+прорыв трубы, нет газа, нет интернета, сбой связи, обрыв проводов, упало дерево, открытый люк, стая собак, агрессивные собаки, бешенство, клещи, карантин, вспышка, мошенничество схема, звонят мошенники,
+фальшивые деньги, закладчики, наркотики стоп, потерялся ребенок, внимание розыск, ориентировка, фоторобот, угнали авто, угон, украли велосипед, украли телефон, карманник в автобусе, хулиганы в парке, пожарная часть,
+оперативный штаб, сводки с мест, экстренные службы, телефон доверия, горячая вода отключение, плановое отключение, аварийная служба, водоканал авария, теплосети, электросети, обрыв лэп, подтопление, сель, лавина,
 землетрясение, толчки, магнитные бури, шквал, град, ливни, заторы на дорогах, гололед на трассе, снежные заносы, чистка дорог, реагенты, ямочный ремонт, сбили человека, наезд на пешехода, горит дом, горит лес,
 взрыв газа, кто куда, с кем пойти, ищу компанию на вечер, кто в кино, кто в бар, кто на кофе, кто в зал, напарник в зал, спарринг партнер, поиграть в футбол, поиграть в волейбол, поиграть в баскетбол, настольный теннис где,
-бильярд компания, покер клуб, мафия игра, бункер игра, настольные игры вечер, квиз, квизы, мозгобойня, что где когда, быстрые свидания, спиддейтинг, клуб по интересам, книжный клуб, разговорный клуб английский, языковой обмен, 
+бильярд компания, покер клуб, мафия игра, бункер игра, настольные игры вечер, квиз, квизы, мозгобойня, что где когда, быстрые свидания, спиддейтинг, клуб по интересам, книжный клуб, разговорный клуб английский, языковой обмен,
 танцы, сальса, бачата, кизомба, хип хоп танцы, студия танцев, вокал студия, хор, джем сейшн, квартирник, опен эйр, рейв, афтепати, вписка, коттедж на сутки, баня на дровах, чан, поход выходного дня, пвд, сплав на байдарках,
-сапборды, сапы, каяки, велопробег, ночная покатушка, мотосезон, открытие сезона, закрытие сезона, автоклуб, сходка, автосходка, автопробег, фотопрогулка, скетч встреча, пикник, экоактивисты, раздельный сбор, своп, книгообмен, 
+сапборды, сапы, каяки, велопробег, ночная покатушка, мотосезон, открытие сезона, закрытие сезона, автоклуб, сходка, автосходка, автопробег, фотопрогулка, скетч встреча, пикник, экоактивисты, раздельный сбор, своп, книгообмен,
 буккроссинг, фримаркет, дармарка, гараж сейл, маркет выходного дня, ярмарка мастеров, фестиваль еды, уличная еда, стритфуд, дегустация, винный клуб, чайный клуб, киноклуб, ночной кинопоказ, автокинотеатр, стендап вечер,
-открытый микрофон юмор, караоке батл, клуб любителей, фанаты, фан клуб, коллекционеры, нумизматика, филателия, моделизм, лего, страйкбольный клуб, пейнтбол клуб, лазертаг, тир, лучный тир, конный клуб, верховая езда, 
+открытый микрофон юмор, караоке батл, клуб любителей, фанаты, фан клуб, коллекционеры, нумизматика, филателия, моделизм, лего, страйкбольный клуб, пейнтбол клуб, лазертаг, тир, лучный тир, конный клуб, верховая езда,
 что происходит, что случилось, почему так, куда катится, за гранью, на самом деле, без купюр, по факту, по делу, как есть, из первых уст, от очевидцев, с места событий, прямой эфир, онлайн камера, вебкамеры, вебки города,
-вид сверху, аэросъемка, новости с колес, утренний дайджест, вечерняя сводка, итоги дня, итоги недели, главное за день, за сутки, пульс района, голос улицы, подслушка района, слито в сеть, утекло в сеть, кадры дня, 
+вид сверху, аэросъемка, новости с колес, утренний дайджест, вечерняя сводка, итоги дня, итоги недели, главное за день, за сутки, пульс района, голос улицы, подслушка района, слито в сеть, утекло в сеть, кадры дня,
 видео дня, фото дня, мем дня, цитата дня, тема дня, обсуждение дня, опрос, голосование, петиция, сбор подписей, обращение к властям, горячая линия, приемная, жалоба мэру, ответ администрации, пресс служба, официальный канал,
-верифицированный, резервный канал, запасной канал, новый канал, переехали сюда, чат бот, предложка, прислать новость, бот обратной связи, админ, сотрудничество реклама, прайс на рекламу, взаимопиар, вп, меги, сетка каналов, 
-папка с каналами, каталог каналов, подборка каналов, топ каналов, рейтинг каналов, черный рынок, теневой канал, закрытый доступ, приват, вип канал, закрытка, по заявкам, вход по ссылке, инвайт, без спама, правила чата, 
+верифицированный, резервный канал, запасной канал, новый канал, переехали сюда, чат бот, предложка, прислать новость, бот обратной связи, админ, сотрудничество реклама, прайс на рекламу, взаимопиар, вп, меги, сетка каналов,
+папка с каналами, каталог каналов, подборка каналов, топ каналов, рейтинг каналов, черный рынок, теневой канал, закрытый доступ, приват, вип канал, закрытка, по заявкам, вход по ссылке, инвайт, без спама, правила чата,
 флуд запрещен, барахолка без правил, свободная стена, доска почета, герои города, люди города, лица города, история города, старые фото, ретро фото, архив города, как было раньше, ностальгия, достопримечательности города"""
 
 CITY_SEARCH_KEYWORDS: List[str] = list(dict.fromkeys(
     k.strip() for k in _RAW_CITY_KEYWORDS.replace("\n", " ").split(",") if k.strip()
 ))
 
-
-# =========================================================
-# БАЗА ДАННЫХ КЭША ПОИСКА КАНАЛОВ
-# =========================================================
 
 def _ensure_tg_search_cache_table():
     with sqlite3.connect(DB_PATH) as conn:
@@ -5401,12 +6277,12 @@ async def tg_search_filter_callback(callback: types.CallbackQuery):
 async def tg_search_export_txt_callback(callback: types.CallbackQuery):
     if not await check_access(callback):
         return
-    await callback.answer()
     search_key = callback.data.split(":", 1)[1]
     sess = tg_search_sessions.get(search_key)
     if not sess or (not sess["items"] and not sess.get("all_parsed_pub_links")):
         await callback.answer("Нет данных для выгрузки", show_alert=True)
         return
+    await callback.answer()
 
     flt = sess.get("filter", "all")
     txt_data = _build_tg_search_txt(sess, flt=flt, links_only=False)
@@ -5422,7 +6298,6 @@ async def tg_search_export_txt_callback(callback: types.CallbackQuery):
 async def tg_search_export_links_callback(callback: types.CallbackQuery):
     if not await check_access(callback):
         return
-    await callback.answer()
     search_key = callback.data.split(":", 1)[1]
     sess = tg_search_sessions.get(search_key)
     if not sess or not sess["items"]:
@@ -5434,6 +6309,7 @@ async def tg_search_export_links_callback(callback: types.CallbackQuery):
     if not txt_data.strip():
         await callback.answer("По фильтру пусто", show_alert=True)
         return
+    await callback.answer()
     doc = BufferedInputFile(txt_data.encode("utf-8"), filename=f"links_{flt}_{search_key}.txt")
     await callback.message.answer_document(doc, caption=f"Только ссылки ({flt})")
 
@@ -5453,6 +6329,8 @@ async def run_tg_keyword_search(
     rotator = _SearchPoolRotator(entries)
     search_key = f"s_{actor.id}_{int(time.time()) % 100000}"
     active_tg_search_tasks[search_key] = True
+    task_uid = f"tgs:{search_key}"
+    register_active_task(task_uid, "Поиск каналов", actor.id, f"{keyword[:30]} ({mode})", f"task_stop:{task_uid}")
     stop_kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="Стоп и выгрузить", callback_data=f"stop_tg_search:{search_key}")]
     ])
@@ -5797,10 +6675,11 @@ async def run_tg_keyword_search(
             pass
     finally:
         active_tg_search_tasks.pop(search_key, None)
+        unregister_active_task(task_uid)
         await rotator.close_current()
 
 # =========================================================
-# РАССЫЛКА (В ЛС ИЛИ В КОММЕНТАРИИ КАНАЛОВ БЕЗ ВСТУПЛЕНИЯ)
+# РАССЫЛКА (ЛС / КОММЕНТАРИИ КАНАЛОВ + ОТЛОЖЕННЫЙ СТАРТ)
 # =========================================================
 
 mailing_pending_configs: Dict[str, dict] = {}
@@ -5885,8 +6764,8 @@ async def process_mailing_targets(message: types.Message, state: FSMContext):
     m_mode = data.get("mail_mode", "dm")
     targets = []
     for ln in raw_lines:
-        raw_s = ln.strip().split("|")[0].strip()
-        if not raw_s:
+        raw_s = _clean_tg_target_line(ln)
+        if not raw_s or raw_s.lower().startswith("id:"):
             continue
         if m_mode == "channels":
             if "+" in raw_s or "joinchat/" in raw_s:
@@ -5933,14 +6812,14 @@ async def skip_mailing_media(callback: types.CallbackQuery, state: FSMContext):
 async def process_mailing_media(message: types.Message, state: FSMContext):
     ts = int(time.time())
     if message.photo:
-        dest = os.path.join(TEMP_PHOTOS_DIR, f"mm_{message.from_user.id}_{ts}.jpg")
+        dest = os.path.join(MAILING_MEDIA_DIR, f"mm_{message.from_user.id}_{ts}.jpg")
         ok = await download_tg_file(message.photo[-1], destination=dest)
     elif message.video:
-        dest = os.path.join(TEMP_PHOTOS_DIR, f"mm_{message.from_user.id}_{ts}.mp4")
+        dest = os.path.join(MAILING_MEDIA_DIR, f"mm_{message.from_user.id}_{ts}.mp4")
         ok = await download_tg_file(message.video, destination=dest)
     else:
         ext = os.path.splitext(message.document.file_name or "file.bin")[1]
-        dest = os.path.join(TEMP_PHOTOS_DIR, f"mm_{message.from_user.id}_{ts}{ext}")
+        dest = os.path.join(MAILING_MEDIA_DIR, f"mm_{message.from_user.id}_{ts}{ext}")
         ok = await download_tg_file(message.document, destination=dest)
 
     if not ok:
@@ -5961,6 +6840,8 @@ async def _show_mailing_confirm(target_msg: types.Message, user_id: int, state: 
         "media": data.get("mail_media", []),
         "delay": "20-35",
         "skip_dup": True,
+        "schedule_sec": 0,
+        "schedule_label": "Сейчас",
     }
     await state.clear()
     txt, kb = _render_mailing_confirm(cfg_key)
@@ -5973,6 +6854,8 @@ def _render_mailing_confirm(cfg_key: str) -> tuple[str, InlineKeyboardMarkup]:
         return "Запрос устарел.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]])
     d = cfg["delay"]
     sd = cfg["skip_dup"]
+    sc = cfg.get("schedule_sec", 0)
+    sc_lbl = cfg.get("schedule_label", "Сейчас")
     m_lbl = "ЛС" if cfg["mode"] == "dm" else "Комментарии каналов (без вступления)"
     acc_row = get_account_by_id(cfg["acc_id"]) if cfg["acc_id"] > 0 else None
     acc_lbl = f"+{acc_row[2]}" if acc_row else "Системный"
@@ -5982,7 +6865,8 @@ def _render_mailing_confirm(cfg_key: str) -> tuple[str, InlineKeyboardMarkup]:
         f"Режим: <b>{m_lbl}</b>\n"
         f"Аккаунт: <b>{acc_lbl}</b>\n"
         f"Целей: <b>{len(cfg['targets'])}</b> | Медиа: {'Да' if cfg['media'] else 'Нет'}\n"
-        f"Задержка: <b>{d} сек</b> | Пропуск повторов: <b>{'Да' if sd else 'Нет'}</b>\n\n"
+        f"Задержка: <b>{d} сек</b> | Пропуск повторов: <b>{'Да' if sd else 'Нет'}</b>\n"
+        f"Запуск: <b>{html.escape(sc_lbl)}</b>\n\n"
         f"<code>{html.escape(cfg['text'][:220])}</code>"
     )
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -5990,6 +6874,12 @@ def _render_mailing_confirm(cfg_key: str) -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton(text=f"{'[x] ' if d == '15-25' else ''}15-25с", callback_data=f"mail_cfg:{cfg_key}:d:15-25"),
             InlineKeyboardButton(text=f"{'[x] ' if d == '20-35' else ''}20-35с", callback_data=f"mail_cfg:{cfg_key}:d:20-35"),
             InlineKeyboardButton(text=f"{'[x] ' if d == '45-80' else ''}45-80с", callback_data=f"mail_cfg:{cfg_key}:d:45-80"),
+        ],
+        [
+            InlineKeyboardButton(text=f"{'[x] ' if sc == 0 else ''}Сейчас", callback_data=f"mail_cfg:{cfg_key}:sc:0"),
+            InlineKeyboardButton(text=f"{'[x] ' if sc == 900 else ''}+15м", callback_data=f"mail_cfg:{cfg_key}:sc:900"),
+            InlineKeyboardButton(text=f"{'[x] ' if sc == 3600 else ''}+1ч", callback_data=f"mail_cfg:{cfg_key}:sc:3600"),
+            InlineKeyboardButton(text="ЧЧ:ММ", callback_data=f"mail_sched_custom:{cfg_key}"),
         ],
         [
             InlineKeyboardButton(text=f"Пропуск повторов: {'Вкл' if sd else 'Выкл'}", callback_data=f"mail_cfg:{cfg_key}:dup:1"),
@@ -6011,8 +6901,80 @@ async def mailing_cfg_toggle(callback: types.CallbackQuery):
         cfg["delay"] = val
     elif kind == "dup":
         cfg["skip_dup"] = not cfg["skip_dup"]
+    elif kind == "sc":
+        sec = int(val)
+        cfg["schedule_sec"] = sec
+        if sec == 0:
+            cfg["schedule_label"] = "Сейчас"
+        else:
+            start_dt = (datetime.now() + timedelta(seconds=sec)).strftime("%d.%m %H:%M")
+            cfg["schedule_label"] = f"через {sec // 60} мин ({start_dt})"
     txt, kb = _render_mailing_confirm(cfg_key)
     await safe_edit_text(callback.message, txt, reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("mail_sched_custom:"))
+async def mailing_schedule_custom_prompt(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    cfg_key = callback.data.split(":", 1)[1]
+    if cfg_key not in mailing_pending_configs:
+        await safe_edit_text(callback.message, "Запрос устарел.")
+        return
+    await state.update_data(schedule_cfg_key=cfg_key)
+    await state.set_state(MailingSG.waiting_for_schedule)
+    await callback.message.answer(
+        "Укажите время запуска по серверу (текущее время сервера: "
+        f"<b>{datetime.now().strftime('%H:%M')}</b>)\n"
+        "Формат: <code>18:30</code> или <code>+45м</code> / <code>+2ч</code>:",
+        parse_mode="HTML",
+    )
+
+
+def _parse_schedule_input(raw_str: str) -> tuple[Optional[int], str]:
+    s = (raw_str or "").strip().lower()
+    m_rel = re.match(r'^\+?(\d+)\s*([мmчh])$', s)
+    if m_rel:
+        val = int(m_rel.group(1))
+        unit = m_rel.group(2)
+        sec = val * 3600 if unit in ("ч", "h") else val * 60
+        if sec <= 0 or sec > 7 * 86400:
+            return None, ""
+        dt_str = (datetime.now() + timedelta(seconds=sec)).strftime("%d.%m %H:%M")
+        return sec, f"через {val}{'ч' if unit in ('ч', 'h') else 'м'} ({dt_str})"
+
+    m_hm = re.match(r'^(\d{1,2})[:.](\d{2})$', s)
+    if m_hm:
+        hh, mm = int(m_hm.group(1)), int(m_hm.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            return None, ""
+        now = datetime.now()
+        target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        sec = int((target - now).total_seconds())
+        return sec, f"в {target.strftime('%d.%m %H:%M')}"
+
+    return None, ""
+
+
+@dp.message(MailingSG.waiting_for_schedule, F.text)
+async def process_mailing_schedule_input(message: types.Message, state: FSMContext):
+    data = await state.get_data()
+    cfg_key = data.get("schedule_cfg_key", "")
+    cfg = mailing_pending_configs.get(cfg_key)
+    if not cfg:
+        await state.clear()
+        await message.answer("Запрос устарел.")
+        return
+    sec, lbl = _parse_schedule_input(message.text)
+    if sec is None:
+        await message.answer("Неверный формат. Введите например <code>18:30</code> или <code>+45м</code>:", parse_mode="HTML")
+        return
+    cfg["schedule_sec"] = sec
+    cfg["schedule_label"] = lbl
+    await state.clear()
+    txt, kb = _render_mailing_confirm(cfg_key)
+    await message.answer(txt, reply_markup=kb, parse_mode="HTML")
 
 
 @dp.callback_query(F.data.startswith("mail_go:"))
@@ -6031,7 +6993,9 @@ async def mailing_launch_cb(callback: types.CallbackQuery):
         auto_rotate=0, mail_mode=cfg["mode"],
     )
     d_parts = [float(x) for x in cfg["delay"].split("-")]
-    await safe_edit_text(callback.message, f"Рассылка #{m_id} запущена.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
+    sched_sec = int(cfg.get("schedule_sec", 0))
+    info_txt = f"Рассылка #{m_id} запланирована ({cfg.get('schedule_label', '')})." if sched_sec > 0 else f"Рассылка #{m_id} запущена."
+    await safe_edit_text(callback.message, info_txt, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
     asyncio.create_task(
         run_background_mailing(
             callback.from_user,
@@ -6044,6 +7008,7 @@ async def mailing_launch_cb(callback: types.CallbackQuery):
             delay_min=d_parts[0],
             delay_max=d_parts[1],
             skip_dup=cfg["skip_dup"],
+            start_delay_sec=sched_sec,
         )
     )
 
@@ -6206,52 +7171,85 @@ async def run_background_mailing(
     init_success: int = 0,
     init_failed: int = 0,
     tried_ids: Optional[set] = None,
+    start_delay_sec: int = 0,
 ):
     user_id = actor.id
     active_mailing_tasks[mailing_id] = True
+    task_uid = f"mail:{mailing_id}"
+    register_active_task(task_uid, f"Рассылка #{mailing_id}", user_id, f"{'Комменты' if mail_mode == 'channels' else 'ЛС'} ({len(targets)})", f"task_stop:{task_uid}")
     tried_acc_ids = set(tried_ids or set())
     stop_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Остановить", callback_data=f"stop_mail:{mailing_id}")]])
-    status_msg = await bot.send_message(user_id, f"Рассылка #{mailing_id}: подключение...", reply_markup=stop_kb)
-
-    sess_str = ""
-    acc_phone = "Системный"
-    if acc_id == 0:
-        sess_str = SYSTEM_SESSION_ENV
-    else:
-        acc_row = get_account_by_id(acc_id)
-        if acc_row:
-            acc_phone = f"+{acc_row[2]}"
-            sess_str = acc_row[3]
-
-    client = await _connect_telethon_with_fallback(sess_str) if sess_str else None
-    if not client or not await asyncio.wait_for(client.is_user_authorized(), timeout=10.0):
-        if client:
-            try:
-                await client.disconnect()
-            except Exception:
-                pass
-        if acc_id > 0:
-            update_account_status_in_db(acc_id, "[ERR]")
-        finish_mailing_record(mailing_id, init_success, init_failed, "error")
-        await safe_edit_text(status_msg, f"Причина: не удалось подключиться к аккаунту {acc_phone}.")
-        return
-
-    update_account_last_mailed(acc_id)
-    if start_index == 0:
-        await notify_admin(
-            actor,
-            f"Запуск рассылки #{mailing_id} ({'Комменты' if mail_mode == 'channels' else 'ЛС'})",
-            target=f"Целей: {len(targets)}",
-            account_label=acc_phone,
-            acc_id=acc_id,
-        )
-
-    success = init_success
-    failed = init_failed
-    skipped_dup = 0
-    errors_log: List[str] = []
+    client = None
 
     try:
+        if start_delay_sec > 0:
+            update_mailing_progress(mailing_id, init_success, init_failed, start_index, "scheduled")
+            target_dt = (datetime.now() + timedelta(seconds=start_delay_sec)).strftime("%d.%m %H:%M")
+            status_msg = await bot.send_message(
+                user_id,
+                f"Рассылка #{mailing_id} отложена.\nСтарт запланирован на <b>{target_dt}</b>.",
+                reply_markup=stop_kb,
+                parse_mode="HTML",
+            )
+            rem_wait = start_delay_sec
+            while rem_wait > 0:
+                if not active_mailing_tasks.get(mailing_id, False):
+                    finish_mailing_record(mailing_id, init_success, init_failed, "stopped")
+                    await safe_edit_text(status_msg, f"Запланированная рассылка #{mailing_id} отменена.", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Закрыть", callback_data="menu:close")]]))
+                    return
+                step = min(5, rem_wait)
+                await asyncio.sleep(step)
+                rem_wait -= step
+            await safe_edit_text(status_msg, f"Рассылка #{mailing_id}: подключение...", reply_markup=stop_kb)
+        else:
+            status_msg = await bot.send_message(user_id, f"Рассылка #{mailing_id}: подключение...", reply_markup=stop_kb)
+
+        sess_str = ""
+        acc_phone = "Системный"
+        if acc_id == 0:
+            sess_str = SYSTEM_SESSION_ENV
+        else:
+            acc_row = get_account_by_id(acc_id)
+            if acc_row:
+                acc_phone = f"+{acc_row[2]}"
+                sess_str = acc_row[3]
+
+        is_auth = False
+        try:
+            client = await _connect_telethon_with_fallback(sess_str) if sess_str else None
+            if client:
+                is_auth = await asyncio.wait_for(client.is_user_authorized(), timeout=10.0)
+        except Exception:
+            is_auth = False
+
+        if not client or not is_auth:
+            if client:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                client = None
+            if acc_id > 0:
+                update_account_status_in_db(acc_id, "[ERR]")
+            finish_mailing_record(mailing_id, init_success, init_failed, "error")
+            await safe_edit_text(status_msg, f"Причина: не удалось подключиться к аккаунту {acc_phone}.")
+            return
+
+        update_account_last_mailed(acc_id)
+        if start_index == 0:
+            await notify_admin(
+                actor,
+                f"Запуск рассылки #{mailing_id} ({'Комменты' if mail_mode == 'channels' else 'ЛС'})",
+                target=f"Целей: {len(targets)}",
+                account_label=acc_phone,
+                acc_id=acc_id,
+            )
+
+        success = init_success
+        failed = init_failed
+        skipped_dup = 0
+        errors_log: List[str] = []
+
         for i in range(start_index, len(targets)):
             if not active_mailing_tasks.get(mailing_id, False):
                 finish_mailing_record(mailing_id, success, failed, "stopped")
@@ -6277,7 +7275,6 @@ async def run_background_mailing(
 
             try:
                 if mail_mode == "channels":
-                    # Без вступления в канал и чат: открываем канал, берём последний пост, пишем под ним
                     ch_ent = None
                     try:
                         res_ch = await client(ResolveUsernameRequest(target))
@@ -6382,15 +7379,22 @@ async def run_background_mailing(
         if errors_log:
             doc_err = BufferedInputFile("\n".join(errors_log).encode("utf-8"), filename=f"mailing_errors_{mailing_id}.txt")
             await bot.send_document(user_id, doc_err, caption=f"Причины ошибок ({len(errors_log)})")
+    except Exception as e:
+        finish_mailing_record(mailing_id, init_success, init_failed, "error")
+        try:
+            await bot.send_message(user_id, f"Ошибка рассылки #{mailing_id}: {html.escape(str(e))}", parse_mode="HTML")
+        except Exception:
+            pass
     finally:
         active_mailing_tasks.pop(mailing_id, None)
+        unregister_active_task(task_uid)
         if client:
             try:
                 await client.disconnect()
             except Exception:
                 pass
 
-            # =========================================================
+# =========================================================
 # УНИВЕРСАЛЬНЫЙ ЗАГРУЗЧИК ВИДЕО
 # =========================================================
 
@@ -6504,7 +7508,8 @@ async def apply_faststart(input_path: str) -> str:
     ffmpeg_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     if not ffmpeg_ok:
         return input_path
-    output_path = input_path.replace(".mp4", "_fast.mp4")
+    base, _ = os.path.splitext(input_path)
+    output_path = f"{base}_fast.mp4"
     cmd = [_FFMPEG_BIN, "-y", "-i", input_path, "-c", "copy", "-movflags", "+faststart", output_path]
     try:
         proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
@@ -6520,7 +7525,8 @@ async def optimize_and_compress_video(input_path: str) -> str:
     ffmpeg_ok = bool(_FFMPEG_BIN and (os.path.exists(_FFMPEG_BIN) or shutil.which("ffmpeg")))
     if not ffmpeg_ok or os.path.getsize(input_path) > 200 * 1024 * 1024:
         return input_path
-    compressed_path = input_path.replace(".mp4", "_opt.mp4")
+    base, _ = os.path.splitext(input_path)
+    compressed_path = f"{base}_opt.mp4"
     cmd = [
         _FFMPEG_BIN, "-y", "-i", input_path,
         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
@@ -7197,7 +8203,6 @@ async def _run_general_video_download(message: types.Message, video_url: str, is
                 except Exception:
                     pass
 
-
 # =========================================================
 # УМНЫЙ АВТО-ОБРАБОТЧИК ССЫЛОК, ТЕКСТА И .TXT ФАЙЛОВ
 # =========================================================
@@ -7223,7 +8228,7 @@ def _looks_like_phones(lines: List[str]) -> List[str]:
 def _extract_tg_list_from_text(raw_text: str) -> List[str]:
     out = []
     for ln in raw_text.splitlines():
-        s = ln.strip().split("|")[0].strip()
+        s = _clean_tg_target_line(ln)
         if not s:
             continue
         if s.startswith("@") or "t.me/" in s.lower() or "telegram.me/" in s.lower():
@@ -7232,7 +8237,7 @@ def _extract_tg_list_from_text(raw_text: str) -> List[str]:
             slug = re.sub(r'^https?://(www\.)?(t\.me|telegram\.me|telegram\.dog)/', '', s, flags=re.IGNORECASE)
             slug = re.sub(r'^(t\.me|telegram\.me|telegram\.dog)/', '', slug, flags=re.IGNORECASE)
             slug = slug.split("/")[0].split("?")[0].lstrip("@").strip()
-            if slug:
+            if slug and not slug.lower().endswith("bot"):
                 out.append(f"@{slug}")
     return list(dict.fromkeys(out))
 
@@ -7259,7 +8264,23 @@ async def handle_auto_detected_action(callback: types.CallbackQuery, state: FSMC
 
     if kind == "tg_list":
         tg_list = payload["items"]
-        if act == "masslook":
+        if act == "clean":
+            raw_src = payload.get("raw") or "\n".join(tg_list)
+            cleaned, st = _clean_tg_base_content(raw_src)
+            if not cleaned:
+                await safe_edit_text(callback.message, "Валидных @username или ID не найдено.")
+                return
+            doc = BufferedInputFile("\n".join(cleaned).encode("utf-8"), filename=f"clean_base_{callback.from_user.id}.txt")
+            await callback.message.answer_document(
+                doc,
+                caption=f"Очищено: <b>{st['clean']}</b> (дублей: {st['dups']}, ботов: {st['bots']})",
+                parse_mode="HTML",
+            )
+            try:
+                await callback.message.delete()
+            except Exception:
+                pass
+        elif act == "masslook":
             status_msg = await callback.message.edit_text(f"Масслукинг: {len(tg_list)}...")
             clean_targets = [x.lstrip("@") for x in tg_list]
             asyncio.create_task(run_masslooking_process(callback.from_user, callback.message, clean_targets, status_msg))
@@ -7312,7 +8333,6 @@ async def smart_auto_document_handler(message: types.Message):
         await message.answer("Файл пуст.")
         return
 
-    # 1. Файл VK-друзей/профилей -> сразу проверка по онлайну, ЛС и друзьям
     has_vk_marker = ("vk.com/" in raw_text.lower() or "vk.ru/" in raw_text.lower() or any(re.match(r'^(id|club|public)\d+$', l, re.IGNORECASE) for l in lines[:10]))
     if has_vk_marker:
         vk_slugs = _extract_vk_slugs_from_text(raw_text)
@@ -7323,7 +8343,6 @@ async def smart_auto_document_handler(message: types.Message):
 
     req_key = f"ad_{message.from_user.id}_{int(time.time()) % 1000000}"
 
-    # 2. Номера телефонов
     phones = _looks_like_phones(lines)
     if phones:
         auto_pending_actions[req_key] = {"kind": "phones", "raw": raw_text}
@@ -7334,15 +8353,15 @@ async def smart_auto_document_handler(message: types.Message):
         await message.answer(f"Номера телефонов ({len(phones)}):", reply_markup=kb)
         return
 
-    # 3. База Telegram
     tg_list = _extract_tg_list_from_text(raw_text)
     if tg_list:
-        auto_pending_actions[req_key] = {"kind": "tg_list", "items": tg_list}
+        auto_pending_actions[req_key] = {"kind": "tg_list", "items": tg_list, "raw": raw_text}
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Масслукинг сторис", callback_data=f"auto_act:{req_key}:masslook")],
             [InlineKeyboardButton(text="Рассылка в ЛС", callback_data=f"auto_act:{req_key}:mail_dm")],
             [InlineKeyboardButton(text="Рассылка в комменты каналов", callback_data=f"auto_act:{req_key}:mail_ch")],
             [InlineKeyboardButton(text="Инвайтинг", callback_data=f"auto_act:{req_key}:invite")],
+            [InlineKeyboardButton(text="Очистить базу (.txt)", callback_data=f"auto_act:{req_key}:clean")],
             [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
         ])
         await message.answer(f"База Telegram ({len(tg_list)}):", reply_markup=kb)
@@ -7358,14 +8377,12 @@ async def smart_auto_text_handler(message: types.Message):
 
     text_low = text.lower()
 
-    # 1. Telegram Story
     if ("t.me/" in text_low or "telegram.me/" in text_low) and "/s/" in text_low:
         m_st = re.search(r'https?://[^\s<>"]+', text)
         story_url = m_st.group(0) if m_st else f"https://{text.lstrip('/')}"
         await _run_general_video_download(message, story_url, is_tg_story=True)
         return
 
-    # 2. VK-видео / клип
     if any(x in text_low for x in ("vk.com/", "vk.ru/", "vkvideo.ru/", "vk.me/")):
         if re.search(r'(video|clip)-?\d+_\d+', text_low) or "vkvideo.ru/video" in text_low:
             v_url = extract_supported_video_url(text)
@@ -7373,13 +8390,11 @@ async def smart_auto_text_handler(message: types.Message):
                 await start_vk_video_download_flow(message, v_url)
                 return
 
-    # 3. Прочие видео-ссылки (YouTube, TikTok, Instagram, Reddit и др.)
     video_url = extract_supported_video_url(text)
     if video_url and not any(x in video_url.lower() for x in ("vk.com/", "vk.ru/")):
         await _run_general_video_download(message, video_url, is_tg_story=False)
         return
 
-    # 4. VK профиль / группа (сразу выкачка друзей) или список профилей (сразу чек онлайна/ЛС)
     is_vk_text = (
         any(x in text_low for x in ("vk.com/", "vk.ru/"))
         or bool(re.search(r'(?m)^\s*(?:id|club|public)\d+\s*$', text_low))
@@ -7394,7 +8409,6 @@ async def smart_auto_text_handler(message: types.Message):
 
     lines = [l.strip() for l in text.splitlines() if l.strip()]
 
-    # 5. Номера телефонов текстом
     phones = _looks_like_phones(lines)
     if phones:
         req_key = f"aph_{message.from_user.id}_{int(time.time()) % 1000000}"
@@ -7406,27 +8420,25 @@ async def smart_auto_text_handler(message: types.Message):
         await message.answer(f"Номера ({len(phones)}):", reply_markup=kb)
         return
 
-    # 6. Одиночная ссылка Telegram -> сбор комментариев/участников/подарков
     if len(lines) == 1 and (
         text_low.startswith(("https://t.me/", "http://t.me/", "t.me/", "https://telegram.me/", "telegram.me/", "@", "+"))
     ):
         await show_comments_mode_prompt(message, message.from_user.id, text)
         return
 
-    # 7. Список Telegram (2+ строк)
     tg_list = _extract_tg_list_from_text(text)
     if len(tg_list) >= 2:
         req_key = f"atg_{message.from_user.id}_{int(time.time()) % 1000000}"
-        auto_pending_actions[req_key] = {"kind": "tg_list", "items": tg_list}
+        auto_pending_actions[req_key] = {"kind": "tg_list", "items": tg_list, "raw": text}
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="Масслукинг сторис", callback_data=f"auto_act:{req_key}:masslook")],
             [InlineKeyboardButton(text="Рассылка в ЛС", callback_data=f"auto_act:{req_key}:mail_dm")],
             [InlineKeyboardButton(text="Рассылка в комменты каналов", callback_data=f"auto_act:{req_key}:mail_ch")],
             [InlineKeyboardButton(text="Инвайтинг", callback_data=f"auto_act:{req_key}:invite")],
+            [InlineKeyboardButton(text="Очистить базу (.txt)", callback_data=f"auto_act:{req_key}:clean")],
             [InlineKeyboardButton(text="Закрыть", callback_data="menu:close")],
         ])
         await message.answer(f"Список Telegram ({len(tg_list)}):", reply_markup=kb)
-
 
 # =========================================================
 # ЗАПУСК
@@ -7443,12 +8455,14 @@ async def main():
 
     try:
         init_db()
+        init_business_db()
     except Exception as e:
         print(f"[main] init_db error: {e}")
 
     bot_info = await bot.get_me()
-    global BOT_USERNAME
+    global BOT_USERNAME, CAN_CONNECT_TO_BUSINESS
     BOT_USERNAME = bot_info.username
+    CAN_CONNECT_TO_BUSINESS = getattr(bot_info, "can_connect_to_business", None)
 
     try:
         asyncio.create_task(auto_clean_temp_files())
@@ -7460,12 +8474,18 @@ async def main():
     except Exception as e:
         print(f"[main] startup check error: {e}")
 
-    print(f"Бот @{BOT_USERNAME} запущен.")
     try:
-        await dp.start_polling(bot)
+        await bot.delete_webhook(drop_pending_updates=True)
+    except Exception as e:
+        print(f"[main] delete_webhook warning: {e}")
+
+    print(f"Бот @{BOT_USERNAME} запущен. Business Mode: {CAN_CONNECT_TO_BUSINESS}")
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         await bot.session.close()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+# === КОНЕЦ ЧАСТИ 4/4 ===
